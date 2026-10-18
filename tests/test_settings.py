@@ -29,7 +29,13 @@ class TestSettingsDefaults:
         assert mock_settings.FALLBACK_MODEL == "llama3.2:3b-instruct-q4_K_M"
         assert mock_settings.OLLAMA_BASE_URL == "http://localhost:11434"
         assert mock_settings.OLLAMA_MODEL == "llama3.2:3b-instruct-q4_K_M"
-        assert mock_settings.UI_THEME in ("dark_platinum", "midnight_blue", "void_black")
+        assert mock_settings.UI_THEME in (
+            "jarvis",
+            "jarvis_classic",
+            "jarvis_prime",
+            "midnight_blue",
+            "void_black",
+        )
 
     def test_agent_defaults(self, mock_settings):
         """Test agent configuration defaults."""
@@ -68,25 +74,27 @@ class TestSettingsEnvOverrides:
 
     def test_env_ollama_model(self, monkeypatch):
         """Test that OLLAMA_MODEL can be overridden via env."""
-        from nexus_config.settings import get_settings
-        get_settings.cache_clear()
+        from nexus_config.settings import get_settings, get_cached_settings
+
+        get_cached_settings.cache_clear()
         monkeypatch.setenv("OLLAMA_MODEL", "phi3:mini-128k-instruct-q4_K_M")
         monkeypatch.setenv("GROQ_API_KEY", "test_key_override")
         monkeypatch.setenv("OPENAI_API_KEY", "test_openai_override")
         s = get_settings()
         assert s.OLLAMA_MODEL == "phi3:mini-128k-instruct-q4_K_M"
-        get_settings.cache_clear()
+        get_cached_settings.cache_clear()
 
     def test_env_ui_theme(self, monkeypatch):
         """Test that UI_THEME can be overridden via env."""
-        from nexus_config.settings import get_settings
-        get_settings.cache_clear()
+        from nexus_config.settings import get_settings, get_cached_settings
+
+        get_cached_settings.cache_clear()
         monkeypatch.setenv("UI_THEME", "void_black")
         monkeypatch.setenv("GROQ_API_KEY", "test_key_theme")
         monkeypatch.setenv("OPENAI_API_KEY", "test_openai_theme")
         s = get_settings()
         assert s.UI_THEME == "void_black"
-        get_settings.cache_clear()
+        get_cached_settings.cache_clear()
 
 
 class TestBootValidation:
@@ -95,6 +103,7 @@ class TestBootValidation:
     def test_validate_on_boot_returns_bootstatus(self, mock_settings):
         """Test that validate_on_boot returns a BootStatus namedtuple."""
         from nexus_config.settings import validate_on_boot
+
         with patch("nexus_config.settings.get_settings", return_value=mock_settings):
             status = validate_on_boot()
         assert status.ok is not None
@@ -106,6 +115,7 @@ class TestBootValidation:
     def test_validate_on_boot_missing_keys(self, mock_settings):
         """Test that boot validation reports missing API keys."""
         from nexus_config.settings import validate_on_boot
+
         with patch("nexus_config.settings.get_settings", return_value=mock_settings):
             status = validate_on_boot()
         # Groq is now optional - only Ollama is required
@@ -114,6 +124,7 @@ class TestBootValidation:
     def test_validate_on_boot_platform_notes(self, mock_settings):
         """Test that platform-specific notes are generated."""
         from nexus_config.settings import validate_on_boot
+
         with patch("nexus_config.settings.get_settings", return_value=mock_settings):
             status = validate_on_boot()
         assert len(status.platform_notes) >= 0
@@ -126,23 +137,25 @@ class TestBootValidation:
 
 
 class TestSettingsCache:
-    """Tests for settings caching behavior."""
+    """Tests for cached settings behavior (get_cached_settings)."""
 
     def test_get_settings_cache(self):
-        """Test that get_settings is cached."""
-        from nexus_config.settings import get_settings
-        get_settings.cache_clear()
-        s1 = get_settings()
-        s2 = get_settings()
+        """Test that get_cached_settings is cached."""
+        from nexus_config.settings import get_cached_settings
+
+        get_cached_settings.cache_clear()
+        s1 = get_cached_settings()
+        s2 = get_cached_settings()
         assert s1 is s2
 
     def test_get_settings_cache_clear(self):
         """Test that cache_clear forces re-creation."""
-        from nexus_config.settings import get_settings
-        get_settings.cache_clear()
-        s1 = get_settings()
-        get_settings.cache_clear()
-        s2 = get_settings()
+        from nexus_config.settings import get_cached_settings
+
+        get_cached_settings.cache_clear()
+        s1 = get_cached_settings()
+        get_cached_settings.cache_clear()
+        s2 = get_cached_settings()
         # After cache clear, should not be same object
         assert s1 is not s2
 
@@ -153,16 +166,19 @@ class TestPlatformHelpers:
     def test_is_windows(self):
         """Test is_windows detection."""
         from nexus_config.settings import is_windows
+
         assert is_windows() == (os.name == "nt")
 
     def test_is_macos(self):
         """Test is_macos detection."""
         from nexus_config.settings import is_macos
+
         assert is_macos() == (sys.platform == "darwin")
 
     def test_is_linux(self):
         """Test is_linux detection."""
         from nexus_config.settings import is_linux
+
         assert is_linux() == (sys.platform == "linux")
 
 
@@ -172,11 +188,13 @@ class TestAppRoot:
     def test_app_root_exists(self):
         """Test that APP_ROOT directory exists."""
         from nexus_config.settings import APP_ROOT
+
         assert APP_ROOT.exists()
 
     def test_app_root_subdirectories(self, mock_settings):
         """Test that expected subdirectories exist."""
         from nexus_config.settings import APP_ROOT
+
         expected_dirs = ["logs", "db", "plugins", "workflows", "temp", "crash_reports"]
         for d in expected_dirs:
             assert (APP_ROOT / d).exists(), f"Missing directory: {d}"

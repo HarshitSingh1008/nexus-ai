@@ -266,7 +266,7 @@ class TestWorkflowCompilation:
             ],
         })
 
-        with patch("nexus_brain.workflow_compiler.get_llm_router") as mock_router:
+        with patch("nexus_brain.llm_router.get_llm_router") as mock_router:
             mock_router.return_value.generate = AsyncMock(return_value=mock_response)
             workflow = await compiler.compile(
                 task_description="Generate a daily report from logs",
@@ -289,7 +289,7 @@ class TestWorkflowCompilation:
         mock_response.success = False
         mock_response.error = "LLM unavailable"
 
-        with patch("nexus_brain.workflow_compiler.get_llm_router") as mock_router:
+        with patch("nexus_brain.llm_router.get_llm_router") as mock_router:
             mock_router.return_value.generate = AsyncMock(return_value=mock_response)
             workflow = await compiler.compile(
                 task_description="Test task",
@@ -308,7 +308,7 @@ class TestWorkflowCompilation:
         mock_response.success = True
         mock_response.content = "not valid json"
 
-        with patch("nexus_brain.workflow_compiler.get_llm_router") as mock_router:
+        with patch("nexus_brain.llm_router.get_llm_router") as mock_router:
             mock_router.return_value.generate = AsyncMock(return_value=mock_response)
             workflow = await compiler.compile(
                 task_description="Test",

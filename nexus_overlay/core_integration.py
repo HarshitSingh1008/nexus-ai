@@ -22,6 +22,13 @@ from functools import lru_cache
 from nexus_overlay.config import get_overlay_config
 from nexus_overlay.websocket_server import get_ws_server
 from nexus_overlay.audio_tap import get_audio_tap_manager
+from nexus_brain.events import (
+    get_event_bus,
+    EventType,
+    AssistantTextFinal,
+    UserMessage,
+    emit_user_message,
+)
 
 logger = logging.getLogger("nexus.overlay.integration")
 
@@ -53,8 +60,9 @@ class OverlayIntegration:
         self._monitor_thread = None
         self._monitor_running = False
 
-    def initialize(self, orchestrator=None, wake_word_daemon=None,
-                   tts_engine=None) -> bool:
+    def initialize(
+        self, orchestrator=None, wake_word_daemon=None, tts_engine=None
+    ) -> bool:
         """
         Initialize integration with core components.
 
@@ -81,6 +89,14 @@ class OverlayIntegration:
 
         # Wire websocket input callback to process text from overlay
         self._ws_server.set_input_callback(self._process_text_input)
+
+        # Subscribe to EventBus to broadcast clean final messages to overlay
+        try:
+            bus = get_event_bus()
+            bus.subscribe(EventType.ASSISTANT_TEXT_FINAL, self._on_assistant_final)
+            bus.subscribe(EventType.USER_MESSAGE, self._on_user_message)
+        except Exception as e:
+            logger.debug("EventBus subscription failed: %s", e)
 
         logger.info("Overlay integration initialized")
         return True
@@ -133,11 +149,10 @@ class OverlayIntegration:
         self._ws_server.send_state(state)
         logger.debug("Overlay state: %s", state)
 
-    
     def _hook_orchestrator(self) -> None:
         """
         Hook into orchestrator to send state updates to overlay.
-        
+
         The orchestrator runs the ReAct loop. We want to send:
         - "thinking" when the agent starts reasoning
         - "speaking" when TTS starts (already handled by TTS hook)
@@ -149,7 +164,9 @@ class OverlayIntegration:
         # We'll patch the orchestrator's run method to inject state updates
         original_run = self._orchestrator.run
 
-        async def wrapped_run(user_input: str, session_context: Optional[Dict[str, Any]] = None):
+        async def wrapped_run(
+            user_input: str, session_context: Optional[Dict[str, Any]] = None
+        ):
             # Signal thinking state when processing starts
             self.set_state("thinking")
             try:
@@ -210,7 +227,6 @@ class OverlayIntegration:
         self._wake_word_daemon.set_callback(combined_callback)
         logger.debug("Wake word callback hooked for overlay state updates")
 
-
     def _hook_mic_capture(self) -> None:
         """
         Hook the wake-word daemon's microphone recorder to push audio frames
@@ -266,9 +282,7 @@ class OverlayIntegration:
         recorder.read = tapped_read
         logger.debug("Overlay: mic capture hooked (recorder.read wrapped)")
 
-
     def _hook_tts_engine(self) -> None:
-
         """
         Install a TTS audio-tap callback into the TTS engine so every spoken
         utterance pushes PCM bins to the overlay (speaking state is set by
@@ -285,14 +299,11 @@ class OverlayIntegration:
             return
         self._tts_engine._tts_audio_tap_callback = self._tts_frame_pushed
 
-
     def _tts_frame_pushed(self, pcm_data: bytes) -> None:
         """Called back by the TTS engine each time an utterance's PCM is ready."""
         self._broadcast_audio("tts", pcm_data)
 
-
     def _monitor_loop(self) -> None:
-
         """
         Keep-alive monitor: re-broadcast the overlay's current state every ~5s so a
         late-reconnecting overlay never shows a stale frame (e.g. stuck on
@@ -306,20 +317,19 @@ class OverlayIntegration:
                 logger.debug("Monitor state push error: %s", e)
             time.sleep(5.0)
 
-
     async def _process_text_input(self, text: str) -> str:
-
         """
-        Route transcribed (or typed) text through the orchestrator. The
-        orchestrator drives the thinking->speaking cycle; the overlay just
-        reflects whatever the orchestrator reports.
+        Route transcribed (or typed) text through the orchestrator.
         Returns the final response text.
         """
 
         if not self._orchestrator:
             return ""
         try:
-            # Orchestrator uses run() method
+            try:
+                await emit_user_message("", text, source="text")
+            except Exception:
+                pass
             result = await self._orchestrator.run(text)
             return result.get("final_response", "")
         except Exception as e:
@@ -327,21 +337,67 @@ class OverlayIntegration:
             self._ws_server.send_state("error")
             return ""
 
+    async def _on_assistant_final(self, event: AssistantTextFinal) -> None:
+        text = (getattr(event, "content", "") or "").strip()
+        if not text:
+            return
+        cleaned = self._sanitize_for_chat(text)
+        if not cleaned:
+            return
+        self._ws_server.send_message("assistant", cleaned)
+
+    async def _on_user_message(self, event: UserMessage) -> None:
+        text = (getattr(event, "content", "") or "").strip()
+        if not text:
+            return
+        self._ws_server.send_message("user", text)
+
+    def _sanitize_for_chat(self, text: str) -> str:
+        import re
+
+        patterns = [
+            re.compile(r"```tool", re.I),
+            re.compile(r"^\s*TOOL CALL", re.I | re.M),
+            re.compile(r"^\s*ACTION:", re.I | re.M),
+            re.compile(r"^\s*OBSERVATION:", re.I | re.M),
+            re.compile(r"^\s*THOUGHT:", re.I | re.M),
+            re.compile(r"^\s*PLAN:", re.I | re.M),
+            re.compile(r"FUNCTION_CALL", re.I),
+        ]
+        cleaned = text
+        for p in patterns:
+            if p.search(cleaned):
+                cleaned = p.sub("", cleaned)
+        lines = []
+        for line in cleaned.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("{") and stripped.endswith("}"):
+                continue
+            lines.append(line)
+        cleaned = "\n".join(lines).strip()
+        if cleaned.startswith("{") or cleaned.startswith("["):
+            return ""
+        cleaned = " ".join(cleaned.split())
+        return cleaned
+
+
 import enum as _enum
 from functools import lru_cache as _lru_cache
 
+
 class OverlayState(_enum.Enum):
     """Enum of the five ring states — single source of truth for state values."""
+
     IDLE = "idle"
     LISTENING = "listening"
     THINKING = "thinking"
     SPEAKING = "speaking"
     ERROR = "error"
 
+
 @_lru_cache(maxsize=1)
 def get_overlay_integration() -> OverlayIntegration:
     """Get or create the OverlayIntegration singleton."""
     return OverlayIntegration()
-
-
-

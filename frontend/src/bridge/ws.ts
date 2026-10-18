@@ -1,0 +1,128 @@
+// No shared runtime imports needed; all types are local.
+
+export type MessageHandler = (data: any) => void
+
+export interface WsClientOptions {
+  url?: string
+  reconnectInitialDelay?: number
+  reconnectMaxDelay?: number
+  heartbeatIntervalMs?: number
+  onMessage?: MessageHandler
+  onOpen?: () => void
+  onClose?: () => void
+  onError?: (err: any) => void
+}
+
+export class WsClient {
+  private ws: WebSocket | null = null
+  private url: string
+  private reconnectInitialDelay: number
+  private reconnectMaxDelay: number
+  private heartbeatIntervalMs: number
+  private onMessage: MessageHandler | undefined
+  private onOpen: (() => void) | undefined
+  private onClose: (() => void) | undefined
+  private onError: ((err: any) => void) | undefined
+  private reconnectTimer: number | null = null
+  private heartbeatTimer: number | null = null
+  private closedByUser = false
+  private reconnectAttempts = 0
+
+  constructor(options: WsClientOptions = {}) {
+    this.url = options.url ?? 'ws://127.0.0.1:8765/nexus/overlay'
+    this.reconnectInitialDelay = options.reconnectInitialDelay ?? 1000
+    this.reconnectMaxDelay = options.reconnectMaxDelay ?? 30000
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 10000
+    this.onMessage = options.onMessage
+    this.onOpen = options.onOpen
+    this.onClose = options.onClose
+    this.onError = options.onError
+  }
+
+  connect(): void {
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return
+    }
+    this.closedByUser = false
+    this.ws = new WebSocket(this.url)
+    this.ws.onopen = () => {
+      this.reconnectAttempts = 0
+      if (this.heartbeatTimer !== null) {
+        clearInterval(this.heartbeatTimer)
+      }
+      this.heartbeatTimer = setInterval(() => {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.send({ type: 'ping', ts: Date.now() })
+        }
+      }, this.heartbeatIntervalMs)
+      if (this.onOpen) this.onOpen()
+    }
+    this.ws.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data)
+        if (this.onMessage) this.onMessage(data)
+      } catch (e) {
+        if (this.onError) this.onError(e)
+      }
+    }
+    this.ws.onclose = () => {
+      if (this.heartbeatTimer !== null) {
+        clearInterval(this.heartbeatTimer)
+        this.heartbeatTimer = null
+      }
+      if (this.closedByUser) {
+        if (this.onClose) this.onClose()
+        return
+      }
+      this.scheduleReconnect()
+      if (this.onClose) this.onClose()
+    }
+    this.ws.onerror = (err) => {
+      if (this.onError) this.onError(err)
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+    }
+    this.reconnectAttempts += 1
+    const delay = Math.min(
+      this.reconnectInitialDelay * Math.pow(2, this.reconnectAttempts - 1),
+      this.reconnectMaxDelay
+    )
+    this.reconnectTimer = setTimeout(() => {
+      this.connect()
+    }, delay) as any
+  }
+
+  send(data: any): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(data))
+    }
+  }
+
+  sendUserInput(text: string): void {
+    this.send({ type: 'user_input', text })
+  }
+
+  close(): void {
+    this.closedByUser = true
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
+    if (this.ws) {
+      this.ws.close()
+      this.ws = null
+    }
+  }
+
+  isOpen(): boolean {
+    return this.ws !== null && this.ws.readyState === WebSocket.OPEN
+  }
+}

@@ -22,12 +22,27 @@ from pathlib import Path
 from unittest.mock import MagicMock, AsyncMock, patch
 
 
+@pytest.fixture(autouse=True)
+def _fresh_registry():
+    """Each test gets its own registry singleton state.
+
+    get_tool_registry() is lru_cache'd, so tools registered by one test
+    would otherwise leak into the next (e.g. tool_count() assertions).
+    """
+    from nexus_tools.registry import get_tool_registry
+
+    get_tool_registry.cache_clear()
+    yield
+    get_tool_registry.cache_clear()
+
+
 class TestRegistryInit:
     """Tests for ToolRegistry initialization."""
 
     def test_get_tool_registry_singleton(self):
         """Test that get_tool_registry returns a singleton."""
         from nexus_tools.registry import get_tool_registry
+
         r1 = get_tool_registry()
         r2 = get_tool_registry()
         assert r1 is r2
@@ -35,6 +50,7 @@ class TestRegistryInit:
     def test_registry_initializes(self, mock_settings):
         """Test that registry initializes with defaults."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
         assert reg._settings is not None
         assert reg._audit_logger is not None
@@ -47,6 +63,7 @@ class TestToolRegistration:
     def test_register_tool(self, mock_settings):
         """Test registering a tool function."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
 
         def my_tool(param: str = "") -> str:
@@ -60,14 +77,21 @@ class TestToolRegistration:
     def test_register_tool_without_name(self, mock_settings):
         """Test that registering a tool without __name__ raises."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
 
+        # Functions (incl. lambdas) always carry __name__; name resolution
+        # only fails for objects with neither a `name` attr nor `__name__`.
+        class Nameless:
+            """Instances have no __name__."""
+
         with pytest.raises(ValueError, match="__name__"):
-            reg.register(lambda x: x, source="builtin")
+            reg.register(Nameless(), source="builtin")
 
     def test_unregister_tool(self, mock_settings):
         """Test unregistering a tool."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
 
         def my_tool() -> str:
@@ -83,6 +107,7 @@ class TestToolRegistration:
     def test_unregister_nonexistent(self, mock_settings):
         """Test unregistering a tool that doesn't exist."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
         result = reg.unregister("nonexistent_tool")
         assert result is False
@@ -90,6 +115,7 @@ class TestToolRegistration:
     def test_get_tool(self, mock_settings):
         """Test getting a tool by name."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
 
         def my_tool() -> str:
@@ -104,12 +130,14 @@ class TestToolRegistration:
     def test_get_tool_nonexistent(self, mock_settings):
         """Test getting a nonexistent tool returns None."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
         assert reg.get_tool("nonexistent") is None
 
     def test_get_metadata(self, mock_settings):
         """Test getting metadata for a registered tool."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
 
         def my_tool() -> str:
@@ -126,10 +154,14 @@ class TestToolRegistration:
     def test_list_tools_by_source(self, mock_settings):
         """Test listing tools filtered by source."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
 
-        def tool1() -> str: return "1"
-        def tool2() -> str: return "2"
+        def tool1() -> str:
+            return "1"
+
+        def tool2() -> str:
+            return "2"
 
         reg.register(tool1, source="builtin")
         reg.register(tool2, source="plugin")
@@ -147,6 +179,7 @@ class TestToolExecution:
     async def test_execute_sync_tool(self, mock_settings):
         """Test executing a synchronous tool."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
 
         def my_tool(name: str = "") -> str:
@@ -163,6 +196,7 @@ class TestToolExecution:
     async def test_execute_async_tool(self, mock_settings):
         """Test executing an async tool."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
 
         async def my_async_tool(query: str = "") -> str:
@@ -179,6 +213,7 @@ class TestToolExecution:
     async def test_execute_nonexistent_tool(self, mock_settings):
         """Test executing a nonexistent tool returns error."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
         result = await reg.execute("nonexistent", {})
         parsed = json.loads(result)
@@ -189,6 +224,7 @@ class TestToolExecution:
     async def test_execute_list_tools(self, mock_settings):
         """Test the __list_tools__ internal command."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
 
         def my_tool() -> str:
@@ -202,6 +238,7 @@ class TestToolExecution:
     def test_execute_sync(self, mock_settings):
         """Test synchronous tool execution."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
 
         def my_tool() -> str:
@@ -220,6 +257,7 @@ class TestToolFormatting:
     def test_format_for_prompt(self, mock_settings):
         """Test formatting tools for LLM prompt."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
 
         def my_tool() -> str:
@@ -234,6 +272,7 @@ class TestToolFormatting:
     def test_format_for_llm_json(self, mock_settings):
         """Test formatting tools as JSON for LLM."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
 
         def my_tool() -> str:
@@ -254,6 +293,7 @@ class TestPluginMetadata:
     def test_plugin_metadata_defaults(self):
         """Test PluginMetadata defaults."""
         from nexus_tools.registry import PluginMetadata
+
         meta = PluginMetadata(name="test", description="A test", source="builtin")
         assert meta.name == "test"
         assert meta.source == "builtin"
@@ -265,6 +305,7 @@ class TestPluginMetadata:
     def test_plugin_metadata_all_fields(self):
         """Test PluginMetadata with all fields."""
         from nexus_tools.registry import PluginMetadata
+
         meta = PluginMetadata(
             name="web-tool",
             description="Web search tool",
@@ -289,6 +330,7 @@ class TestPluginLoading:
     def test_load_plugins_empty_dir(self, mock_settings, tmp_path):
         """Test loading plugins from empty directory."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
         count = reg.load_plugins_from_directory(tmp_path)
         assert count == 0
@@ -296,6 +338,7 @@ class TestPluginLoading:
     def test_watchdog_start_stop(self, mock_settings):
         """Test starting and stopping the plugin watchdog."""
         from nexus_tools.registry import get_tool_registry
+
         reg = get_tool_registry()
         reg.start_watchdog()
         assert reg._watchdog_running is True

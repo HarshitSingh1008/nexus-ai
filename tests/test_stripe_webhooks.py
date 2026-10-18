@@ -21,6 +21,20 @@ from unittest.mock import MagicMock, AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
+def _make_stripe_provider_mock():
+    """A MagicMock that passes the handler's isinstance(StripeProvider) check."""
+    from nexus_cloud_backend.billing.provider import StripeProvider
+
+    return MagicMock(spec=StripeProvider)
+
+
+def _empty_db_result():
+    """A DB result whose scalar_one_or_none() returns None (no existing row)."""
+    result = AsyncMock()
+    result.scalar_one_or_none = MagicMock(return_value=None)
+    return result
+
+
 @pytest.fixture
 def mock_stripe_event():
     """Create a standard mock Stripe webhook event."""
@@ -82,6 +96,7 @@ def mock_db_session():
 def mock_user():
     """Create a mock user."""
     from nexus_cloud_backend.db.models import User
+
     user = MagicMock(spec=User)
     user.id = "user_test_001"
     user.email = "test@example.com"
@@ -94,13 +109,13 @@ def mock_user():
 def mock_subscription_record():
     """Create a mock Subscription ORM record."""
     from nexus_cloud_backend.db.models import Subscription, TierEnum
+
     sub = MagicMock(spec=Subscription)
     sub.id = "sub_db_001"
     sub.user_id = "user_test_001"
     sub.provider = "stripe"
     sub.provider_subscription_id = "sub_test_789"
     sub.tier = TierEnum.personal_pro
-    sub.tier.value = "personal_pro"
     sub.status = "active"
     sub.current_period_end = datetime.fromtimestamp(1234567890, tz=timezone.utc)
     return sub
@@ -115,7 +130,7 @@ class TestStripeWebhookSignature:
 
         provider = StripeProvider()
         # Mock the stripe module's construct_event to return a valid event
-        with patch.object(provider, '_stripe') as mock_stripe:
+        with patch.object(provider, "_stripe") as mock_stripe:
             mock_stripe.Webhook.construct_event.return_value = mock_stripe_event
             event = provider.verify_webhook(b"{}", "valid_sig")
             assert event is not None
@@ -126,11 +141,16 @@ class TestStripeWebhookSignature:
         from nexus_cloud_backend.billing.provider import StripeProvider
 
         provider = StripeProvider()
-        with patch.object(provider, '_stripe') as mock_stripe:
-            # Simulate signature verification error
+        with patch.object(provider, "_stripe") as mock_stripe:
+            # The except clause needs a REAL exception class at
+            # stripe.error.SignatureVerificationError in order to catch.
             class SigError(Exception):
                 pass
-            mock_stripe.Webhook.construct_event.side_effect = SigError("Invalid signature")
+
+            mock_stripe.error.SignatureVerificationError = SigError
+            mock_stripe.Webhook.construct_event.side_effect = SigError(
+                "Invalid signature"
+            )
             event = provider.verify_webhook(b"{}", "bad_sig")
             assert event is None
 
@@ -154,8 +174,10 @@ class TestStripeWebhookIdempotency:
         mock_request.headers = {"stripe-signature": "valid_sig"}
 
         # Mock the provider
-        with patch("nexus_cloud_backend.billing.stripe_webhooks.get_provider") as mock_get_provider:
-            mock_provider = MagicMock()
+        with patch(
+            "nexus_cloud_backend.billing.stripe_webhooks.get_provider"
+        ) as mock_get_provider:
+            mock_provider = _make_stripe_provider_mock()
             mock_provider.verify_webhook = MagicMock(return_value=mock_stripe_event)
             mock_get_provider.return_value = mock_provider
 
@@ -176,10 +198,13 @@ class TestStripeWebhookCheckoutCompleted:
         """Test that a completed checkout creates a subscription and issues a license."""
         from nexus_cloud_backend.billing.stripe_webhooks import handle_stripe_webhook
 
-        # Mock user lookup to return a user
+        # Mock user lookup to return a user. First execute call is the
+        # idempotency check (must return None), second is the user lookup.
         mock_user_result = AsyncMock()
         mock_user_result.scalar_one_or_none = MagicMock(return_value=mock_user)
-        mock_db_session.execute = AsyncMock(return_value=mock_user_result)
+        mock_db_session.execute = AsyncMock(
+            side_effect=[_empty_db_result(), mock_user_result]
+        )
 
         # Mock request
         mock_request = MagicMock()
@@ -187,19 +212,31 @@ class TestStripeWebhookCheckoutCompleted:
         mock_request.headers = {"stripe-signature": "valid_sig"}
 
         # Mock provider
-        with patch("nexus_cloud_backend.billing.stripe_webhooks.get_provider") as mock_get_provider, \
-             patch("nexus_cloud_backend.billing.stripe_webhooks.issue_license_token") as mock_issue:
-
-            mock_provider = MagicMock()
+        with (
+            patch(
+                "nexus_cloud_backend.billing.stripe_webhooks.get_provider"
+            ) as mock_get_provider,
+            patch(
+                "nexus_cloud_backend.billing.stripe_webhooks.issue_license_token"
+            ) as mock_issue,
+        ):
+            mock_provider = _make_stripe_provider_mock()
             mock_provider.verify_webhook = MagicMock(return_value=mock_stripe_event)
-            mock_provider.get_subscription = MagicMock(return_value=mock_subscription_data)
+            mock_provider.get_subscription = MagicMock(
+                return_value=mock_subscription_data
+            )
             mock_get_provider.return_value = mock_provider
             mock_issue.return_value = '{"token": "signed_token"}'
 
             result = await handle_stripe_webhook(mock_request, mock_db_session)
             assert result == {"status": "ok"}
-            # Verify subscription was added
-            mock_db_session.add.assert_called_once()
+            # Verify subscription was added (first db.add), plus the
+            # ProcessedWebhookEvent dedupe record (second db.add)
+            assert mock_db_session.add.call_count == 2
+            from nexus_cloud_backend.db.models import Subscription
+
+            first_added = mock_db_session.add.call_args_list[0][0][0]
+            assert isinstance(first_added, Subscription)
             # Verify license was issued
             mock_issue.assert_called_once()
 
@@ -219,8 +256,10 @@ class TestStripeWebhookCheckoutCompleted:
         mock_request.body = AsyncMock(return_value=b"{}")
         mock_request.headers = {"stripe-signature": "valid_sig"}
 
-        with patch("nexus_cloud_backend.billing.stripe_webhooks.get_provider") as mock_get_provider:
-            mock_provider = MagicMock()
+        with patch(
+            "nexus_cloud_backend.billing.stripe_webhooks.get_provider"
+        ) as mock_get_provider:
+            mock_provider = _make_stripe_provider_mock()
             mock_provider.verify_webhook = MagicMock(return_value=mock_stripe_event)
             mock_get_provider.return_value = mock_provider
 
@@ -235,7 +274,11 @@ class TestStripeWebhookSubscriptionUpdated:
 
     @pytest.mark.asyncio
     async def test_subscription_updated_reissues_license(
-        self, mock_db_session, mock_subscription_data, mock_user, mock_subscription_record
+        self,
+        mock_db_session,
+        mock_subscription_data,
+        mock_user,
+        mock_subscription_record,
     ):
         """Test that subscription updates re-issue the license token."""
         from nexus_cloud_backend.billing.stripe_webhooks import handle_stripe_webhook
@@ -249,26 +292,36 @@ class TestStripeWebhookSubscriptionUpdated:
 
         # Mock subscription lookup to return existing record
         mock_sub_result = AsyncMock()
-        mock_sub_result.scalar_one_or_none = MagicMock(return_value=mock_subscription_record)
+        mock_sub_result.scalar_one_or_none = MagicMock(
+            return_value=mock_subscription_record
+        )
         mock_db_session.execute = AsyncMock(return_value=mock_sub_result)
 
         # Mock user lookup
         mock_user_result = AsyncMock()
         mock_user_result.scalar_one_or_none = MagicMock(return_value=mock_user)
-        # Need to handle two execute calls: first for sub, second for user
-        mock_db_session.execute = AsyncMock(side_effect=[
-            mock_sub_result,  # First call: subscription lookup
-            mock_user_result,  # Second call: user lookup
-        ])
+        # Three execute calls: idempotency check, sub lookup, user lookup
+        mock_db_session.execute = AsyncMock(
+            side_effect=[
+                _empty_db_result(),  # First call: idempotency check (no duplicate)
+                mock_sub_result,  # Second call: subscription lookup
+                mock_user_result,  # Third call: user lookup
+            ]
+        )
 
         mock_request = MagicMock()
         mock_request.body = AsyncMock(return_value=b"{}")
         mock_request.headers = {"stripe-signature": "valid_sig"}
 
-        with patch("nexus_cloud_backend.billing.stripe_webhooks.get_provider") as mock_get_provider, \
-             patch("nexus_cloud_backend.billing.stripe_webhooks.issue_license_token") as mock_issue:
-
-            mock_provider = MagicMock()
+        with (
+            patch(
+                "nexus_cloud_backend.billing.stripe_webhooks.get_provider"
+            ) as mock_get_provider,
+            patch(
+                "nexus_cloud_backend.billing.stripe_webhooks.issue_license_token"
+            ) as mock_issue,
+        ):
+            mock_provider = _make_stripe_provider_mock()
             mock_provider.verify_webhook = MagicMock(return_value=event)
             mock_get_provider.return_value = mock_provider
             mock_issue.return_value = '{"token": "signed"}'
@@ -300,8 +353,10 @@ class TestStripeWebhookSubscriptionUpdated:
         mock_request.body = AsyncMock(return_value=b"{}")
         mock_request.headers = {"stripe-signature": "valid_sig"}
 
-        with patch("nexus_cloud_backend.billing.stripe_webhooks.get_provider") as mock_get_provider:
-            mock_provider = MagicMock()
+        with patch(
+            "nexus_cloud_backend.billing.stripe_webhooks.get_provider"
+        ) as mock_get_provider:
+            mock_provider = _make_stripe_provider_mock()
             mock_provider.verify_webhook = MagicMock(return_value=event)
             mock_get_provider.return_value = mock_provider
 
@@ -327,17 +382,25 @@ class TestStripeWebhookSubscriptionCanceled:
             "data": {"object": {"id": "sub_test_789"}},
         }
 
-        # Mock subscription lookup to return existing record
+        # Mock subscription lookup to return existing record. First execute
+        # call is the idempotency check (must return None), second is the
+        # subscription lookup.
         mock_sub_result = AsyncMock()
-        mock_sub_result.scalar_one_or_none = MagicMock(return_value=mock_subscription_record)
-        mock_db_session.execute = AsyncMock(return_value=mock_sub_result)
+        mock_sub_result.scalar_one_or_none = MagicMock(
+            return_value=mock_subscription_record
+        )
+        mock_db_session.execute = AsyncMock(
+            side_effect=[_empty_db_result(), mock_sub_result]
+        )
 
         mock_request = MagicMock()
         mock_request.body = AsyncMock(return_value=b"{}")
         mock_request.headers = {"stripe-signature": "valid_sig"}
 
-        with patch("nexus_cloud_backend.billing.stripe_webhooks.get_provider") as mock_get_provider:
-            mock_provider = MagicMock()
+        with patch(
+            "nexus_cloud_backend.billing.stripe_webhooks.get_provider"
+        ) as mock_get_provider:
+            mock_provider = _make_stripe_provider_mock()
             mock_provider.verify_webhook = MagicMock(return_value=event)
             mock_get_provider.return_value = mock_provider
 
@@ -349,9 +412,7 @@ class TestStripeWebhookSubscriptionCanceled:
             assert mock_subscription_record.canceled_at is not None
 
     @pytest.mark.asyncio
-    async def test_subscription_canceled_unknown_skips(
-        self, mock_db_session
-    ):
+    async def test_subscription_canceled_unknown_skips(self, mock_db_session):
         """Test that cancellation for unknown subscriptions is handled gracefully."""
         from nexus_cloud_backend.billing.stripe_webhooks import handle_stripe_webhook
 
@@ -370,8 +431,10 @@ class TestStripeWebhookSubscriptionCanceled:
         mock_request.body = AsyncMock(return_value=b"{}")
         mock_request.headers = {"stripe-signature": "valid_sig"}
 
-        with patch("nexus_cloud_backend.billing.stripe_webhooks.get_provider") as mock_get_provider:
-            mock_provider = MagicMock()
+        with patch(
+            "nexus_cloud_backend.billing.stripe_webhooks.get_provider"
+        ) as mock_get_provider:
+            mock_provider = _make_stripe_provider_mock()
             mock_provider.verify_webhook = MagicMock(return_value=event)
             mock_get_provider.return_value = mock_provider
 
@@ -402,8 +465,10 @@ class TestStripeWebhookPaymentFailed:
         mock_request.body = AsyncMock(return_value=b"{}")
         mock_request.headers = {"stripe-signature": "valid_sig"}
 
-        with patch("nexus_cloud_backend.billing.stripe_webhooks.get_provider") as mock_get_provider:
-            mock_provider = MagicMock()
+        with patch(
+            "nexus_cloud_backend.billing.stripe_webhooks.get_provider"
+        ) as mock_get_provider:
+            mock_provider = _make_stripe_provider_mock()
             mock_provider.verify_webhook = MagicMock(return_value=event)
             mock_get_provider.return_value = mock_provider
 
@@ -425,13 +490,19 @@ class TestStripeWebhookErrorHandling:
         mock_request.body = AsyncMock(return_value=b"{}")
         mock_request.headers = {"stripe-signature": "valid_sig"}
 
-        with patch("nexus_cloud_backend.billing.stripe_webhooks.get_provider") as mock_get_provider:
-            mock_provider = MagicMock()
+        with patch(
+            "nexus_cloud_backend.billing.stripe_webhooks.get_provider"
+        ) as mock_get_provider:
+            mock_provider = _make_stripe_provider_mock()
             mock_provider.verify_webhook = MagicMock(return_value=mock_stripe_event)
             mock_get_provider.return_value = mock_provider
 
-            # Make the DB execute raise an exception
-            mock_db_session.execute = AsyncMock(side_effect=Exception("DB error"))
+            # First execute call is the idempotency check (outside the try
+            # block) — let it pass, then raise inside the handler so the
+            # rollback path is exercised.
+            mock_db_session.execute = AsyncMock(
+                side_effect=[_empty_db_result(), Exception("DB error")]
+            )
 
             with pytest.raises(Exception) as exc_info:
                 await handle_stripe_webhook(mock_request, mock_db_session)
@@ -450,8 +521,10 @@ class TestStripeWebhookErrorHandling:
         mock_request.body = AsyncMock(return_value=b"{}")
         mock_request.headers = {"stripe-signature": "bad_sig"}
 
-        with patch("nexus_cloud_backend.billing.stripe_webhooks.get_provider") as mock_get_provider:
-            mock_provider = MagicMock()
+        with patch(
+            "nexus_cloud_backend.billing.stripe_webhooks.get_provider"
+        ) as mock_get_provider:
+            mock_provider = _make_stripe_provider_mock()
             mock_provider.verify_webhook = MagicMock(return_value=None)
             mock_get_provider.return_value = mock_provider
 

@@ -49,23 +49,36 @@ VALID_STATES = ("idle", "listening", "thinking", "speaking", "error")
 
 @dataclass
 class OverlayMessage:
-    """A frame sent to the overlay. Schema is intentionally minimal (state|audio)."""
-    type: str  # "state" | "audio"
-    value: Optional[str] = None       # state: idle|listening|thinking|speaking|error
-    source: Optional[str] = None      # audio: mic|tts
-    level: Optional[float] = None     # audio: 0.0-1.0
-    bins: Optional[list] = None       # audio: list of 0.0-1.0 floats
+    """A frame sent to the overlay. Schema: state|audio|message."""
+
+    type: str  # "state" | "audio" | "message"
+    value: Optional[str] = None  # state: idle|listening|thinking|speaking|error
+    source: Optional[str] = None  # audio: mic|tts
+    level: Optional[float] = None  # audio: 0.0-1.0
+    bins: Optional[list] = None  # audio: list of 0.0-1.0 floats
+    role: Optional[str] = None  # message: user|assistant
+    text: Optional[str] = None  # message: clean final text
 
     def to_json(self) -> str:
         if self.type == "state":
             return json.dumps({"type": "state", "value": self.value})
         if self.type == "audio":
-            return json.dumps({
-                "type": "audio",
-                "source": self.source,
-                "level": self.level,
-                "bins": self.bins,
-            })
+            return json.dumps(
+                {
+                    "type": "audio",
+                    "source": self.source,
+                    "level": self.level,
+                    "bins": self.bins,
+                }
+            )
+        if self.type == "message":
+            return json.dumps(
+                {
+                    "type": "message",
+                    "role": self.role,
+                    "text": self.text,
+                }
+            )
         return json.dumps({"type": self.type})
 
 
@@ -97,7 +110,7 @@ class OverlayWebSocketServer:
         # Last known state - re-pushed to a (re)connecting overlay so it never
         # lands on a stale frame.
         self._current_state: str = "idle"
-# Diagnostics callbacks (optional, for logging/debugging only)
+        # Diagnostics callbacks (optional, for logging/debugging only)
         self._state_change_callback: Optional[Callable[[str], None]] = None
         self._audio_frame_callback: Optional[Callable[[str, float, list], None]] = None
         self._input_callback: Optional[Callable[[str], None]] = None
@@ -141,7 +154,9 @@ class OverlayWebSocketServer:
     def _normalize_state(self, state: str) -> str:
         """Validate/normalize a state value; returns '' if invalid."""
         if state not in VALID_STATES:
-            logger.warning("Ignoring invalid state '%s' (expected %s)", state, VALID_STATES)
+            logger.warning(
+                "Ignoring invalid state '%s' (expected %s)", state, VALID_STATES
+            )
             return ""
         return state
 
@@ -176,6 +191,23 @@ class OverlayWebSocketServer:
             except Exception:
                 pass
 
+    def send_message(self, role: str, text: str) -> None:
+        """Push a clean final message event to the overlay (non-blocking)."""
+        role = (role or "").strip().lower()
+        if role not in ("user", "assistant"):
+            logger.warning("Ignoring message with invalid role '%s'", role)
+            return
+        text = (text or "").strip()
+        if not text:
+            return
+        self._enqueue(
+            OverlayMessage(
+                type="message",
+                role=role,
+                text=text,
+            ).to_json()
+        )
+
     def send_audio(self, source: str, level: float, bins: list) -> None:
         """
         Push an audio frame to the overlay (non-blocking, rate-limited to 30 FPS).
@@ -197,9 +229,14 @@ class OverlayWebSocketServer:
         level = max(0.0, min(1.0, float(level)))
         bins = [max(0.0, min(1.0, float(b))) for b in bins[: self._config.fft_bins]]
 
-        self._enqueue(OverlayMessage(
-            type="audio", source=source, level=level, bins=bins,
-        ).to_json())
+        self._enqueue(
+            OverlayMessage(
+                type="audio",
+                source=source,
+                level=level,
+                bins=bins,
+            ).to_json()
+        )
 
         if self._audio_frame_callback:
             try:
@@ -224,8 +261,9 @@ class OverlayWebSocketServer:
             return True
         self._stopped = False
         self._running = True
-        self._thread = threading.Thread(target=self._run_server, daemon=True,
-                                        name="nexus-overlay-ws")
+        self._thread = threading.Thread(
+            target=self._run_server, daemon=True, name="nexus-overlay-ws"
+        )
         self._thread.start()
         # Give the server thread a moment to bind the socket so very early sends
         # (e.g. initial IDLE state) are buffered instead of dropped. Still
@@ -234,8 +272,12 @@ class OverlayWebSocketServer:
         time.sleep(0.15)
         alive = self._thread.is_alive()
         if alive:
-            logger.info("Overlay WebSocket server on ws://%s:%d%s",
-                        self._config.ws_host, self._config.ws_port, self._config.ws_path)
+            logger.info(
+                "Overlay WebSocket server on ws://%s:%d%s",
+                self._config.ws_host,
+                self._config.ws_port,
+                self._config.ws_path,
+            )
         else:
             logger.error("Overlay WebSocket server thread died during startup")
         return alive
@@ -302,7 +344,7 @@ class OverlayWebSocketServer:
             ping_interval=None,
             ping_timeout=None,
         )
-# Server is bound & accepting. (start() already slept briefly.)
+        # Server is bound & accepting. (start() already slept briefly.)
         dispatch = asyncio.create_task(self._drain_queue())
         try:
             await self._server.serve_forever()
@@ -316,12 +358,12 @@ class OverlayWebSocketServer:
     async def _handle_connection(self, websocket) -> None:
         """Accept an overlay client: re-sync state, then handle incoming messages."""
         # Check path (overlay connects to /nexus/overlay)
-        path = getattr(websocket.request, 'path', '/')
-        if path != self._config.ws_path and path != '/':
+        path = getattr(websocket.request, "path", "/")
+        if path != self._config.ws_path and path != "/":
             logger.debug("Overlay connection rejected: wrong path %s", path)
             await websocket.close()
             return
-            
+
         with self._clients_lock:
             self._clients.add(websocket)
         logger.info("Overlay connected (%d client(s))", len(self._clients))
@@ -352,7 +394,7 @@ class OverlayWebSocketServer:
 
         msg_type = data.get("type")
 
-        if msg_type == "input":
+        if msg_type == "input" or msg_type == "user_input":
             text = data.get("text", "").strip()
             if text:
                 logger.debug("Overlay text input: %s", text[:80])
@@ -361,10 +403,9 @@ class OverlayWebSocketServer:
                     try:
                         response = await self._input_callback(text)
                         if response:
-                            await self._send_to_client(websocket, {
-                                "type": "response",
-                                "text": response
-                            })
+                            await self._send_to_client(
+                                websocket, {"type": "response", "text": response}
+                            )
                     except Exception as e:
                         logger.error("Input callback error: %s", e)
 

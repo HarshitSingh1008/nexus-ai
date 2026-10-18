@@ -38,35 +38,113 @@ NEXUS_VERSION = "4.0.0"
 LOG_FORMAT = "%(asctime)s | %(name)-30s | %(levelname)-8s | %(message)s"
 
 
+# ─── Ollama Auto-Start ────────────────────────────────────────────────────────
+
+
+def _ensure_ollama_running(settings, logger) -> bool:
+    """
+    Start the local Ollama server if it is installed but not reachable.
+
+    Ollama is the primary local LLM backend. When its server is not running
+    (e.g. after a reboot before the tray app starts), every LLM call wastes
+    seconds on connection timeouts before falling back to Groq. Starting it
+    here removes those failures from the normal boot path.
+
+    Returns True if Ollama is reachable afterwards.
+    """
+    import shutil
+    import time
+    import urllib.request
+
+    base_url = getattr(settings, "OLLAMA_BASE_URL", "http://localhost:11434")
+
+    def _reachable() -> bool:
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/tags", timeout=2) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    if _reachable():
+        return True
+
+    # Locate the Ollama executable
+    exe = shutil.which("ollama")
+    if not exe and sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA", "")
+        if local_app_data:
+            candidate = Path(local_app_data) / "Programs" / "Ollama" / "ollama.exe"
+            if candidate.exists():
+                exe = str(candidate)
+    if not exe:
+        logger.warning(
+            "Ollama not reachable at %s and no ollama executable found. "
+            "Install from https://ollama.ai — cloud fallback will be used meanwhile.",
+            base_url,
+        )
+        return False
+
+    logger.info("Ollama server not reachable — starting it now...")
+    popen_kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        subprocess.Popen([exe, "serve"], **popen_kwargs)
+    except Exception as e:
+        logger.warning("Failed to start Ollama: %s", e)
+        return False
+
+    for _ in range(20):  # wait up to ~10s for the server to bind
+        time.sleep(0.5)
+        if _reachable():
+            logger.info("Ollama server started and reachable at %s", base_url)
+            return True
+
+    logger.warning("Ollama started but not reachable within 10s at %s", base_url)
+    return False
+
+
 def main():
     """
     NEXUS AI boot sequence.
-    
+
     Called when running `python main.py` or `nexus run`.
     """
     # ─── Step 0: Parse CLI arguments ─────────────────────────────────────────
     import argparse
+
     parser = argparse.ArgumentParser(
         description=f"NEXUS AI v{NEXUS_VERSION} — Autonomous Desktop Omni-Agent"
     )
-    parser.add_argument("--ui-mode", choices=["overlay", "hud", "headless"], default="overlay",
-                       help="UI mode: overlay (ring HUD), hud (CustomTkinter JARVIS), headless (CLI)")
-    parser.add_argument("--headless", action="store_true",
-                       help="Run without GUI (CLI/text mode) - alias for --ui-mode headless")
-    parser.add_argument("--verbose", "-v", action="store_true",
-                       help="Enable verbose debug logging")
-    parser.add_argument("--health-only", action="store_true",
-                       help="Run health check and exit")
-    parser.add_argument("--onboarding", action="store_true",
-                       help="Force show onboarding wizard")
-    parser.add_argument("--selftest", action="store_true",
-                       help="Run audio capture selftest and exit")
+    parser.add_argument(
+        "--ui-mode",
+        choices=["overlay", "hud", "headless"],
+        default="overlay",
+        help="UI mode: overlay (ring HUD), hud (CustomTkinter JARVIS), headless (CLI)",
+    )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run without GUI (CLI/text mode) - alias for --ui-mode headless",
+    )
+    parser.add_argument(
+        "--verbose", "-v", action="store_true", help="Enable verbose debug logging"
+    )
+    parser.add_argument(
+        "--health-only", action="store_true", help="Run health check and exit"
+    )
+    parser.add_argument(
+        "--onboarding", action="store_true", help="Force show onboarding wizard"
+    )
+    parser.add_argument(
+        "--selftest", action="store_true", help="Run audio capture selftest and exit"
+    )
     args = parser.parse_args()
-    
+
     # Handle --headless alias
     if args.headless:
         args.ui_mode = "headless"
-    
+
     # ─── Step 1: Configure Logging ───────────────────────────────────────────
     log_level = logging.DEBUG if args.verbose else logging.INFO
     logging.basicConfig(
@@ -81,96 +159,111 @@ def main():
     logger.info("NEXUS AI v%s boot sequence starting...", NEXUS_VERSION)
     logger.info("Platform: %s | Python: %s", sys.platform, sys.version.split()[0])
     logger.info("UI mode: %s", args.ui_mode)
-    
+
     # ─── Step 2: Initialize Configuration ────────────────────────────────────
     from nexus_config.settings import get_settings, validate_on_boot, APP_ROOT
     from nexus_config.audit_logger import get_audit_logger
-    
+
     settings = get_settings()
     logger.info("Configuration loaded from %s", APP_ROOT / ".env")
-    
+
     # ─── Step 3: Create Runtime Directories ──────────────────────────────────
     for d in ["temp", "crash_reports", "metrics", "synthesized_tools", "workflows"]:
         (APP_ROOT / d).mkdir(parents=True, exist_ok=True)
     logger.info("Runtime directories verified")
-    
+
+    # ─── Step 3.5: Ensure Ollama Server Is Running ───────────────────────────
+    # Starts the local Ollama server if installed but down, so the health
+    # check and LLM router don't hit connection timeouts on every call.
+    _ensure_ollama_running(settings, logger)
+
     # ─── Step 4: Run Health Check ────────────────────────────────────────────
     from nexus_config.health_check import run_health_check, print_health_report
-    
+
     health = run_health_check()
-    
+
     if args.health_only:
         print_health_report(health)
         sys.exit(0 if health.ok else 1)
-    
+
     if not health.ok:
-        logger.warning("Health check found issues (%d warnings, %d errors)",
-                       len(health.warnings), len(health.errors))
-    
+        logger.warning(
+            "Health check found issues (%d warnings, %d errors)",
+            len(health.warnings),
+            len(health.errors),
+        )
+
     if health.degraded_subsystems:
         logger.info("Degraded subsystems: %s", ", ".join(health.degraded_subsystems))
-    
+
     # ─── Step 5: Show Onboarding if First Run ────────────────────────────────
     from nexus_ui.onboarding import OnboardingWizard
-    
+
     wizard = OnboardingWizard()
     if args.onboarding or wizard.is_first_run():
         logger.info("First run detected — showing onboarding wizard")
         wizard.run_gui()
-    
+
     # ─── Step 6: Set Up Crash Handler ─────────────────────────────────────────
     def global_exception_handler(exc_type, exc_value, exc_traceback):
         """Handle uncaught exceptions by writing a crash report."""
         from nexus_config.crash_reporter import write_crash_report
+
         write_crash_report(exc_type, exc_value, exc_traceback)
         sys.__excepthook__(exc_type, exc_value, exc_traceback)
-    
+
     sys.excepthook = global_exception_handler
-    
+
     # ─── Step 7: Initialize Billing & Licensing ─────────────────────────────
     logger.info("Initializing billing and licensing subsystem...")
     try:
         from nexus_billing.license_manager import get_license_manager
+
         lm = get_license_manager()
         current_tier = lm.current_tier()
         logger.info("License loaded — current tier: %s", current_tier)
     except Exception as e:
         logger.warning("Billing subsystem initialization skipped: %s", e)
-    
+
     # ─── Step 8: Initialize Tool Registry ────────────────────────────────────
     logger.info("Initializing tool registry...")
     try:
         from nexus_tools.registry import get_tool_registry
+
         registry = get_tool_registry()
         count = registry.load_builtin_tools()
         logger.info("Tool registry initialized with %d tools", count)
     except Exception as e:
         logger.error("Tool registry initialization failed: %s", e)
         sys.exit(1)
-    
+
     # ─── Step 9: Initialize Memory Subsystem ────────────────────────────────
     logger.info("Initializing memory subsystem...")
     try:
         from nexus_memory.vector_store import get_vector_store
+
         store = get_vector_store()
         store.heartbeat()
         logger.info("Memory subsystem ready (ChromaDB)")
     except Exception as e:
         logger.warning("Memory subsystem initialized with in-memory fallback: %s", e)
-    
+
     # ─── Step 10: Initialize Audio Subsystem ─────────────────────────────────
     if settings.ENABLE_WAKE_WORD or settings.ENABLE_TTS:
         logger.info("Initializing audio subsystem...")
         logger.info("Audio subsystem ready (on-demand initialization)")
-    
+
     # ─── Step 11: Initialize Agent Orchestrator ──────────────────────────────
     logger.info("Initializing agent orchestrator...")
     try:
         from nexus_brain.orchestrator import get_orchestrator
+
         orchestrator = get_orchestrator()
-        
+
         # Set up tool executor (uses registry)
-        async def tool_executor(tool_name: str, tool_input: Dict[str, Any], is_ui: bool) -> str:
+        async def tool_executor(
+            tool_name: str, tool_input: Dict[str, Any], is_ui: bool
+        ) -> str:
             try:
                 if tool_name == "__list_tools__":
                     return registry.format_for_prompt()
@@ -179,50 +272,51 @@ def main():
             except Exception as e:
                 logger.error("Tool execution failed for '%s': %s", tool_name, e)
                 return f"Error executing {tool_name}: {str(e)}"
-        
+
         orchestrator.set_tool_executor(tool_executor)
         logger.info("Agent orchestrator ready")
     except Exception as e:
         logger.error("Agent orchestrator initialization failed: %s", e)
         sys.exit(1)
-    
+
     # ─── Step 11b: Initialize Ring Overlay Integration ───────────────────────
     logger.info("Initializing ring overlay integration...")
     try:
         from nexus_overlay.core_integration import get_overlay_integration
         from nexus_audio.wake_word import get_wake_word_daemon
         from nexus_audio.tts_engine import get_tts_engine
-        
+
         overlay_integration = get_overlay_integration()
-        
+
         wake_word_daemon = get_wake_word_daemon() if settings.ENABLE_WAKE_WORD else None
         tts_engine = get_tts_engine() if settings.ENABLE_TTS else None
-        
+
         overlay_integration.initialize(
             orchestrator=orchestrator,
             wake_word_daemon=wake_word_daemon,
             tts_engine=tts_engine,
         )
-        
+
         if wake_word_daemon:
             try:
                 wake_word_daemon.start()
                 logger.info("Wake word daemon started")
             except Exception as e:
                 logger.warning("Failed to start wake word daemon: %s", e)
-        
+
         overlay_integration.start()
         logger.info("Ring overlay integration ready")
     except Exception as e:
         logger.warning("Ring overlay initialization failed (continuing without): %s", e)
         overlay_integration = None
-    
+
     # ─── Shutdown handler ───
     def _shutdown() -> None:
         """Clean up overlay services on exit."""
         try:
             from nexus_overlay.websocket_server import get_ws_server
             from nexus_overlay.audio_tap import get_audio_tap_manager
+
             ws = get_ws_server()
             if ws.is_running:
                 ws.stop()
@@ -230,17 +324,17 @@ def main():
             audio.stop()
         except Exception as e:
             logging.getLogger("nexus.boot").debug("Shutdown cleanup error: %s", e)
-    
+
     # ─── Step 12: Handle Ctrl+C Gracefully ──────────────────────────────────
     def signal_handler(sig, frame):
         logger.info("Shutdown signal received — cleaning up...")
         _shutdown()
         sys.exit(0)
-    
+
     signal.signal(signal.SIGINT, signal_handler)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, signal_handler)
-    
+
     # ─── Step 13: Print Boot Greeting ────────────────────────────────────────
     print()
     print("╔══════════════════════════════════════════════════════════╗")
@@ -248,52 +342,51 @@ def main():
     print("║  Hardware: i3 7th Gen · 12GB RAM · Ollama + Groq API   ║")
     print("╚══════════════════════════════════════════════════════════╝")
     print()
-    
+
     if health.warnings:
         print(f"  ({len(health.warnings)} warnings — run 'nexus health' for details)")
-    
+
     # ─── Handle selftest ─────────────────────────────────────────────────────
     if args.selftest:
         from nexus_audio.capture import selftest
+
         ok = selftest()
         sys.exit(0 if ok else 1)
-    
+
     # ─── Step 14: Start UI ──────────────────────────────────────────────────
     logger.info("Starting UI (%s mode)...", args.ui_mode)
-    
+
     # Get or create persistent event loop for the orchestrator
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-    
+
     if args.ui_mode == "overlay":
         _run_overlay_ui(orchestrator, overlay_integration)
     elif args.ui_mode == "hud":
         _run_hud_ui(orchestrator, loop)
     else:
         _run_headless_ui(orchestrator, loop)
-    
+
     # ─── Step 15: Shutdown ──────────────────────────────────────────────────
     _shutdown()
     logger.info("NEXUS AI shutdown complete.")
 
 
 def _run_overlay_ui(orchestrator, overlay_integration):
-    """Run the ring overlay as primary UI in a separate process."""
+    """Run the web UI (pywebview) as primary UI in a separate process."""
     import subprocess
     import sys
     import logging
-    
+
     logger = logging.getLogger("nexus.boot")
-    
-    overlay_proc = subprocess.Popen([
-        sys.executable, "-m", "nexus_overlay.overlay_process"
-    ])
-    
-    logger.info("Overlay process started (PID: %d)", overlay_proc.pid)
-    
+
+    overlay_proc = subprocess.Popen([sys.executable, "-m", "nexus_ui.webview_app"])
+
+    logger.info("Web UI process started (PID: %d)", overlay_proc.pid)
+
     try:
         overlay_proc.wait()
     except KeyboardInterrupt:
@@ -305,21 +398,21 @@ def _run_hud_ui(orchestrator, loop: asyncio.AbstractEventLoop):
     """Run the CustomTkinter JARVIS HUD with proper async integration."""
     from nexus_ui.custom_hud import build_hud, run_hud
     from nexus_brain.events import get_event_bus
-    
+
     hud = build_hud()
-    
+
     # Create async queues for event bus
     output_queue = asyncio.Queue(maxsize=500)
     progress_queue = asyncio.Queue(maxsize=200)
-    
+
     # Wire orchestrator queues to event bus
     orchestrator.set_queues(output_queue, progress_queue)
-    
+
     # Wire HUD input callback to submit via orchestrator on the persistent loop
     def on_user_input(text: str) -> None:
         logger = logging.getLogger("nexus.boot")
         logger.info("User input received (%d chars)", len(text))
-        
+
         # Schedule orchestrator.run on the persistent event loop
         async def process():
             try:
@@ -328,7 +421,7 @@ def _run_hud_ui(orchestrator, loop: asyncio.AbstractEventLoop):
             except Exception as e:
                 logger.error("Orchestrator error: %s", e)
                 return {"final_response": f"Error: {e}"}
-        
+
         # Run on persistent loop (thread-safe)
         future = asyncio.run_coroutine_threadsafe(process(), loop)
         try:
@@ -336,18 +429,18 @@ def _run_hud_ui(orchestrator, loop: asyncio.AbstractEventLoop):
         except Exception as e:
             logger.error("Orchestrator future error: %s", e)
             result = {"final_response": f"Error: {e}"}
-        
+
         # The orchestrator now emits typed events directly to the event bus
         # which the HUD subscribes to. No need to push to output_queue manually.
-    
+
     hud.set_input_callback(on_user_input)
-    
+
     # Set initial status
     hud.set_status("Ready")
-    
+
     # Start the UI (this blocks)
     run_hud(hud, headless=False)
-    
+
     # Cleanup
     try:
         loop.call_soon_threadsafe(loop.stop)
@@ -358,28 +451,30 @@ def _run_hud_ui(orchestrator, loop: asyncio.AbstractEventLoop):
 def _run_headless_ui(orchestrator, loop: asyncio.AbstractEventLoop):
     """Run in headless CLI mode using persistent event loop."""
     logger = logging.getLogger("nexus.boot")
-    
+
     print("╔══════════════════════════════════════════════════════════╗")
     print("║  JARVIS v4.0 — Autonomous Desktop Omni-Agent           ║")
     print("║  Hardware: i3 7th Gen · 12GB RAM · Ollama + Groq API   ║")
     print("╚══════════════════════════════════════════════════════════╝")
     print()
     print("Type 'exit' to quit.\n")
-    
+
     while True:
         try:
             user_input = input("▶  ")
         except (EOFError, KeyboardInterrupt):
             print("\nGoodbye, Sir.")
             break
-        
+
         if user_input.lower() in ("exit", "quit"):
             break
-        
+
         try:
-            future = asyncio.run_coroutine_threadsafe(orchestrator.run(user_input), loop)
+            future = asyncio.run_coroutine_threadsafe(
+                orchestrator.run(user_input), loop
+            )
             result = future.result(timeout=60.0)
-            
+
             if result and result.get("final_response"):
                 print(result["final_response"])
             else:

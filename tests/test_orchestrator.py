@@ -1,363 +1,503 @@
 """
-NEXUS AI v4.0 — 8 end-to-end agent tests for the AgentOrchestrator.
-Hardware: Intel i3 7th Gen · 12GB RAM · Ollama + Groq API
+NEXUS AI v4.0 — AgentOrchestrator tests.
+
+The orchestrator is a three-tier LangGraph ReAct agent:
+  1. CHAT_ONLY     → streamed response voice, no tools
+  2. DETERMINISTIC → direct tool call from a pattern, no LLM
+  3. PLANNER       → full ReAct loop
 
 Covers:
-1. Orchestrator singleton creation and initialization
-2. Full run cycle with mocked dependencies
-3. Intent classification node
-4. Context loading node
-5. Agent reasoning node
-6. Tool execution and capability gap detection
-7. Memory write integration
-8. Error handling and fallback behavior
+1. Initialization, singleton, and tool-executor wiring
+2. Three-tier routing
+3. Chat-only path (streamed response + state update)
+4. Deterministic path (verified tool execution + templated response)
+5. Planner path (streaming from the ReAct agent)
+6. Tool-result verification
 """
 
 import pytest
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock, AsyncMock, patch
 from typing import Dict, Any
 
-from nexus_brain.agent_state import NexusState, make_initial_state, GraphNode
+from nexus_brain.agent_state import NexusState, make_initial_state
+
+
+# ─── Helpers ──────────────────────────────────────────────────────────────────
+
+
+class FakeTracer:
+    """Minimal tracer stand-in (records marks, no timing side effects)."""
+
+    def __init__(self):
+        self.request_id = "req-test-001"
+        self.marks = []
+
+    def start_request(self, input_type: str = "text", user_input: str = ""):
+        self.marks.append("start_request")
+        return SimpleNamespace(
+            request_id=self.request_id,
+            spans=[SimpleNamespace(start_ns=0)],
+        )
+
+    def mark(self, name: str, **metadata) -> None:
+        self.marks.append(name)
+
+    def set_routed_intent(self, intent: str) -> None:
+        self.intent = intent
+
+    def end_request(self):
+        self.ended = True
+
+
+def make_orchestrator(tool_executor=None):
+    """Build an AgentOrchestrator with all heavy dependencies mocked out."""
+    from nexus_brain.orchestrator import AgentOrchestrator
+
+    orch = AgentOrchestrator()
+
+    llm_router = MagicMock()
+
+    async def _empty_stream(*args, **kwargs):
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    llm_router.stream = _empty_stream
+    llm_router.generate = AsyncMock()
+    orch._llm_router = llm_router
+
+    orch._tts_engine = MagicMock()
+    orch._tts_engine.say = AsyncMock()
+
+    agent_executor = MagicMock()
+
+    async def _astream(*args, **kwargs):
+        return
+        yield  # pragma: no cover
+
+    agent_executor.astream = _astream
+    orch._agent_executor = agent_executor
+
+    if tool_executor is not None:
+        orch.set_tool_executor(tool_executor)
+    return orch
+
+
+def chat_tokens(*tokens):
+    """Return an async generator that streams the given tokens."""
+
+    async def stream(*args, **kwargs):
+        for t in tokens:
+            yield t
+
+    return stream
+
+
+def planner_chunks(*contents):
+    """Return an async generator yielding LangGraph-style value chunks."""
+
+    async def astream(*args, **kwargs):
+        for content in contents:
+            msg = SimpleNamespace(content=content)
+            yield {"messages": [msg]}
+
+    return astream
 
 
 # ─── Fixtures ──────────────────────────────────────────────────────────────────
 
+
 @pytest.fixture(scope="function")
 def mock_tool_executor():
     """Mock tool executor that returns successful results."""
+
     async def executor(tool_name: str, tool_input: Dict[str, Any], is_ui: bool) -> str:
-        return json.dumps({"success": True, "result": f"Executed {tool_name}"})
+        return json.dumps(
+            {"success": True, "result": f"Executed {tool_name}", "verified": True}
+        )
+
     return executor
 
 
 @pytest.fixture(scope="function")
 def mock_tool_executor_failing():
     """Mock tool executor that returns errors."""
+
     async def executor(tool_name: str, tool_input: Dict[str, Any], is_ui: bool) -> str:
-        return json.dumps({"success": False, "error": f"ModuleNotFoundError: No module named '{tool_name}'"})
+        return json.dumps(
+            {
+                "success": False,
+                "error": f"ModuleNotFoundError: No module named '{tool_name}'",
+            }
+        )
+
     return executor
 
 
 # ─── Test Classes ──────────────────────────────────────────────────────────────
 
+
 class TestOrchestratorInit:
     """Tests for orchestrator initialization and singleton."""
 
     def test_get_orchestrator_singleton(self):
-        """Test that get_orchestrator returns a singleton."""
+        """get_orchestrator returns a cached instance."""
         from nexus_brain.orchestrator import get_orchestrator
+
         o1 = get_orchestrator()
         o2 = get_orchestrator()
         assert o1 is o2
 
     def test_orchestrator_initializes_with_defaults(self):
-        """Test orchestrator has default attributes after init."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
+        """The orchestrator wires up settings, audit logger, LLM router, agent, and queues."""
+        orch = make_orchestrator()
+
         assert orch._settings is not None
         assert orch._audit_logger is not None
         assert orch._llm_router is not None
-        assert orch._classifier is not None
-        assert orch._context_builder is not None
-        assert orch._tool_executor is None  # Must be set explicitly
+        assert orch._agent_executor is not None
+        assert orch._memory is not None  # LangGraph checkpointer
+        assert orch._output_queue is None  # Set explicitly via set_queues
+        assert orch._progress_queue is None
+
+    def test_tool_executor_defaults_to_registry(self):
+        """A fresh orchestrator wires a registry-backed tool executor during init."""
+        from nexus_brain.orchestrator import AgentOrchestrator
+
+        orch = AgentOrchestrator()
+        assert orch._tool_executor is not None
+        assert callable(orch._tool_executor)
 
     def test_set_tool_executor(self):
-        """Test that set_tool_executor sets the executor."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
+        """set_tool_executor stores the executor for direct tool calls."""
+        orch = make_orchestrator()
 
         async def dummy_executor(name, inp, ui):
             return '{"success": true}'
-        
-        orch.set_tool_executor(dummy_executor)
-        assert orch._tool_executor is not None
 
-    def test_set_queues(self, event_loop):
-        """Test that set_queues configures output and progress queues."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
+        orch.set_tool_executor(dummy_executor)
+        assert orch._tool_executor is dummy_executor
+
+    def test_set_queues(self):
+        """set_queues configures output and progress queues on the bus."""
+        orch = make_orchestrator()
         oq = asyncio.Queue()
         pq = asyncio.Queue()
-        previous_queues = (orch._output_queue, orch._progress_queue)
-        try:
+
+        with patch.object(orch._event_bus, "set_queues") as mock_set:
             orch.set_queues(oq, pq)
-            assert orch._output_queue is oq
-            assert orch._progress_queue is pq
-        finally:
-            orch.set_queues(*previous_queues)
+            mock_set.assert_called_once_with(oq, pq)
+
+        assert orch._output_queue is oq
+        assert orch._progress_queue is pq
 
 
-class TestOrchestratorRun:
-    """Tests for the main run cycle."""
+class TestRouting:
+    """Tests for the three-tier router."""
+
+    def test_greeting_routes_to_chat_only(self):
+        from nexus_brain.orchestrator import route_request, RouteTier
+
+        tier, tool, args = route_request("Hello there")
+        assert tier is RouteTier.CHAT_ONLY
+        assert tool is None
+        assert args is None
+
+    def test_thanks_routes_to_chat_only(self):
+        from nexus_brain.orchestrator import route_request, RouteTier
+
+        tier, _, _ = route_request("Thanks for your help")
+        assert tier is RouteTier.CHAT_ONLY
+
+    def test_open_notepad_routes_deterministic(self):
+        from nexus_brain.orchestrator import route_request, RouteTier
+
+        tier, tool, args = route_request("open notepad")
+        assert tier is RouteTier.DETERMINISTIC
+        assert tool == "open_application"
+        assert args == {"name": "notepad"}
+
+    def test_launch_routes_deterministic(self):
+        from nexus_brain.orchestrator import route_request, RouteTier
+
+        tier, tool, args = route_request("launch calc")
+        assert tier is RouteTier.DETERMINISTIC
+        assert tool == "open_application"
+        assert args["name"] == "calc"
+
+    def test_complex_request_routes_to_planner(self):
+        from nexus_brain.orchestrator import route_request, RouteTier
+
+        tier, tool, args = route_request("Summarize the latest news and draft an email")
+        assert tier is RouteTier.PLANNER
+        assert tool is None
+        assert args is None
+
+    def test_case_insensitive(self):
+        from nexus_brain.orchestrator import route_request, RouteTier
+
+        tier, _, _ = route_request("OPEN NOTEPAD")
+        assert tier is RouteTier.DETERMINISTIC
+
+
+class TestChatOnlyPath:
+    """Tests for the streamed chat-only fast path."""
 
     @pytest.mark.asyncio
-    async def test_run_basic_flow(self, mock_settings, mock_tool_executor):
-        """Test basic run flow with intent classification and response."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
-        orch.set_tool_executor(mock_tool_executor)
+    async def test_chat_path_streams_response(self):
+        """A greeting streams tokens, speaks, and fills in the final state."""
+        orch = make_orchestrator()
+        orch._llm_router.stream = chat_tokens("Hello", "! How can I help?")
 
-        # Mock classifier to return simple_command
-        with patch.object(orch._classifier, 'classify', new_callable=AsyncMock) as mock_classify:
-            from nexus_brain.intent_classifier import ClassificationResult
-            mock_classify.return_value = ClassificationResult(
-                intent="simple_command", confidence=0.95,
-                reasoning="Rule match", latency_ms=1.0,
-                model_used="rule_based", needs_full_agent=False,
-            )
+        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
+            state = await orch.run("Hello there", session_context={})
 
-            state = await orch.run("Hello", session_context={})
+        assert state["user_input"] == "Hello there"
+        assert state["route_tier"] == "chat_only"
+        assert state["intent"] == "chat"
+        assert state["final_response"] == "Hello! How can I help?"
+        assert state["llm_calls"] == 1
+        assert state["session_id"]
+        assert state["total_duration_ms"] >= 0
 
-        assert state is not None
-        assert state.get("user_input") == "Hello"
-        assert state.get("intent") == "simple_command"
-        assert state.get("session_id") is not None
-        assert state.get("total_duration_ms", 0) > 0
+        orch._tts_engine.say.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_run_with_session_context(self, mock_settings, mock_tool_executor):
-        """Test run with session context including working memory and history."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
-        orch.set_tool_executor(mock_tool_executor)
+    async def test_chat_path_sends_voice_role_messages(self):
+        """The chat path streams through the 'voice' role with a chat system prompt."""
+        orch = make_orchestrator()
+        orch._llm_router.stream = chat_tokens("Hi")
+
+        captured = {}
+
+        async def capture_stream(messages, **kwargs):
+            captured["messages"] = messages
+            captured["kwargs"] = kwargs
+            return
+            yield  # pragma: no cover
+
+        orch._llm_router.stream = capture_stream
+
+        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
+            await orch.run("Hello there")
+
+        assert captured["kwargs"].get("role") == "voice"
+        assert captured["messages"][0]["role"] == "system"
+        assert captured["messages"][1]["content"] == "Hello there"
+
+    @pytest.mark.asyncio
+    async def test_run_with_session_context(self):
+        """Session context is captured into the initial state."""
+        orch = make_orchestrator()
+        orch._llm_router.stream = chat_tokens("Hi")
 
         session = {
             "working_memory": [{"key": "test", "value": "value"}],
             "history": [{"role": "user", "content": "Previous message"}],
         }
 
-        with patch.object(orch._classifier, 'classify', new_callable=AsyncMock) as mock_classify:
-            from nexus_brain.intent_classifier import ClassificationResult
-            mock_classify.return_value = ClassificationResult(
-                intent="chat", confidence=0.9, reasoning="Chat pattern",
-                latency_ms=1.0, model_used="rule_based", needs_full_agent=False,
-            )
+        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
+            state = await orch.run("Hello", session_context=session)
 
-            state = await orch.run("Hi", session_context=session)
-
-        assert state is not None
-        assert len(state.get("working_memory", [])) > 0
+        assert state["working_memory"] == [{"key": "test", "value": "value"}]
+        assert state["conversation_history"] == [
+            {"role": "user", "content": "Previous message"}
+        ]
 
     @pytest.mark.asyncio
-    async def test_run_intent_classify_node(self, mock_settings):
-        """Test the intent classification node directly."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
+    async def test_tts_failure_does_not_break_chat_path(self):
+        """A TTS error is swallowed; the response is still returned."""
+        orch = make_orchestrator()
+        orch._llm_router.stream = chat_tokens("Hello")
+        orch._tts_engine.say = AsyncMock(side_effect=RuntimeError("no audio device"))
 
-        state = make_initial_state(
-            user_input="Open VS Code",
-            session_id="test-session-001",
+        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
+            state = await orch.run("Hello there")
+
+        assert state["final_response"] == "Hello"
+
+
+class TestDeterministicPath:
+    """Tests for the verified direct-tool-call fast path."""
+
+    @pytest.mark.asyncio
+    async def test_open_notepad_success(self, mock_tool_executor):
+        """A verified open_application call produces a templated success response."""
+        orch = make_orchestrator(mock_tool_executor)
+
+        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
+            state = await orch.run("open notepad")
+
+        assert state["route_tier"] == "deterministic"
+        assert state["intent"] == "simple_command"
+        assert state["llm_calls"] == 0
+        assert state["final_response"] == "Opened notepad."
+        orch._tts_engine.say.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_deterministic_failure_uses_failure_template(
+        self, mock_tool_executor_failing
+    ):
+        """A failed tool call produces a templated failure response."""
+        orch = make_orchestrator(mock_tool_executor_failing)
+
+        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
+            state = await orch.run("open notepad")
+
+        assert state["final_response"].startswith("Couldn't open notepad.")
+        assert "ModuleNotFoundError" in state["final_response"]
+
+    @pytest.mark.asyncio
+    async def test_deterministic_path_reports_tool_call(self, mock_tool_executor):
+        """The tool executor receives the routed name and args."""
+        calls = []
+
+        async def recording_executor(tool_name, tool_input, is_ui):
+            calls.append((tool_name, tool_input, is_ui))
+            return json.dumps({"success": True, "result": "ok", "verified": True})
+
+        orch = make_orchestrator(recording_executor)
+
+        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
+            await orch.run("open calculator")
+
+        assert calls == [("open_application", {"name": "calculator"}, False)]
+
+
+class TestExecuteToolVerified:
+    """Tests for _execute_tool_verified result parsing."""
+
+    @pytest.mark.asyncio
+    async def test_verified_success(self, mock_tool_executor):
+        orch = make_orchestrator(mock_tool_executor)
+        result = await orch._execute_tool_verified(
+            "req-1", "t01_system_command", {"command": "dir"}
         )
 
-        with patch.object(orch._classifier, 'classify', new_callable=AsyncMock) as mock_classify:
-            from nexus_brain.intent_classifier import ClassificationResult
-            mock_classify.return_value = ClassificationResult(
-                intent="simple_command", confidence=0.95,
-                reasoning="Start word match: open", latency_ms=1.2,
-                model_used="rule_based", needs_full_agent=False,
-            )
-
-            result = await orch._run_intent_classify(state)
-
-        assert result.get("intent") == "simple_command"
-        assert result.get("confidence") == 0.95
+        assert result.success is True
+        assert result.verified is True
+        assert result.result == "Executed t01_system_command"
+        assert result.error is None
 
     @pytest.mark.asyncio
-    async def test_run_context_load_node(self, mock_settings, mock_tool_executor):
-        """Test the context loading node."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
-        orch.set_tool_executor(mock_tool_executor)
+    async def test_unverified_success(self):
+        """Non-JSON output is treated as a successful but unverified result."""
 
-        state = make_initial_state(
-            user_input="List my files",
-            session_id="test-session-002",
+        async def executor(tool_name, tool_input, is_ui):
+            return "plain text output"
+
+        orch = make_orchestrator(executor)
+        result = await orch._execute_tool_verified("req-1", "t01_system_command", {})
+
+        assert result.success is True
+        assert result.verified is False
+        assert result.result == "plain text output"
+
+    @pytest.mark.asyncio
+    async def test_tool_error(self, mock_tool_executor_failing):
+        orch = make_orchestrator(mock_tool_executor_failing)
+        result = await orch._execute_tool_verified("req-1", "t99_missing", {})
+
+        assert result.success is False
+        assert "ModuleNotFoundError" in (result.error or "")
+
+    @pytest.mark.asyncio
+    async def test_executor_raises(self):
+        """An executor that raises produces a failed ToolResult, not an exception."""
+
+        async def executor(tool_name, tool_input, is_ui):
+            raise RuntimeError("boom")
+
+        orch = make_orchestrator(executor)
+        result = await orch._execute_tool_verified("req-1", "t01_system_command", {})
+
+        assert result.success is False
+        assert "boom" in (result.error or "")
+
+    @pytest.mark.asyncio
+    async def test_no_executor_set(self):
+        """A missing tool executor produces a failed ToolResult with a clear error."""
+        orch = make_orchestrator()
+        orch._tool_executor = (
+            None  # Init wires a registry-backed executor; clear it to hit the guard.
         )
-        state["intent"] = "simple_command"
+        result = await orch._execute_tool_verified("req-1", "t01_system_command", {})
 
-        with patch.object(orch._context_builder, 'build_prompt', new_callable=AsyncMock) as mock_build:
-            mock_build.return_value = "You are NEXUS AI. Test system prompt."
-            result = await orch._run_context_load(state)
+        assert result.success is False
+        assert "Tool executor not set" in (result.error or "")
 
-        assert result.get("system_prompt") is not None
-        assert "NEXUS AI" in result.get("system_prompt", "")
+
+class TestPlannerPath:
+    """Tests for the full ReAct planner path."""
 
     @pytest.mark.asyncio
-    async def test_agent_reason_node(self, mock_settings, mock_tool_executor):
-        """Test the agent reasoning node."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
-        orch.set_tool_executor(mock_tool_executor)
+    async def test_planner_streams_response(self):
+        """The planner path accumulates streamed content into the final response."""
+        orch = make_orchestrator()
+        orch._agent_executor.astream = planner_chunks("Task ", "completed.")
 
-        state = make_initial_state(
-            user_input="Hello",
-            session_id="test-session-003",
+        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
+            state = await orch.run("Research the best noise-cancelling headphones")
+
+        assert state["route_tier"] == "planner"
+        assert state["intent"] == "general"
+        assert state["final_response"] == "Task completed."
+        orch._tts_engine.say.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_planner_empty_stream_defaults_response(self):
+        """An empty planner stream falls back to a generic completion message."""
+        orch = make_orchestrator()
+
+        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
+            state = await orch.run("Research the best noise-cancelling headphones")
+
+        assert state["final_response"] == "Task completed."
+
+    @pytest.mark.asyncio
+    async def test_planner_tool_call_json_is_not_spoken(self):
+        """Chunks that look like tool-call JSON are filtered from the spoken response."""
+        orch = make_orchestrator()
+        orch._agent_executor.astream = planner_chunks(
+            '{"tool": "web_search", "input": {"query": "x"}}',
+            "Here is the answer.",
         )
-        state["system_prompt"] = "You are NEXUS AI."
 
-        with patch.object(orch._llm_router, 'generate', new_callable=AsyncMock) as mock_gen:
-            from nexus_brain.llm_router import LLMResponse
-            mock_gen.return_value = LLMResponse(
-                content="Hello! How can I help you today?",
-                provider="groq", model="llama-3.3-70b-versatile",
-            )
+        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
+            state = await orch.run("Research the best noise-cancelling headphones")
 
-            result = await orch._run_agent_reason(state)
+        assert state["final_response"] == "Here is the answer."
 
-        assert result.get("final_response") is not None
-        assert "Hello" in result.get("final_response", "")
+
+class TestConcurrency:
+    """Tests for run-lock/concurrency bookkeeping."""
 
     @pytest.mark.asyncio
-    async def test_tool_execute_node(self, mock_settings, mock_tool_executor):
-        """Test the tool execution node."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
-        orch.set_tool_executor(mock_tool_executor)
+    async def test_active_runs_released_after_run(self):
+        """_active_runs is decremented even when a run completes."""
+        orch = make_orchestrator()
+        orch._llm_router.stream = chat_tokens("Hi")
 
-        state = make_initial_state(
-            user_input="Run a command",
-            session_id="test-session-004",
-        )
-        state["iteration_count"] = 1
+        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
+            await orch.run("Hello there")
 
-        result = await orch._run_tool_execute(state, "t01_system_command", {"command": "dir"}, False)
-
-        assert f"tool_{state['iteration_count']}" in result.get("tool_outputs", {})
-        output = result["tool_outputs"][f"tool_{state['iteration_count']}"]
-        assert "Executed" in output
-
-    def test_detect_capability_gap(self, mock_settings):
-        """Test capability gap detection logic."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
-
-        # No errors — no gap
-        state = make_initial_state("test", "test-sid")
-        assert orch._detect_capability_gap(state) is None
-
-        # ModuleNotFoundError — gap detected
-        state["errors"] = [{
-            "node": GraphNode.TOOL_EXECUTE,
-            "tool": "t99_missing",
-            "error": "ModuleNotFoundError: No module named 't99_missing'",
-            "timestamp": "00:00:00",
-        }]
-        gap = orch._detect_capability_gap(state)
-        assert gap is not None
-        assert "t99_missing" in gap
-
-        # ImportError — gap detected
-        state["errors"] = [{
-            "node": GraphNode.TOOL_EXECUTE,
-            "tool": "custom_tool",
-            "error": "ImportError: cannot import name 'missing_dep'",
-            "timestamp": "00:00:00",
-        }]
-        gap = orch._detect_capability_gap(state)
-        assert gap is not None
+        assert orch._active_runs == 0
 
     @pytest.mark.asyncio
-    async def test_memory_write_node(self, mock_settings, mock_tool_executor):
-        """Test the memory write node."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
-        orch.set_tool_executor(mock_tool_executor)
+    async def test_active_runs_released_on_error(self):
+        """_active_runs is decremented when the underlying path raises."""
+        orch = make_orchestrator()
 
-        state = make_initial_state(
-            user_input="Test memory",
-            session_id="test-session-005",
-        )
-        state["final_response"] = "Task completed."
-        state["total_duration_ms"] = 100.0
+        async def failing_stream(*args, **kwargs):
+            raise RuntimeError("llm down")
+            yield  # pragma: no cover
 
-        with patch.object(orch._memory_manager, 'store_episodic') as mock_store:
-            result = await orch._run_memory_write(state)
-            mock_store.assert_called_once()
+        orch._llm_router.stream = failing_stream
 
-        assert result is not None
+        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
+            with pytest.raises(RuntimeError):
+                await orch.run("Hello there")
 
-
-class TestToolCallExtraction:
-    """Tests for tool call extraction from LLM responses."""
-
-    def test_extract_structured_tool_call(self, mock_settings):
-        """Test extraction of structured TOOL CALL: format."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
-
-        state = make_initial_state("test", "test-sid")
-        state["_last_llm_response"] = "TOOL CALL: t02_file_manager\nPARAMS: {\"path\": \".\"}"
-
-        tool_name, tool_input, is_ui = orch._extract_tool_call(state)
-        assert tool_name == "t02_file_manager"
-        assert tool_input is not None
-        assert tool_input.get("path") == "."
-
-    def test_extract_markdown_tool_call(self, mock_settings):
-        """Test extraction of markdown ```tool format."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
-
-        state = make_initial_state("test", "test-sid")
-        state["_last_llm_response"] = '```tool\n{"tool": "t03_web_search", "input": {"query": "test"}}\n```'
-
-        tool_name, tool_input, is_ui = orch._extract_tool_call(state)
-        assert tool_name == "t03_web_search"
-        assert tool_input is not None
-        assert tool_input.get("query") == "test"
-
-    def test_no_tool_call(self, mock_settings):
-        """Test when no tool call is present."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
-
-        state = make_initial_state("test", "test-sid")
-        state["_last_llm_response"] = "I'll answer directly."
-
-        tool_name, tool_input, is_ui = orch._extract_tool_call(state)
-        assert tool_name is None
-
-    def test_extract_with_invalid_json(self, mock_settings):
-        """Test extraction with malformed JSON."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
-
-        state = make_initial_state("test", "test-sid")
-        state["_last_llm_response"] = "TOOL CALL: t01_system_command\nPARAMS: not-json"
-
-        tool_name, tool_input, is_ui = orch._extract_tool_call(state)
-        assert tool_name == "t01_system_command"
-        assert tool_input is not None
-        assert "raw" in tool_input
-
-
-class TestResponseFormatting:
-    """Tests for response formatting logic."""
-
-    @pytest.mark.asyncio
-    async def test_response_format_with_output(self, mock_settings):
-        """Test formatting response from tool outputs."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
-
-        state = make_initial_state("test", "test-sid")
-        state["tool_outputs"] = {
-            "tool_1": json.dumps({"success": True, "result": "File list retrieved"}),
-        }
-
-        result = await orch._run_response_format(state)
-        assert result.get("final_response") is not None
-        assert "File list" in result["final_response"]
-
-    @pytest.mark.asyncio
-    async def test_response_format_empty(self, mock_settings):
-        """Test formatting response when no outputs exist."""
-        from nexus_brain.orchestrator import get_orchestrator
-        orch = get_orchestrator()
-
-        state = make_initial_state("test", "test-sid")
-        result = await orch._run_response_format(state)
-        assert result.get("final_response") is not None
-        assert "completed" in result["final_response"].lower()
+        assert orch._active_runs == 0

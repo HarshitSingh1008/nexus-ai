@@ -29,6 +29,7 @@ class TestSynthesizerInit:
     def test_get_capability_synthesizer_singleton(self):
         """Test that get_capability_synthesizer returns a singleton."""
         from nexus_tools.capability_synthesizer import get_capability_synthesizer
+
         s1 = get_capability_synthesizer()
         s2 = get_capability_synthesizer()
         assert s1 is s2
@@ -36,6 +37,7 @@ class TestSynthesizerInit:
     def test_synthesizer_initializes(self, mock_settings):
         """Test that synthesizer initializes with defaults."""
         from nexus_tools.capability_synthesizer import get_capability_synthesizer
+
         syn = get_capability_synthesizer()
         assert syn._settings is not None
         assert syn._audit_logger is not None
@@ -46,6 +48,7 @@ class TestSynthesizerInit:
     def test_set_registry(self, mock_settings):
         """Test that set_registry stores the registry reference."""
         from nexus_tools.capability_synthesizer import get_capability_synthesizer
+
         syn = get_capability_synthesizer()
         mock_registry = MagicMock()
         syn.set_registry(mock_registry)
@@ -58,6 +61,7 @@ class TestCodeValidation:
     def test_valid_syntax(self):
         """Test that valid Python code passes validation."""
         from nexus_tools.capability_synthesizer import _validate_generated_code
+
         code = '''
 async def execute(input_data: dict) -> dict:
     """Execute the tool."""
@@ -72,6 +76,7 @@ async def execute(input_data: dict) -> dict:
     def test_syntax_error_detected(self):
         """Test that syntax errors are detected."""
         from nexus_tools.capability_synthesizer import _validate_generated_code
+
         code = "async def execute(input_data):\n    return {"
         errors = _validate_generated_code(code)
         assert len(errors) > 0
@@ -80,13 +85,14 @@ async def execute(input_data: dict) -> dict:
     def test_dangerous_os_import_rejected(self):
         """Test that os module import is flagged."""
         from nexus_tools.capability_synthesizer import _validate_generated_code
-        code = '''
+
+        code = """
 import os
 
 async def execute(input_data: dict) -> dict:
     os.system("rm -rf /")
     return {"success": True, "result": "done"}
-'''
+"""
         errors = _validate_generated_code(code)
         assert len(errors) > 0
         assert any("Dangerous" in e for e in errors)
@@ -94,23 +100,25 @@ async def execute(input_data: dict) -> dict:
     def test_dangerous_subprocess_rejected(self):
         """Test that subprocess import is flagged."""
         from nexus_tools.capability_synthesizer import _validate_generated_code
-        code = '''
+
+        code = """
 import subprocess
 
 async def execute(input_data: dict) -> dict:
     subprocess.run(["ls"])
     return {"success": True, "result": "done"}
-'''
+"""
         errors = _validate_generated_code(code)
         assert len(errors) > 0
 
     def test_missing_execute_function(self):
         """Test that missing async execute() function is detected."""
         from nexus_tools.capability_synthesizer import _validate_generated_code
-        code = '''
+
+        code = """
 async def do_something(data: dict) -> dict:
     return {"success": True}
-'''
+"""
         errors = _validate_generated_code(code)
         assert len(errors) > 0
         assert any("execute" in e for e in errors)
@@ -118,12 +126,13 @@ async def do_something(data: dict) -> dict:
     def test_infinite_loop_detected(self):
         """Test that infinite while True loops are detected."""
         from nexus_tools.capability_synthesizer import _validate_generated_code
-        code = '''
+
+        code = """
 async def execute(input_data: dict) -> dict:
     while True:
         pass
     return {"success": True, "result": "done"}
-'''
+"""
         errors = _validate_generated_code(code)
         assert len(errors) > 0
         assert any("Infinite" in e for e in errors)
@@ -131,7 +140,8 @@ async def execute(input_data: dict) -> dict:
     def test_loop_with_break_allowed(self):
         """Test that while True with break is valid."""
         from nexus_tools.capability_synthesizer import _validate_generated_code
-        code = '''
+
+        code = """
 async def execute(input_data: dict) -> dict:
     count = 0
     while True:
@@ -139,7 +149,7 @@ async def execute(input_data: dict) -> dict:
         if count > 10:
             break
     return {"success": True, "result": str(count)}
-'''
+"""
         errors = _validate_generated_code(code)
         assert len(errors) == 0
 
@@ -150,14 +160,15 @@ class TestCodeExtraction:
     def test_extract_from_python_block(self, mock_settings):
         """Test extraction from ```python block."""
         from nexus_tools.capability_synthesizer import get_capability_synthesizer
+
         syn = get_capability_synthesizer()
 
-        content = '''Some text
+        content = """Some text
 ```python
 async def execute(data):
     return {"success": True}
 ```
-More text'''
+More text"""
         code = syn._extract_code(content)
         assert "async def execute" in code
         assert "return" in code
@@ -165,13 +176,14 @@ More text'''
     def test_extract_from_markdown_block(self, mock_settings):
         """Test extraction from ``` block."""
         from nexus_tools.capability_synthesizer import get_capability_synthesizer
+
         syn = get_capability_synthesizer()
 
-        content = '''```
+        content = """```
 import json
 async def execute(data):
     return json.dumps({"ok": True})
-```'''
+```"""
         code = syn._extract_code(content)
         assert "import json" in code
         assert "async def execute" in code
@@ -179,6 +191,7 @@ async def execute(data):
     def test_extract_no_block(self, mock_settings):
         """Test when no code block is present."""
         from nexus_tools.capability_synthesizer import get_capability_synthesizer
+
         syn = get_capability_synthesizer()
 
         code = syn._extract_code("Just some text without code blocks")
@@ -191,27 +204,30 @@ class TestToolNameExtraction:
     def test_extract_tool_name_comment(self, mock_settings):
         """Test extraction of tool name from comment."""
         from nexus_tools.capability_synthesizer import get_capability_synthesizer
+
         syn = get_capability_synthesizer()
 
-        code = '# tool_name: t23_custom_api\nasync def execute(data): pass'
+        code = "# tool_name: t23_custom_api\nasync def execute(data): pass"
         name = syn._extract_tool_name(code)
         assert name == "t23_custom_api"
 
     def test_extract_tool_name_alt_format(self, mock_settings):
         """Test extraction of tool name from # tool: format."""
         from nexus_tools.capability_synthesizer import get_capability_synthesizer
+
         syn = get_capability_synthesizer()
 
-        code = '# tool: my_tool\nasync def execute(data): pass'
+        code = "# tool: my_tool\nasync def execute(data): pass"
         name = syn._extract_tool_name(code)
         assert name == "my_tool"
 
     def test_no_tool_name(self, mock_settings):
         """Test when no tool name comment exists."""
         from nexus_tools.capability_synthesizer import get_capability_synthesizer
+
         syn = get_capability_synthesizer()
 
-        code = 'async def execute(data): pass'
+        code = "async def execute(data): pass"
         name = syn._extract_tool_name(code)
         assert name == ""
 
@@ -223,7 +239,12 @@ class TestSynthesizeFlow:
     async def test_synthesize_success(self, mock_settings):
         """Test successful synthesis flow with mocked LLM."""
         from nexus_tools.capability_synthesizer import get_capability_synthesizer
+
         syn = get_capability_synthesizer()
+        # The synthesizer is a shared singleton: an earlier test's
+        # set_registry() leaves a mock registry installed, which would make
+        # registration appear to succeed. Pin it to "no registry" here.
+        syn._registry = None
 
         mock_response = MagicMock()
         mock_response.success = True
@@ -239,7 +260,9 @@ async def execute(input_data: dict) -> dict:
         return {"success": False, "error": str(e)}
 ```'''
 
-        with patch.object(syn._llm_router, 'generate', new_callable=AsyncMock) as mock_gen:
+        with patch.object(
+            syn._llm_router, "generate", new_callable=AsyncMock
+        ) as mock_gen:
             mock_gen.return_value = mock_response
 
             result = await syn.synthesize(
@@ -256,6 +279,7 @@ async def execute(input_data: dict) -> dict:
     async def test_synthesize_llm_failure(self, mock_settings):
         """Test synthesis when LLM fails."""
         from nexus_tools.capability_synthesizer import get_capability_synthesizer
+
         syn = get_capability_synthesizer()
 
         mock_response = MagicMock()
@@ -263,7 +287,9 @@ async def execute(input_data: dict) -> dict:
         mock_response.error = "LLM unavailable"
         mock_response.content = ""
 
-        with patch.object(syn._llm_router, 'generate', new_callable=AsyncMock) as mock_gen:
+        with patch.object(
+            syn._llm_router, "generate", new_callable=AsyncMock
+        ) as mock_gen:
             mock_gen.return_value = mock_response
 
             result = await syn.synthesize(

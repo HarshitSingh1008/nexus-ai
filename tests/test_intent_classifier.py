@@ -24,124 +24,111 @@ from nexus_brain.agent_state import AgentRoute
 
 
 class TestRuleBasedClassifier:
-    """Tests for rule-based intent classification."""
+    """Tests for the module-level rule-based intent pre-filter."""
 
     def test_simple_command_open(self, mock_settings):
         """Test that 'open' patterns classify as simple_command."""
-        from nexus_brain.intent_classifier import IntentClassifier
-        clf = IntentClassifier()
+        from nexus_brain.intent_classifier import _rule_based_classify
 
-        result = clf._rule_based_classify("open VS Code")
-        assert result == "simple_command"
+        assert _rule_based_classify("open VS Code") == "simple_command"
 
     def test_simple_command_what(self, mock_settings):
         """Test that 'what' patterns classify as simple_command."""
-        from nexus_brain.intent_classifier import IntentClassifier
-        clf = IntentClassifier()
+        from nexus_brain.intent_classifier import _rule_based_classify
 
-        result = clf._rule_based_classify("what is my cpu usage")
-        assert result == "simple_command"
+        assert _rule_based_classify("what is my cpu usage") == "simple_command"
 
     def test_ui_automation_click(self, mock_settings):
         """Test that 'click' patterns classify as ui_automation."""
-        from nexus_brain.intent_classifier import IntentClassifier
-        clf = IntentClassifier()
+        from nexus_brain.intent_classifier import _rule_based_classify
 
-        result = clf._rule_based_classify("click on the start button")
-        assert result == "ui_automation"
+        assert _rule_based_classify("click on the start button") == "ui_automation"
 
     def test_ui_automation_scroll(self, mock_settings):
         """Test that 'scroll' patterns classify as ui_automation."""
-        from nexus_brain.intent_classifier import IntentClassifier
-        clf = IntentClassifier()
+        from nexus_brain.intent_classifier import _rule_based_classify
 
-        result = clf._rule_based_classify("scroll down the page")
-        assert result == "ui_automation"
+        assert _rule_based_classify("scroll down the page") == "ui_automation"
 
     def test_chat_hello(self, mock_settings):
         """Test that 'hello' patterns classify as chat."""
-        from nexus_brain.intent_classifier import IntentClassifier
-        clf = IntentClassifier()
+        from nexus_brain.intent_classifier import _rule_based_classify
 
-        result = clf._rule_based_classify("hello")
-        assert result == "chat"
+        assert _rule_based_classify("hello") == "chat"
 
     def test_chat_thanks(self, mock_settings):
         """Test that 'thanks' patterns classify as chat."""
-        from nexus_brain.intent_classifier import IntentClassifier
-        clf = IntentClassifier()
+        from nexus_brain.intent_classifier import _rule_based_classify
 
-        result = clf._rule_based_classify("thanks for your help")
-        assert result == "chat"
+        assert _rule_based_classify("thanks for your help") == "chat"
 
     def test_capability_synthesis(self, mock_settings):
         """Test that synthesis requests classify correctly."""
-        from nexus_brain.intent_classifier import IntentClassifier
-        clf = IntentClassifier()
+        from nexus_brain.intent_classifier import _rule_based_classify
 
-        result = clf._rule_based_classify("build a tool to parse PDFs")
-        assert result == "capability_synthesis"
+        assert (
+            _rule_based_classify("build a tool to parse PDFs") == "capability_synthesis"
+        )
 
     def test_ambiguous_input_returns_none(self, mock_settings):
         """Test that ambiguous input returns None (needs LLM)."""
-        from nexus_brain.intent_classifier import IntentClassifier
-        clf = IntentClassifier()
+        from nexus_brain.intent_classifier import _rule_based_classify
 
-        result = clf._rule_based_classify("can you help me with something")
-        assert result is None
+        assert _rule_based_classify("can you help me with something") is None
 
 
 class TestLLMClassifier:
-    """Tests for LLM-based classification."""
+    """Tests for LLM-based classification (rules miss → LLMRouter.generate)."""
 
     @pytest.mark.asyncio
     async def test_classify_llm_success(self, mock_settings):
         """Test that classify falls back to LLM for ambiguous inputs."""
         from nexus_brain.intent_classifier import IntentClassifier
+
         clf = IntentClassifier()
 
         mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "message": {
-                "content": '{"intent": "complex_task", "confidence": 0.8, "reasoning": "Multi-step task"}'
-            }
-        }
+        mock_response.success = True
+        mock_response.model = "llama-3.1-8b-instant"
+        mock_response.content = '{"intent": "complex_task", "confidence": 0.8, "reasoning": "Multi-step task"}'
+        mock_router = MagicMock()
+        mock_router.generate = AsyncMock(return_value=mock_response)
 
-        with patch.object(clf, '_get_session', new_callable=AsyncMock) as mock_session:
-            mock_session.return_value.post = AsyncMock(return_value=mock_response)
-
+        with patch.object(clf, "_get_llm_router", return_value=mock_router):
             result = await clf.classify("set up a meeting and send an email")
 
         assert result.intent == "complex_task"
         assert result.confidence == 0.8
         assert result.needs_full_agent is True
+        mock_router.generate.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_classify_llm_failure(self, mock_settings):
         """Test that classify defaults to complex_task on error."""
         from nexus_brain.intent_classifier import IntentClassifier
+
         clf = IntentClassifier()
 
-        with patch.object(clf, '_get_session', new_callable=AsyncMock) as mock_session:
-            mock_session.return_value.post = AsyncMock(side_effect=Exception("Connection refused"))
+        mock_router = MagicMock()
+        mock_router.generate = AsyncMock(side_effect=Exception("Connection refused"))
 
+        with patch.object(clf, "_get_llm_router", return_value=mock_router):
             result = await clf.classify("some random request")
 
         assert result.intent == "complex_task"
         assert result.confidence == 0.3
         assert result.needs_full_agent is True
-        assert "error" in result.reasoning.lower() or "error" in result.reasoning
+        assert "error" in result.reasoning.lower()
 
     @pytest.mark.asyncio
     async def test_classify_rule_takes_precedence(self, mock_settings):
         """Test that rule-based classification takes precedence over LLM."""
         from nexus_brain.intent_classifier import IntentClassifier
+
         clf = IntentClassifier()
 
-        # Should not call LLM at all
-        mock_session = AsyncMock()
-        with patch.object(clf, '_get_session', return_value=mock_session) as mock_get:
+        # Should not call the LLM router at all
+        with patch.object(clf, "_get_llm_router") as mock_get:
             result = await clf.classify("open calculator")
             mock_get.assert_not_called()
 
@@ -152,6 +139,7 @@ class TestLLMClassifier:
     async def test_classify_batch(self, mock_settings):
         """Test batch classification."""
         from nexus_brain.intent_classifier import IntentClassifier
+
         clf = IntentClassifier()
 
         results = await clf.classify_batch(["open notepad", "hello", "click here"])
@@ -167,6 +155,7 @@ class TestResponseParsing:
     def test_parse_valid_json(self, mock_settings):
         """Test parsing a valid JSON response."""
         from nexus_brain.intent_classifier import IntentClassifier
+
         clf = IntentClassifier()
 
         content = '{"intent": "simple_command", "confidence": 0.9, "reasoning": "Test"}'
@@ -177,6 +166,7 @@ class TestResponseParsing:
     def test_parse_with_markdown_fences(self, mock_settings):
         """Test parsing JSON from within markdown fences."""
         from nexus_brain.intent_classifier import IntentClassifier
+
         clf = IntentClassifier()
 
         content = '```json\n{"intent": "complex_task", "confidence": 0.7, "reasoning": "Needs planning"}\n```'
@@ -187,6 +177,7 @@ class TestResponseParsing:
     def test_parse_invalid_intent_defaults(self, mock_settings):
         """Test that unrecognized intents default to clarify."""
         from nexus_brain.intent_classifier import IntentClassifier
+
         clf = IntentClassifier()
 
         content = '{"intent": "unknown_intent", "confidence": 0.5, "reasoning": "?"}'
@@ -197,6 +188,7 @@ class TestResponseParsing:
     def test_fallback_parse(self, mock_settings):
         """Test fallback parsing when JSON fails."""
         from nexus_brain.intent_classifier import IntentClassifier
+
         clf = IntentClassifier()
 
         content = "The intent is simple_command with confidence 0.85"

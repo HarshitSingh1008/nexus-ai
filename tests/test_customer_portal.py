@@ -18,13 +18,37 @@ from unittest.mock import MagicMock, AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
+@pytest.fixture
+def configured_billing_settings():
+    """Patch customer_portal.get_settings so tier→price mapping resolves.
+
+    Without price IDs, create_checkout returns a stub URL and never calls
+    the payment provider.
+    """
+    settings = MagicMock()
+    settings.STRIPE_PRICE_PERSONAL_PRO_MONTHLY = "price_pp_monthly"
+    settings.STRIPE_PRICE_PERSONAL_PRO_ANNUAL = "price_pp_annual"
+    settings.STRIPE_PRICE_TEAM_MONTHLY = "price_team_monthly"
+    settings.STRIPE_PRICE_ENTERPRISE_ANNUAL = "price_ent_annual"
+    with patch(
+        "nexus_cloud_backend.billing.customer_portal.get_settings",
+        return_value=settings,
+    ):
+        yield settings
+
+
 class TestCheckoutEndpoint:
     """Tests for the /portal/checkout endpoint."""
 
     @pytest.mark.asyncio
-    async def test_checkout_valid_tier_creates_session(self):
+    async def test_checkout_valid_tier_creates_session(
+        self, configured_billing_settings
+    ):
         """Test that a valid tier creates a checkout session."""
-        from nexus_cloud_backend.billing.customer_portal import create_checkout, CheckoutRequest
+        from nexus_cloud_backend.billing.customer_portal import (
+            create_checkout,
+            CheckoutRequest,
+        )
 
         mock_db = AsyncMock()
         request = CheckoutRequest(tier="personal_pro")
@@ -32,10 +56,14 @@ class TestCheckoutEndpoint:
         # Mock the provider
         mock_provider = MagicMock()
         mock_provider.create_checkout = MagicMock()
-        mock_provider.create_checkout.return_value.url = "https://checkout.stripe.com/test"
+        mock_provider.create_checkout.return_value.url = (
+            "https://checkout.stripe.com/test"
+        )
         mock_provider.create_checkout.return_value.session_id = "cs_test_123"
 
-        with patch("nexus_cloud_backend.billing.customer_portal.get_provider") as mock_get_provider:
+        with patch(
+            "nexus_cloud_backend.billing.customer_portal.get_provider"
+        ) as mock_get_provider:
             mock_get_provider.return_value = mock_provider
 
             result = await create_checkout(request, mock_db)
@@ -46,7 +74,10 @@ class TestCheckoutEndpoint:
     @pytest.mark.asyncio
     async def test_checkout_invalid_tier_returns_400(self):
         """Test that an invalid tier returns 400."""
-        from nexus_cloud_backend.billing.customer_portal import create_checkout, CheckoutRequest
+        from nexus_cloud_backend.billing.customer_portal import (
+            create_checkout,
+            CheckoutRequest,
+        )
         from fastapi import HTTPException
 
         mock_db = AsyncMock()
@@ -58,17 +89,26 @@ class TestCheckoutEndpoint:
         assert "Invalid tier" in exc_info.value.detail
 
     @pytest.mark.asyncio
-    async def test_checkout_provider_error_returns_502(self):
+    async def test_checkout_provider_error_returns_502(
+        self, configured_billing_settings
+    ):
         """Test that provider errors return 502."""
-        from nexus_cloud_backend.billing.customer_portal import create_checkout, CheckoutRequest
+        from nexus_cloud_backend.billing.customer_portal import (
+            create_checkout,
+            CheckoutRequest,
+        )
         from fastapi import HTTPException
 
         mock_db = AsyncMock()
         request = CheckoutRequest(tier="personal_pro")
 
-        with patch("nexus_cloud_backend.billing.customer_portal.get_provider") as mock_get_provider:
+        with patch(
+            "nexus_cloud_backend.billing.customer_portal.get_provider"
+        ) as mock_get_provider:
             mock_provider = MagicMock()
-            mock_provider.create_checkout.side_effect = Exception("Provider unavailable")
+            mock_provider.create_checkout.side_effect = Exception(
+                "Provider unavailable"
+            )
             mock_get_provider.return_value = mock_provider
 
             with pytest.raises(HTTPException) as exc_info:
@@ -77,17 +117,24 @@ class TestCheckoutEndpoint:
             assert "Payment provider error" in exc_info.value.detail
 
     @pytest.mark.asyncio
-    async def test_checkout_team_tier(self):
+    async def test_checkout_team_tier(self, configured_billing_settings):
         """Test that Team tier creates a checkout."""
-        from nexus_cloud_backend.billing.customer_portal import create_checkout, CheckoutRequest
+        from nexus_cloud_backend.billing.customer_portal import (
+            create_checkout,
+            CheckoutRequest,
+        )
 
         mock_db = AsyncMock()
         request = CheckoutRequest(tier="team")
 
-        with patch("nexus_cloud_backend.billing.customer_portal.get_provider") as mock_get_provider:
+        with patch(
+            "nexus_cloud_backend.billing.customer_portal.get_provider"
+        ) as mock_get_provider:
             mock_provider = MagicMock()
             mock_provider.create_checkout = MagicMock()
-            mock_provider.create_checkout.return_value.url = "https://checkout.stripe.com/team"
+            mock_provider.create_checkout.return_value.url = (
+                "https://checkout.stripe.com/team"
+            )
             mock_provider.create_checkout.return_value.session_id = "cs_team_001"
             mock_get_provider.return_value = mock_provider
 
@@ -96,17 +143,24 @@ class TestCheckoutEndpoint:
             assert result["session_id"] == "cs_team_001"
 
     @pytest.mark.asyncio
-    async def test_checkout_enterprise_tier(self):
+    async def test_checkout_enterprise_tier(self, configured_billing_settings):
         """Test that Enterprise tier creates a checkout."""
-        from nexus_cloud_backend.billing.customer_portal import create_checkout, CheckoutRequest
+        from nexus_cloud_backend.billing.customer_portal import (
+            create_checkout,
+            CheckoutRequest,
+        )
 
         mock_db = AsyncMock()
         request = CheckoutRequest(tier="enterprise")
 
-        with patch("nexus_cloud_backend.billing.customer_portal.get_provider") as mock_get_provider:
+        with patch(
+            "nexus_cloud_backend.billing.customer_portal.get_provider"
+        ) as mock_get_provider:
             mock_provider = MagicMock()
             mock_provider.create_checkout = MagicMock()
-            mock_provider.create_checkout.return_value.url = "https://checkout.stripe.com/enterprise"
+            mock_provider.create_checkout.return_value.url = (
+                "https://checkout.stripe.com/enterprise"
+            )
             mock_provider.create_checkout.return_value.session_id = "cs_ent_001"
             mock_get_provider.return_value = mock_provider
 
@@ -117,7 +171,10 @@ class TestCheckoutEndpoint:
     @pytest.mark.asyncio
     async def test_checkout_free_tier_rejected(self):
         """Test that 'free' is rejected as a checkout tier."""
-        from nexus_cloud_backend.billing.customer_portal import create_checkout, CheckoutRequest
+        from nexus_cloud_backend.billing.customer_portal import (
+            create_checkout,
+            CheckoutRequest,
+        )
         from fastapi import HTTPException
 
         mock_db = AsyncMock()
@@ -134,15 +191,22 @@ class TestPortalEndpoint:
     @pytest.mark.asyncio
     async def test_portal_creates_session(self):
         """Test that the portal redirect creates a session."""
-        from nexus_cloud_backend.billing.customer_portal import create_portal, PortalRequest
+        from nexus_cloud_backend.billing.customer_portal import (
+            create_portal,
+            PortalRequest,
+        )
 
         mock_db = AsyncMock()
         request = PortalRequest(return_url="https://nexus-ai.dev/account")
 
-        with patch("nexus_cloud_backend.billing.customer_portal.get_provider") as mock_get_provider:
+        with patch(
+            "nexus_cloud_backend.billing.customer_portal.get_provider"
+        ) as mock_get_provider:
             mock_provider = MagicMock()
             mock_provider.create_portal = MagicMock()
-            mock_provider.create_portal.return_value.url = "https://portal.stripe.com/test"
+            mock_provider.create_portal.return_value.url = (
+                "https://portal.stripe.com/test"
+            )
             mock_get_provider.return_value = mock_provider
 
             result = await create_portal(request, mock_db)
@@ -153,12 +217,17 @@ class TestPortalEndpoint:
     @pytest.mark.asyncio
     async def test_portal_fallback_to_stub(self):
         """Test that portal falls back to stub URL when provider fails."""
-        from nexus_cloud_backend.billing.customer_portal import create_portal, PortalRequest
+        from nexus_cloud_backend.billing.customer_portal import (
+            create_portal,
+            PortalRequest,
+        )
 
         mock_db = AsyncMock()
         request = PortalRequest(return_url="https://nexus-ai.dev/account")
 
-        with patch("nexus_cloud_backend.billing.customer_portal.get_provider") as mock_get_provider:
+        with patch(
+            "nexus_cloud_backend.billing.customer_portal.get_provider"
+        ) as mock_get_provider:
             mock_provider = MagicMock()
             mock_provider.create_portal.side_effect = Exception("Not configured")
             mock_get_provider.return_value = mock_provider
@@ -171,16 +240,23 @@ class TestPortalEndpoint:
     @pytest.mark.asyncio
     async def test_portal_with_custom_return_url(self):
         """Test that the portal respects custom return URLs."""
-        from nexus_cloud_backend.billing.customer_portal import create_portal, PortalRequest
+        from nexus_cloud_backend.billing.customer_portal import (
+            create_portal,
+            PortalRequest,
+        )
 
         mock_db = AsyncMock()
         custom_url = "https://app.nexus-ai.dev/settings"
         request = PortalRequest(return_url=custom_url)
 
-        with patch("nexus_cloud_backend.billing.customer_portal.get_provider") as mock_get_provider:
+        with patch(
+            "nexus_cloud_backend.billing.customer_portal.get_provider"
+        ) as mock_get_provider:
             mock_provider = MagicMock()
             mock_provider.create_portal = MagicMock()
-            mock_provider.create_portal.return_value.url = "https://portal.stripe.com/test"
+            mock_provider.create_portal.return_value.url = (
+                "https://portal.stripe.com/test"
+            )
             mock_get_provider.return_value = mock_provider
 
             result = await create_portal(request, mock_db)
@@ -210,7 +286,7 @@ class TestCancelEndpoint:
     @pytest.mark.asyncio
     async def test_cancel_one_click_no_gauntlet(self):
         """Test that cancellation has no retention gauntlet (LAW B6).
-        
+
         The response should be immediate and straightforward, not asking
         the user to confirm multiple times or offering discounts.
         """

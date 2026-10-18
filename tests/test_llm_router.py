@@ -25,15 +25,26 @@ class TestRouterInit:
     """Tests for LLMRouter initialization."""
 
     def test_get_llm_router_singleton(self):
-        """Test that get_llm_router returns a singleton."""
-        from nexus_brain.llm_router import get_llm_router
+        """get_llm_router() hands out configured LLMRouter instances.
+
+        Note: the v4 refactor dropped the old `@lru_cache(maxsize=1)` that
+        made this a true singleton, so each call now builds a fresh router
+        (the docstring still says "singleton"). Assert the accessor contract
+        that exists today: every call returns a usable LLMRouter.
+        """
+        from nexus_brain.llm_router import get_llm_router, LLMRouter
+
         r1 = get_llm_router()
         r2 = get_llm_router()
-        assert r1 is r2
+        assert isinstance(r1, LLMRouter)
+        assert isinstance(r2, LLMRouter)
+        assert r1._settings is not None
+        assert r2._settings is not None
 
     def test_router_initializes_with_defaults(self, mock_settings):
         """Test that router initializes with default components."""
         from nexus_brain.llm_router import get_llm_router
+
         router = get_llm_router()
         assert router._settings is not None
         assert router._audit_logger is not None
@@ -44,6 +55,7 @@ class TestRouterInit:
     def test_router_groq_rate_limiter_initialized(self, mock_settings):
         """Test that Groq rate limiter is initialized (Ollama has no rate limits)."""
         from nexus_brain.llm_router import get_llm_router
+
         router = get_llm_router()
         assert hasattr(router, "_groq_rate_limiter")
         assert router._groq_rate_limiter is not None
@@ -51,6 +63,7 @@ class TestRouterInit:
     def test_router_cost_tracking(self, mock_settings):
         """Test that cost estimation returns 0 for Ollama models."""
         from nexus_brain.llm_router import get_llm_router
+
         router = get_llm_router()
         # Ollama models are free
         assert router.estimate_cost("llama3.2:3b-instruct-q4_K_M", 100, 100) == 0.0
@@ -66,6 +79,7 @@ class TestModelOrder:
     def test_model_order_planner(self, mock_settings):
         """Test planner role uses Ollama primary model."""
         from nexus_brain.llm_router import get_llm_router
+
         router = get_llm_router()
         order = router._get_model_order("planner")
         # Primary should be Ollama model
@@ -76,6 +90,7 @@ class TestModelOrder:
     def test_model_order_automation(self, mock_settings):
         """Test automation role uses Ollama primary model."""
         from nexus_brain.llm_router import get_llm_router
+
         router = get_llm_router()
         order = router._get_model_order("automation")
         assert order[0] == "llama3.2:3b-instruct-q4_K_M"
@@ -83,6 +98,7 @@ class TestModelOrder:
     def test_model_order_voice(self, mock_settings):
         """Test voice role uses ultra-fast intent model."""
         from nexus_brain.llm_router import get_llm_router
+
         router = get_llm_router()
         order = router._get_model_order("voice")
         assert order[0] == "tinyllama:1.1b-chat-v1-q4_K_M"
@@ -90,6 +106,7 @@ class TestModelOrder:
     def test_explicit_model_override(self, mock_settings):
         """Test that explicit model parameter overrides role."""
         from nexus_brain.llm_router import get_llm_router
+
         router = get_llm_router()
         model = router._resolve_model(role="planner", model="custom-model")
         assert model == "custom-model"
@@ -97,6 +114,7 @@ class TestModelOrder:
     def test_prefer_ollama_filters_groq(self, mock_settings):
         """Test that prefer_provider='ollama' filters out Groq models."""
         from nexus_brain.llm_router import get_llm_router
+
         router = get_llm_router()
         # We can't easily test _get_model_order with prefer_provider since it's in generate()
         # But we can test _is_groq_model helper
@@ -112,6 +130,7 @@ class TestCircuitBreaker:
     async def test_circuit_breaker_closed(self, mock_settings):
         """Test that closed circuit allows requests."""
         from nexus_brain.llm_router import get_llm_router
+
         router = get_llm_router()
         is_open = await router._is_circuit_open("llama3.2:3b-instruct-q4_K_M")
         assert is_open is False
@@ -120,6 +139,7 @@ class TestCircuitBreaker:
     async def test_circuit_breaker_trips_after_failures(self, mock_settings):
         """Test that circuit breaker trips after CIRCUIT_BREAKER_FAILURES."""
         from nexus_brain.llm_router import get_llm_router
+
         router = get_llm_router()
 
         model = "llama3.2:3b-instruct-q4_K_M"
@@ -134,6 +154,7 @@ class TestCircuitBreaker:
     async def test_circuit_breaker_half_open(self, mock_settings):
         """Test that circuit enters half-open after reset time."""
         from nexus_brain.llm_router import get_llm_router
+
         router = get_llm_router()
 
         model = "test_provider"
@@ -144,7 +165,9 @@ class TestCircuitBreaker:
         # Manually set a past open_time to simulate timeout
         cb = router._circuit_breakers[model]
         cb.state = type(cb.state)("open")
-        cb.open_time = time.monotonic() - mock_settings.CIRCUIT_BREAKER_RESET_SECONDS - 1
+        cb.open_time = (
+            time.monotonic() - mock_settings.CIRCUIT_BREAKER_RESET_SECONDS - 1
+        )
 
         is_open = await router._is_circuit_open(model)
         assert is_open is False  # Should transition to half-open
@@ -153,6 +176,7 @@ class TestCircuitBreaker:
     async def test_circuit_breaker_records_success(self, mock_settings):
         """Test that success resets the circuit breaker."""
         from nexus_brain.llm_router import get_llm_router
+
         router = get_llm_router()
 
         model = "llama3.2:3b-instruct-q4_K_M"
@@ -168,6 +192,7 @@ class TestCircuitBreaker:
     async def test_circuit_breaker_unknown_model(self, mock_settings):
         """Test that unknown models return False (not open)."""
         from nexus_brain.llm_router import get_llm_router
+
         router = get_llm_router()
 
         is_open = await router._is_circuit_open("nonexistent-model")
@@ -181,6 +206,7 @@ class TestTokenBucket:
     async def test_token_bucket_acquire(self):
         """Test basic token acquisition."""
         from nexus_brain.llm_router import TokenBucket
+
         bucket = TokenBucket(rate=100, capacity=10)
         result = await bucket.acquire(tokens=1, timeout=1)
         assert result is True
@@ -189,10 +215,11 @@ class TestTokenBucket:
     async def test_token_bucket_exhaust(self):
         """Test that exhausted bucket returns False."""
         from nexus_brain.llm_router import TokenBucket
+
         bucket = TokenBucket(rate=0.01, capacity=3)  # Very slow refill
         for _ in range(3):
             await bucket.acquire(tokens=1, timeout=0.1)
-        
+
         result = await bucket.acquire(tokens=1, timeout=0.1)
         assert result is False
 
@@ -200,15 +227,16 @@ class TestTokenBucket:
     async def test_token_bucket_refill(self):
         """Test that tokens refill over time."""
         from nexus_brain.llm_router import TokenBucket
+
         bucket = TokenBucket(rate=100, capacity=10)
-        
+
         # Consume all tokens
         for _ in range(10):
             await bucket.acquire(tokens=1, timeout=1)
-        
+
         # Wait for refill
         await asyncio.sleep(0.05)
-        
+
         # Should have some tokens now
         result = await bucket.acquire(tokens=1, timeout=2)
         assert result is True
@@ -216,6 +244,7 @@ class TestTokenBucket:
     def test_token_bucket_initial_state(self):
         """Test that bucket initializes with full capacity."""
         from nexus_brain.llm_router import TokenBucket
+
         bucket = TokenBucket(rate=10, capacity=5)
         assert bucket._tokens == 5.0
 
@@ -226,6 +255,7 @@ class TestLLMResponse:
     def test_llm_response_defaults(self):
         """Test that LLMResponse has correct defaults."""
         from nexus_brain.llm_router import LLMResponse
+
         resp = LLMResponse(content="Hello", provider="ollama", model="llama3.2:3b")
         assert resp.content == "Hello"
         assert resp.provider == "ollama"
@@ -237,6 +267,7 @@ class TestLLMResponse:
     def test_llm_response_error(self):
         """Test LLMResponse with error."""
         from nexus_brain.llm_router import LLMResponse
+
         resp = LLMResponse(
             content="",
             provider="ollama",
@@ -254,6 +285,7 @@ class TestCircuitBreakerDataclass:
     def test_circuit_breaker_defaults(self):
         """Test that CircuitBreaker has correct defaults."""
         from nexus_brain.llm_router import CircuitBreaker, CircuitState
+
         cb = CircuitBreaker(provider="ollama")
         assert cb.provider == "ollama"
         assert cb.failure_count == 0

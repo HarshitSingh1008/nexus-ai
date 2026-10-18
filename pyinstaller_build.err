@@ -1,0 +1,7 @@
+777 INFO: PyInstaller: 6.22.3, contrib hooks: 2026.8
+797 INFO: Python: 3.12.0
+911 INFO: Platform: Windows-11-10.0.26200-SP0
+933 INFO: Python environment: E:\Codes\nexus-ai\venv
+ERROR: option(s) not allowed:
+  --console/--nowindowed/--windowed/--noconsole
+makespec options not valid when a .spec file is given
