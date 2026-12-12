@@ -525,6 +525,12 @@ class OverlayIntegration:
         """Route transcribed or typed text through the orchestrator."""
         if not self._orchestrator:
             return ""
+        # Barge-in: talking or typing while NEXUS is speaking interrupts TTS immediately
+        if self._tts_engine and self._tts_engine.is_speaking():
+            try:
+                await self._tts_engine.stop()
+            except Exception:
+                pass
         try:
             result = await self._orchestrator.run(text, input_type=input_type)
             return result.get("final_response", "")

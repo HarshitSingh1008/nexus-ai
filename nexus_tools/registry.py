@@ -700,6 +700,12 @@ class ToolRegistry(ServiceBase):
                     if attr_name in ("Any", "Dict", "List", "Optional", "Path", "Callable", "Awaitable", "Tuple", "Set", "Literal"):
                         continue
                     
+                    # Skip imported helpers (e.g. dataclass, field, check_ssrf) — only register
+                    # tools actually defined in this module.
+                    attr_mod = getattr(attr, "__module__", None)
+                    if attr_mod and attr_mod != module_name:
+                        continue
+
                     # A tool must be callable and have either __name__ (function) or name (StructuredTool)
                     has_name = hasattr(attr, "__name__") or hasattr(attr, "name")
                     if not has_name or not callable(attr) or attr_name.startswith("_"):

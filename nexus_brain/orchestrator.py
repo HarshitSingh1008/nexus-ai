@@ -124,7 +124,7 @@ def route_request(
         if pattern.search(text):
             return RouteTier.CHAT_ONLY, None, None
 
-    # Tier 2: Deterministic commands (direct tool mapping)
+    # Tier 2: Deterministic commands (direct tool mapping + ReflexRouter fast-path)
     for pattern, tool_name, default_args in _COMPILED_DETERMINISTIC:
         match = pattern.search(text)
         if match:
@@ -139,6 +139,16 @@ def route_request(
                     if group_idx <= len(match.groups()):
                         args[key] = match.group(group_idx)
             return RouteTier.DETERMINISTIC, tool_name, args
+
+    try:
+        from nexus_brain.reflex_router import ReflexRouter
+
+        reflex_hits = ReflexRouter().route(user_input)
+        if len(reflex_hits) == 1:
+            hit = reflex_hits[0]
+            return RouteTier.DETERMINISTIC, hit.tool_name, hit.tool_args
+    except Exception:
+        pass
 
     # Tier 3: Planner (everything else)
     return RouteTier.PLANNER, None, None
@@ -241,18 +251,25 @@ class AgentOrchestrator:
             get_settings(), "GROQ_API_KEY", None
         )
         if groq_key:
-            llm = ChatGroq(
-                model="openai/gpt-oss-20b",
-                api_key=groq_key,
-                temperature=0,
-                max_tokens=8192,
-            )
-            self._agent_executor = create_react_agent(
-                llm,
-                tools,
-                messages_modifier=SYSTEM_PROMPT,
-                checkpointer=self._memory,
-            )
+            try:
+                llm = ChatGroq(
+                    model="openai/gpt-oss-20b",
+                    api_key=groq_key,
+                    temperature=0,
+                    max_tokens=8192,
+                )
+                self._agent_executor = create_react_agent(
+                    llm,
+                    tools,
+                    messages_modifier=SYSTEM_PROMPT,
+                    checkpointer=self._memory,
+                )
+            except Exception as e:
+                logger.warning(
+                    "Groq ReAct agent init failed (%s) — using local-first ReAct loop fallback",
+                    e,
+                )
+                self._agent_executor = None
         else:
             logger.warning(
                 "GROQ_API_KEY not set — using local-first ReAct loop with LLM router"

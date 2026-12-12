@@ -81,7 +81,27 @@ class VectorStore:
         self._client = None
         self._collections: Dict[str, Any] = {}
         self._embedder = None
+        self._bm25_indices: Dict[str, Any] = {}
         self._initialized = False
+
+    def _get_bm25(self, collection: str):
+        if collection not in self._bm25_indices:
+            from nexus_memory.bm25_index import BM25Index
+
+            idx = BM25Index()
+            try:
+                coll = self.get_collection(collection)
+                existing = coll.get(include=["documents", "metadatas"])
+                for doc_id, doc_text, doc_meta in zip(
+                    existing.get("ids") or [],
+                    existing.get("documents") or [],
+                    existing.get("metadatas") or [],
+                ):
+                    idx.add(doc_id, doc_text or "", doc_meta or {})
+            except Exception:
+                pass
+            self._bm25_indices[collection] = idx
+        return self._bm25_indices[collection]
     
     def initialize(self) -> bool:
         """Initialize the vector store."""
@@ -239,6 +259,7 @@ class VectorStore:
                     metadatas=[meta],
                 )
             
+            self._get_bm25(collection).add(doc_id, document, meta)
             logger.debug("Added memory to %s: %s", collection, doc_id)
             return doc_id
             
@@ -364,6 +385,8 @@ class VectorStore:
         coll = self.get_collection(collection)
         try:
             coll.delete(ids=[doc_id])
+            if collection in self._bm25_indices:
+                self._bm25_indices[collection].remove(doc_id)
             return True
         except Exception as e:
             logger.error("Failed to delete memory %s: %s", doc_id, e)
@@ -447,15 +470,44 @@ class VectorStore:
         Returns:
             Combined and reranked results.
         """
-        # Semantic search
+        # Semantic search + BM25 keyword fusion
         semantic_results = self.search(collection, query, n_results * 2, filter_metadata)
-        
-        # Keyword search (ChromaDB where clause with $contains)
-        # Note: This is a simplified version; full hybrid search would need
-        # a separate keyword index (e.g., BM25)
-        
-        # For now, just return semantic results
-        return semantic_results[:n_results]
+        bm25_hits = self._get_bm25(collection).search(query, limit=n_results * 2)
+        if not bm25_hits:
+            return semantic_results[:n_results]
+
+        from nexus_memory.bm25_index import hybrid_merge
+
+        by_id: Dict[str, SearchResult] = {r.id: r for r in semantic_results}
+        for hit in bm25_hits:
+            hid = str(hit["id"])
+            if hid not in by_id:
+                by_id[hid] = SearchResult(
+                    id=hid,
+                    document=hit.get("text", ""),
+                    metadata=hit.get("meta") or {},
+                    score=float(hit.get("score", 0.0)),
+                    collection=collection,
+                )
+
+        fused = hybrid_merge(
+            [r.id for r in semantic_results],
+            bm25_hits,
+            keyword_weight=keyword_weight,
+        )
+        out: List[SearchResult] = []
+        for doc_id, rrf_score in fused[:n_results]:
+            rec = by_id[doc_id]
+            out.append(
+                SearchResult(
+                    id=rec.id,
+                    document=rec.document,
+                    metadata=rec.metadata,
+                    score=round(rrf_score, 6),
+                    collection=rec.collection,
+                )
+            )
+        return out
     
     def get_memory(self, collection: str, doc_id: str) -> Optional[MemoryRecord]:
         """Get a single memory by ID."""

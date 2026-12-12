@@ -1,0 +1,288 @@
+"""
+NEXUS AI v4.0 — Zero-LLM Reflex Router, Phonetic Matcher & 'Did You Mean?'
+Merged from potlakai/nus-companion (reflex/router.js, reflex/soundslike.js, did-you-mean.js).
+
+Handles instant deterministic voice/text commands without waiting for an LLM,
+recovers from Whisper STT mishearings ('NordPad' -> Notepad, 'oogle crome' -> Google Chrome),
+and splits multi-action utterances safely ('open Notepad and snap left').
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_VERB_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:hey|ok|okay|so|um+|uh+|please|pls|nexus|nus|can you|could you|would you|can u)[\s,]+)*"
+    r"(?:open(?: up)?|launch|start|go to|switch to|bring up|pull up|close|quit)\s+(?:the\s+|my\s+|a\s+|an\s+)?",
+    re.I,
+)
+_TAIL_NOISE_RE = re.compile(
+    r"\s+(?:app|application|program|window|for me|please|now|real quick)[\s.,!?]*$",
+    re.I,
+)
+
+_VERBS_CLAUSE = (
+    r"(?:can you |could you |please |lets |let's |now )*"
+    r"(?:open|launch|start|search|google|look up|type|write|create|make|close|switch|"
+    r"snap|move|take|go to|play|pause|mute|turn|add|remember|remind|what|help|show|"
+    r"teach|walk me|guide me|explain|maximize|minimize|keep me off|block|let me back|"
+    r"lower|raise)"
+)
+_CLAUSE_SPLIT_RE = re.compile(
+    rf"\s*(?:[,.;!?]+\s+(?={_VERBS_CLAUSE}\b)|(?:,?\s*\band then\b|,?\s*\bthen\b|,?\s*\band\b)\s+(?={_VERBS_CLAUSE}\b))",
+    re.I,
+)
+
+QUICK_COMMANDS: Tuple[str, ...] = (
+    "pause",
+    "play",
+    "next song",
+    "turn the volume up",
+    "turn the volume down",
+    "mute",
+    "take a screenshot",
+    "new tab",
+    "close tab",
+    "minimize this window",
+    "maximize this window",
+    "snap left",
+    "snap right",
+    "morning brief",
+    "what's due today",
+    "where did i leave off",
+)
+
+COMMON_SITES: Dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "gmail": "https://mail.google.com",
+    "github": "https://github.com",
+    "reddit": "https://www.reddit.com",
+    "instagram": "https://www.instagram.com",
+    "claude": "https://claude.ai",
+    "chatgpt": "https://chatgpt.com",
+    "calendar": "https://calendar.google.com",
+    "drive": "https://drive.google.com",
+    "docs": "https://docs.google.com",
+    "linkedin": "https://www.linkedin.com",
+    "amazon": "https://www.amazon.com",
+    "netflix": "https://www.netflix.com",
+    "spotify": "https://open.spotify.com",
+    "x": "https://x.com",
+    "twitter": "https://x.com",
+}
+
+DEFAULT_APPS: List[Dict[str, str]] = [
+    {"name": "Notepad", "aliases": "notepad, note pad, notes, nordpad"},
+    {"name": "Google Chrome", "aliases": "chrome, google chrome, browser"},
+    {"name": "Microsoft Edge", "aliases": "edge, microsoft edge"},
+    {"name": "Visual Studio Code", "aliases": "vscode, vs code, code, visual studio code"},
+    {"name": "Calculator", "aliases": "calculator, calc"},
+    {"name": "File Explorer", "aliases": "explorer, files, file explorer"},
+    {"name": "Terminal", "aliases": "terminal, powershell, cmd, command prompt"},
+    {"name": "Spotify", "aliases": "spotify, music"},
+    {"name": "Microsoft Word", "aliases": "word, winword, microsoft word"},
+    {"name": "Microsoft Excel", "aliases": "excel, spreadsheet, microsoft excel"},
+]
+
+
+def _squash(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def levenshtein(a: str, b: str) -> int:
+    m, n = len(a), len(b)
+    if not m:
+        return n
+    if not n:
+        return m
+    prev = list(range(n + 1))
+    for i in range(1, m + 1):
+        cur = [i]
+        for j in range(1, n + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost))
+        prev = cur
+    return prev[n]
+
+
+def similarity(a: str, b: str) -> float:
+    x, y = _squash(a), _squash(b)
+    if not x or not y:
+        return 0.0
+    return 1.0 - levenshtein(x, y) / max(len(x), len(y))
+
+
+def _app_spoken_names(app: Dict[str, str]) -> List[str]:
+    names = [app.get("name", "")]
+    aliases = app.get("aliases", "")
+    if aliases:
+        names.extend(p.strip() for p in aliases.split(","))
+    return [n for n in names if len(_squash(n)) >= 4]
+
+
+def sounds_like_app(
+    clause: str,
+    apps: Optional[Sequence[Dict[str, str]]] = None,
+    min_score: float = 0.6,
+    margin: float = 0.1,
+) -> Optional[Dict[str, Any]]:
+    """
+    Match a spoken 'open <garbled>' clause against known apps using edit distance.
+    Returns {'app': app_dict, 'score': float, 'heard': str} or None.
+    """
+    text = (clause or "").strip()
+    m = _VERB_PREFIX_RE.match(text)
+    if not m:
+        return None
+    heard = _TAIL_NOISE_RE.sub("", text[m.end():]).strip(".,!? ")
+    if len(_squash(heard)) < 4 or len(heard.split()) > 3:
+        return None
+
+    catalog = list(apps) if apps is not None else DEFAULT_APPS
+    heard_sq = _squash(heard)
+    scored: List[Dict[str, Any]] = []
+    for app in catalog:
+        top = 0.0
+        for name in _app_spoken_names(app):
+            top = max(top, similarity(heard, name))
+            first = _squash(name.split()[0])
+            if first == heard_sq and _squash(name) != heard_sq:
+                top = max(top, 0.92)
+        scored.append({"app": app, "score": top, "heard": heard})
+
+    scored.sort(key=lambda r: (-r["score"], len(r["app"].get("name", ""))))
+    if not scored or scored[0]["score"] < min_score:
+        return None
+
+    best = scored[0]
+    best_sq = _squash(best["app"].get("name", ""))
+    for rival in scored[1:]:
+        rival_sq = _squash(rival["app"].get("name", ""))
+        if not (best_sq.startswith(rival_sq) or rival_sq.startswith(best_sq)):
+            if best["score"] - rival["score"] < margin:
+                return None
+            break
+    return best
+
+
+def suggest_did_you_mean(
+    heard: str,
+    apps: Optional[Sequence[Dict[str, str]]] = None,
+    recent: Optional[Sequence[str]] = None,
+    limit: int = 3,
+) -> List[Dict[str, str]]:
+    """Offer up to 3 'Did you mean ...?' recovery choices on noisy STT input."""
+    cleaned = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s'.]", " ", (heard or "").lower())).strip()
+    if not cleaned:
+        return []
+    m = _VERB_PREFIX_RE.match(cleaned)
+    target = _TAIL_NOISE_RE.sub("", cleaned[m.end():] if m else cleaned).strip()
+
+    candidates: List[Tuple[float, str, str]] = []
+    seen = set()
+
+    def _add(score: float, label: str, command: str) -> None:
+        key = command.lower()
+        if key not in seen:
+            seen.add(key)
+            candidates.append((score, label, command))
+
+    for app in (apps if apps is not None else DEFAULT_APPS):
+        best = max((similarity(target, n) for n in _app_spoken_names(app)), default=0.0)
+        if best >= 0.5:
+            _add(best, f"Open {app['name']}", f"open {app['name']}")
+
+    for site_key, _url in COMMON_SITES.items():
+        score = similarity(target, site_key)
+        if score >= 0.55:
+            _add(score, f"Open {site_key.title()}", f"open {site_key}")
+
+    for qc in QUICK_COMMANDS:
+        score = similarity(cleaned, qc)
+        if score >= 0.55:
+            _add(score, qc.capitalize(), qc)
+
+    for prev in (recent or []):
+        score = similarity(cleaned, prev)
+        if score >= 0.5:
+            _add(score, prev, prev)
+
+    candidates.sort(key=lambda x: -x[0])
+    return [{"label": lbl, "command": cmd} for _, lbl, cmd in candidates[:limit]]
+
+
+def split_clauses(text: str) -> List[str]:
+    """Split compound utterances ('open Chrome and snap left') without breaking phrases."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    return [c.strip() for c in _CLAUSE_SPLIT_RE.split(raw) if c and c.strip()]
+
+
+@dataclass
+class ReflexDecision:
+    intent: str
+    tool_name: str
+    tool_args: Dict[str, Any]
+    confidence: float
+    clause: str
+
+
+class ReflexRouter:
+    """Zero-LLM instant router for local reversible desktop actions."""
+
+    def match_clause(
+        self,
+        clause: str,
+        apps: Optional[Sequence[Dict[str, str]]] = None,
+    ) -> Optional[ReflexDecision]:
+        c = (clause or "").strip()
+        low = c.lower()
+        if not c or len(c.split()) > 20:
+            return None
+
+        # Focus guard shortcuts
+        if re.search(r"\b(?:keep me off|block|no more)\b.*\b(?:reels|instagram|tiktok|shorts|twitter|x|socials?)\b", low) or re.search(r"\b(?:ok\s+)?let me back\b", low):
+            return ReflexDecision("focus_guard", "focus_guard", {"command": c}, 0.95, c)
+
+        # Window management
+        if re.search(r"\b(?:snap|move)\b.*\bleft\b", low):
+            return ReflexDecision("snap_left", "window_manager", {"action": "snap_left"}, 0.92, c)
+        if re.search(r"\b(?:snap|move)\b.*\bright\b", low):
+            return ReflexDecision("snap_right", "window_manager", {"action": "snap_right"}, 0.92, c)
+        if re.search(r"^(?:please\s+)?maximi[sz]e\b", low):
+            return ReflexDecision("maximize", "window_manager", {"action": "maximize"}, 0.9, c)
+        if re.search(r"^(?:please\s+)?minimi[sz]e\b", low):
+            return ReflexDecision("minimize", "window_manager", {"action": "minimize"}, 0.9, c)
+
+        # Chief of staff shortcuts
+        if re.search(r"\b(?:morning brief|daily brief|my brief|what'?s on my plate|my agenda)\b", low):
+            return ReflexDecision("brief", "chief_of_staff", {"action": "brief"}, 0.9, c)
+        if re.search(r"\b(?:my quests?|daily quests?|today'?s quests?)\b", low):
+            return ReflexDecision("quests", "chief_of_staff", {"action": "quest"}, 0.9, c)
+        if re.search(r"\bwhere (?:did i|was i) leave off\b", low):
+            return ReflexDecision("leftoff", "chief_of_staff", {"action": "leftoff"}, 0.9, c)
+
+        # Sites
+        m_site = _VERB_PREFIX_RE.match(low)
+        if m_site:
+            target = _TAIL_NOISE_RE.sub("", low[m_site.end():]).strip(".,!? ")
+            if target in COMMON_SITES:
+                return ReflexDecision("open_site", "browser_ghost", {"action": "open", "url": COMMON_SITES[target]}, 0.93, c)
+
+        # Phonetic app recovery ('NordPad' -> Notepad)
+        hit = sounds_like_app(c, apps=apps)
+        if hit and hit["score"] >= 0.72:
+            return ReflexDecision("open_app", "open_application", {"app_name": hit["app"]["name"]}, hit["score"], c)
+
+        return None
+
+    def route(self, utterance: str, apps: Optional[Sequence[Dict[str, str]]] = None) -> List[ReflexDecision]:
+        decisions: List[ReflexDecision] = []
+        for clause in split_clauses(utterance):
+            dec = self.match_clause(clause, apps=apps)
+            if dec is not None:
+                decisions.append(dec)
+        return decisions
