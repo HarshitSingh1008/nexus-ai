@@ -339,6 +339,12 @@ class ToolRegistry(ServiceBase):
             
             duration_ms = (time.perf_counter() - start) * 1000
             
+            # Redact leaked API keys / tokens from tool output before returning
+            if isinstance(result, str):
+                from nexus_tools.security_guard import redact_secrets
+
+                result = redact_secrets(result)
+
             # Audit success
             self._audit_logger.log(
                 event_type="TOOL_SUCCESS",

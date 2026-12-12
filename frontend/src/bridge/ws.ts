@@ -120,6 +120,18 @@ export class WsClient {
     return this.send({ type: 'voice_input', audio: audioBase64, format })
   }
 
+  sendSpeakText(text: string): boolean {
+    return this.send({ type: 'speak_text', text })
+  }
+
+  sendGetModels(): boolean {
+    return this.send({ type: 'get_models' })
+  }
+
+  sendSetModel(model: string): boolean {
+    return this.send({ type: 'set_model', model })
+  }
+
   close(): void {
     this.closedByUser = true
     if (this.reconnectTimer !== null) {

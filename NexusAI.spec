@@ -9,6 +9,10 @@ frontend_dist = ROOT / 'frontend' / 'dist'
 if frontend_dist.exists():
     datas.append((str(frontend_dist), 'frontend/dist'))
 
+tools_dir = ROOT / 'nexus_tools' / 'tools'
+if tools_dir.exists():
+    datas.append((str(tools_dir), 'nexus_tools/tools'))
+
 datas += collect_data_files('chromadb')
 datas += collect_data_files('customtkinter')
 
@@ -20,6 +24,11 @@ hiddenimports = [
     'nexus_overlay.websocket_server',
     'nexus_overlay.audio_tap',
     'nexus_overlay.config',
+    'nexus_brain.scheduler',
+    'nexus_brain.loop_guard',
+    'nexus_brain.skill_catalog',
+    'nexus_tools.security_guard',
+    'nexus_tools.mcp_client',
     'webview',
     'bottle',
     'proxy_tools',

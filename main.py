@@ -255,6 +255,14 @@ def main():
         registry = get_tool_registry()
         count = registry.load_builtin_tools()
         logger.info("Tool registry initialized with %d tools", count)
+        try:
+            from nexus_tools.mcp_client import get_mcp_manager
+
+            mcp_loaded = get_mcp_manager().load_configured_servers()
+            if mcp_loaded:
+                logger.info("Connected %d configured MCP server(s)", len(mcp_loaded))
+        except Exception as mcp_err:
+            logger.debug("MCP server auto-load skipped: %s", mcp_err)
     except Exception as e:
         logger.error("Tool registry initialization failed: %s", e)
         sys.exit(1)
@@ -332,13 +340,37 @@ def main():
         logger.warning("Ring overlay initialization failed (continuing without): %s", e)
         overlay_integration = None
 
+    # ─── Step 11c: Start Persistent Task Scheduler ──────────────────────────
+    try:
+        from nexus_brain.scheduler import get_task_scheduler
+
+        task_scheduler = get_task_scheduler()
+
+        def _on_scheduled_task(task) -> None:
+            if overlay_integration is not None:
+                overlay_integration._ws_server.send_message(
+                    "system", f"Scheduled task running: {task.prompt}"
+                )
+                overlay_integration._run_coro_threadsafe(
+                    overlay_integration._process_text_input(task.prompt, input_type="scheduled")
+                )
+
+        task_scheduler.set_callback(_on_scheduled_task)
+        task_scheduler.start()
+    except Exception as e:
+        logger.warning("Task scheduler initialization failed: %s", e)
+
     # ─── Shutdown handler ───
     def _shutdown() -> None:
-        """Clean up overlay services on exit."""
+        """Clean up overlay and background services on exit."""
         try:
+            from nexus_brain.scheduler import get_task_scheduler
+            from nexus_tools.mcp_client import get_mcp_manager
             from nexus_overlay.websocket_server import get_ws_server
             from nexus_overlay.audio_tap import get_audio_tap_manager
 
+            get_task_scheduler().stop()
+            get_mcp_manager().close_all()
             ws = get_ws_server()
             if ws.is_running:
                 ws.stop()

@@ -216,6 +216,17 @@ class OverlayWebSocketServer:
             ).to_json()
         )
 
+    def send_tool_event(
+        self, tool: str, status: str, duration_ms: Optional[float] = None
+    ) -> None:
+        """Push a compact tool execution status event to the overlay (non-blocking)."""
+        if not tool:
+            return
+        payload = {"type": "tool_event", "tool": tool, "status": status}
+        if duration_ms is not None:
+            payload["duration_ms"] = round(float(duration_ms), 1)
+        self._enqueue(json.dumps(payload))
+
     def send_audio(self, source: str, level: float, bins: list) -> None:
         """
         Push an audio frame to the overlay (non-blocking, rate-limited to 30 FPS).
@@ -439,6 +450,33 @@ class OverlayWebSocketServer:
                     await self._control_callback("stop_speaking")
                 except Exception as e:
                     logger.error("Control callback error: %s", e)
+
+        elif msg_type == "speak_text":
+            text = (data.get("text") or "").strip()
+            if text and self._control_callback:
+                try:
+                    await self._control_callback(f"speak_text:{text}")
+                except Exception as e:
+                    logger.error("Speak text callback error: %s", e)
+
+        elif msg_type == "get_models":
+            if self._control_callback:
+                try:
+                    res = await self._control_callback("get_models")
+                    if res is not None:
+                        await self._send_to_client(websocket, res)
+                except Exception as e:
+                    logger.error("Get models callback error: %s", e)
+
+        elif msg_type == "set_model":
+            model = (data.get("model") or "").strip()
+            if model and self._control_callback:
+                try:
+                    res = await self._control_callback(f"set_model:{model}")
+                    if res is not None:
+                        await self._send_to_client(websocket, res)
+                except Exception as e:
+                    logger.error("Set model callback error: %s", e)
 
         elif msg_type == "voice_input":
             audio_b64 = data.get("audio", "")

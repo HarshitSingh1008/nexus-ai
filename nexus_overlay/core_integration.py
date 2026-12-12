@@ -92,11 +92,13 @@ class OverlayIntegration:
         self._ws_server.set_voice_input_callback(self._handle_voice_input)
         self._ws_server.set_control_callback(self._handle_control)
 
-        # Subscribe to EventBus to broadcast clean final messages to overlay
+        # Subscribe to EventBus to broadcast clean final messages & tool status to overlay
         try:
             bus = get_event_bus()
             bus.subscribe(EventType.ASSISTANT_TEXT_FINAL, self._on_assistant_final)
             bus.subscribe(EventType.USER_MESSAGE, self._on_user_message)
+            bus.subscribe(EventType.TOOL_CALL, self._on_tool_call)
+            bus.subscribe(EventType.TOOL_RESULT, self._on_tool_result)
         except Exception as e:
             logger.debug("EventBus subscription failed: %s", e)
 
@@ -316,8 +318,8 @@ class OverlayIntegration:
             ticks += 1
             time.sleep(0.5)
 
-    async def _handle_control(self, action: str) -> None:
-        """Handle overlay control actions such as stopping TTS."""
+    async def _handle_control(self, action: str) -> Any:
+        """Handle overlay control actions (stop TTS, replay TTS, models)."""
         if action == "stop_speaking":
             if self._tts_engine:
                 try:
@@ -325,6 +327,55 @@ class OverlayIntegration:
                 except Exception:
                     pass
             self.set_state("idle")
+            return None
+
+        if action.startswith("speak_text:"):
+            text = action[len("speak_text:"):].strip()
+            if text and self._tts_engine:
+                try:
+                    await self._tts_engine.say(text)
+                except Exception as e:
+                    logger.debug("TTS replay failed: %s", e)
+            return None
+
+        if action == "get_models":
+            models = []
+            try:
+                import urllib.request, json as _json
+                from nexus_config.settings import get_settings
+
+                s = get_settings()
+                try:
+                    with urllib.request.urlopen(f"{s.OLLAMA_BASE_URL}/api/tags", timeout=1.5) as resp:
+                        data = _json.loads(resp.read().decode("utf-8"))
+                        for m in data.get("models", []):
+                            name = m.get("name")
+                            if name:
+                                models.append({"id": name, "provider": "ollama"})
+                except Exception:
+                    pass
+                for fallback in (s.OLLAMA_MODEL, s.OLLAMA_INTENT_MODEL, s.PLANNER_MODEL):
+                    if fallback and not any(m["id"] == fallback for m in models):
+                        models.append({"id": fallback, "provider": "configured"})
+                return {"type": "models", "models": models, "current": s.OLLAMA_MODEL}
+            except Exception:
+                return {"type": "models", "models": [], "current": ""}
+
+        if action.startswith("set_model:"):
+            model = action[len("set_model:"):].strip()
+            if model:
+                try:
+                    import os
+                    os.environ["OLLAMA_MODEL"] = model
+                    if self._orchestrator and getattr(self._orchestrator, "_llm_router", None):
+                        router = self._orchestrator._llm_router
+                        if hasattr(router, "_settings"):
+                            router._settings.OLLAMA_MODEL = model
+                    self._ws_server.send_message("system", f"Active local model set to: {model}")
+                    return {"type": "model_changed", "model": model}
+                except Exception as e:
+                    logger.debug("Model switch failed: %s", e)
+            return None
 
     async def _handle_mic_toggle(self, action: str) -> None:
         """Handle mic toggle/start/stop from overlay UI."""
@@ -498,6 +549,18 @@ class OverlayIntegration:
         source = getattr(event, "source", "text")
         self._ws_server.send_message("user", text, source=source)
 
+    async def _on_tool_call(self, event) -> None:
+        tool_name = getattr(event, "tool_name", "")
+        if tool_name:
+            self._ws_server.send_tool_event(tool_name, "running")
+
+    async def _on_tool_result(self, event) -> None:
+        tool_name = getattr(event, "tool_name", "")
+        if tool_name:
+            status = "success" if getattr(event, "success", False) else "error"
+            dur = getattr(event, "duration_ms", None)
+            self._ws_server.send_tool_event(tool_name, status, duration_ms=dur)
+
     def _sanitize_for_chat(self, text: str) -> str:
         import re
 
@@ -526,6 +589,12 @@ class OverlayIntegration:
         if cleaned.startswith("{") or cleaned.startswith("["):
             return ""
         cleaned = " ".join(cleaned.split())
+        try:
+            from nexus_tools.security_guard import redact_secrets
+
+            cleaned = redact_secrets(cleaned)
+        except Exception:
+            pass
         return cleaned
 
 

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { RingHUD } from './components/RingHUD'
 import { WsClient } from './bridge/ws'
 import { DEFAULT_STATES } from './config/hud.config'
-import type { State } from './types'
+import type { ModelInfo, State, ToolActivity } from './types'
 
 interface Message {
   id: string
@@ -27,6 +27,10 @@ export default function App() {
   const [audioLevel, setAudioLevel] = useState(0.2)
   const [audioBins, setAudioBins] = useState<number[]>(Array(40).fill(0.1))
   const [messages, setMessages] = useState<Message[]>([])
+  const [toolEvents, setToolEvents] = useState<ToolActivity[]>([])
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [models, setModels] = useState<ModelInfo[]>([])
+  const [currentModel, setCurrentModel] = useState('')
   const [input, setInput] = useState('')
 
   const wsRef = useRef<WsClient | null>(null)
@@ -50,9 +54,27 @@ export default function App() {
   }, [messages])
 
   useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setPaletteOpen((open) => {
+          const next = !open
+          if (next) wsRef.current?.sendGetModels()
+          return next
+        })
+      } else if (e.key === 'Escape') {
+        setPaletteOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  useEffect(() => {
     const client = new WsClient({
       onOpen: () => {
         setConnected(true)
+        client.sendGetModels()
       },
       onClose: () => {
         setConnected(false)
@@ -63,6 +85,26 @@ export default function App() {
         } else if (data.type === 'audio') {
           if (typeof data.level === 'number') setAudioLevel(data.level)
           if (Array.isArray(data.bins)) setAudioBins(data.bins)
+        } else if (data.type === 'tool_event' && data.tool) {
+          setToolEvents((prev) => {
+            const idx = prev.findIndex((t) => t.tool === data.tool && t.status === 'running')
+            const entry: ToolActivity = {
+              tool: data.tool,
+              status: data.status ?? 'running',
+              duration_ms: data.duration_ms,
+            }
+            if (idx >= 0) {
+              const copy = [...prev]
+              copy[idx] = entry
+              return copy.slice(-4)
+            }
+            return [...prev.slice(-3), entry]
+          })
+        } else if (data.type === 'models') {
+          if (Array.isArray(data.models)) setModels(data.models)
+          if (typeof data.current === 'string') setCurrentModel(data.current)
+        } else if (data.type === 'model_changed' && data.model) {
+          setCurrentModel(data.model)
         } else if (data.type === 'message') {
           if (data.role && data.text) {
             if (data.role === 'user') {
@@ -74,8 +116,6 @@ export default function App() {
             }
             appendMessage(data.role, data.text)
           }
-        } else if (data.type === 'response' && data.text) {
-          // Handled via EventBus message when available; ignore if duplicate
         } else if (data.type === 'error' && data.message) {
           appendMessage('system', data.message)
           setState('error')
@@ -181,6 +221,11 @@ export default function App() {
     setInput('')
   }
 
+  const openPalette = () => {
+    wsRef.current?.sendGetModels()
+    setPaletteOpen((prev) => !prev)
+  }
+
   const handleMinimize = () => {
     window.pywebview?.api?.minimize?.()
   }
@@ -244,7 +289,26 @@ export default function App() {
           </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+          <button
+            type="button"
+            onClick={openPalette}
+            title="Command & Model Palette (Ctrl+K)"
+            aria-label="Open command palette"
+            style={{
+              height: '22px',
+              padding: '0 6px',
+              borderRadius: '6px',
+              border: '1px solid rgba(63, 211, 255, 0.25)',
+              background: 'rgba(10, 24, 42, 0.85)',
+              color: '#8be9ff',
+              cursor: 'pointer',
+              fontSize: '10px',
+              fontWeight: 600,
+            }}
+          >
+            ⌘K
+          </button>
           <button
             type="button"
             onClick={handleMinimize}
@@ -287,7 +351,7 @@ export default function App() {
       </div>
 
       {/* Interactive Ring HUD */}
-      <div style={{ flex: 1, position: 'relative', minHeight: '200px' }}>
+      <div style={{ flex: 1, position: 'relative', minHeight: '190px' }}>
         <RingHUD
           state={state}
           audioLevel={audioLevel}
@@ -295,6 +359,45 @@ export default function App() {
           onRingClick={toggleMicOrAction}
         />
       </div>
+
+      {/* Live Tool Activity Bar */}
+      {toolEvents.length > 0 && (
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: '6px',
+            padding: '5px 10px',
+            background: '#040912',
+            borderTop: '1px solid rgba(63, 211, 255, 0.14)',
+          }}
+        >
+          {toolEvents.map((t, idx) => (
+            <span
+              key={`${t.tool}-${idx}`}
+              style={{
+                fontSize: '10px',
+                padding: '2px 7px',
+                borderRadius: '10px',
+                border: `1px solid ${
+                  t.status === 'running'
+                    ? 'rgba(255,171,63,0.4)'
+                    : t.status === 'success'
+                    ? 'rgba(63,255,176,0.35)'
+                    : 'rgba(255,82,82,0.4)'
+                }`,
+                color:
+                  t.status === 'running' ? '#ffd9a0' : t.status === 'success' ? '#3fffb0' : '#ffb0b0',
+                background: 'rgba(10, 22, 38, 0.8)',
+              }}
+            >
+              {t.status === 'running' ? '⟳ ' : t.status === 'success' ? '✓ ' : '✗ '}
+              {t.tool}
+              {t.duration_ms != null ? ` · ${Math.round(t.duration_ms)}ms` : ''}
+            </span>
+          ))}
+        </div>
+      )}
 
       {/* Conversation + Input Area */}
       <div
@@ -310,7 +413,7 @@ export default function App() {
         <div className="nexus-scroll" style={{ flex: 1, overflowY: 'auto', padding: '8px 12px' }}>
           {messages.length === 0 ? (
             <div style={{ fontSize: '12px', color: 'rgba(139, 233, 255, 0.55)', textAlign: 'center', marginTop: '18px' }}>
-              Click the ring or mic button to speak, or type below.
+              Click the ring or mic to speak, press Ctrl+K for commands, or type below.
             </div>
           ) : (
             messages.map((m) => (
@@ -331,6 +434,25 @@ export default function App() {
                   </span>
                 )}
                 <span>{m.text}</span>
+                {m.role === 'assistant' && (
+                  <button
+                    type="button"
+                    onClick={() => wsRef.current?.sendSpeakText(m.text)}
+                    title="Speak response"
+                    aria-label="Speak response"
+                    style={{
+                      marginLeft: '6px',
+                      border: 'none',
+                      background: 'transparent',
+                      color: 'rgba(63, 211, 255, 0.7)',
+                      cursor: 'pointer',
+                      fontSize: '11px',
+                      padding: '0 2px',
+                    }}
+                  >
+                    🔊
+                  </button>
+                )}
               </div>
             ))
           )}
@@ -432,6 +554,124 @@ export default function App() {
           </button>
         </div>
       </div>
+
+      {/* Ctrl+K Quick Command & Model Palette */}
+      {paletteOpen && (
+        <div
+          onClick={() => setPaletteOpen(false)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(2, 6, 14, 0.78)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+            zIndex: 50,
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: '320px',
+              background: '#081426',
+              border: '1px solid rgba(63, 211, 255, 0.35)',
+              borderRadius: '12px',
+              padding: '12px',
+              boxShadow: '0 12px 32px rgba(0, 0, 0, 0.6)',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+              <span style={{ fontSize: '12px', fontWeight: 700, color: '#8be9ff' }}>COMMAND PALETTE</span>
+              <button
+                type="button"
+                onClick={() => setPaletteOpen(false)}
+                style={{ border: 'none', background: 'transparent', color: '#8be9ff', cursor: 'pointer', fontSize: '14px' }}
+              >
+                ×
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '10px' }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setMessages([])
+                  setToolEvents([])
+                  setPaletteOpen(false)
+                }}
+                style={{
+                  textAlign: 'left',
+                  padding: '6px 10px',
+                  borderRadius: '8px',
+                  border: '1px solid rgba(63,211,255,0.2)',
+                  background: '#0c1c33',
+                  color: '#e0f7ff',
+                  cursor: 'pointer',
+                  fontSize: '12px',
+                }}
+              >
+                Clear chat & tool log
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  wsRef.current?.sendStopSpeaking()
+                  setPaletteOpen(false)
+                }}
+                style={{
+                  textAlign: 'left',
+                  padding: '6px 10px',
+                  borderRadius: '8px',
+                  border: '1px solid rgba(63,211,255,0.2)',
+                  background: '#0c1c33',
+                  color: '#e0f7ff',
+                  cursor: 'pointer',
+                  fontSize: '12px',
+                }}
+              >
+                Stop voice / TTS playback
+              </button>
+            </div>
+
+            <div style={{ fontSize: '10px', color: 'rgba(139,233,255,0.65)', marginBottom: '6px' }}>
+              LOCAL / CONFIGURED MODELS
+            </div>
+            <div className="nexus-scroll" style={{ maxHeight: '140px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+              {models.length === 0 ? (
+                <div style={{ fontSize: '11px', color: 'rgba(224,247,255,0.5)' }}>No models reported.</div>
+              ) : (
+                models.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      wsRef.current?.sendSetModel(m.id)
+                      setPaletteOpen(false)
+                    }}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      padding: '6px 8px',
+                      borderRadius: '8px',
+                      border: m.id === currentModel ? '1px solid #3fffb0' : '1px solid rgba(63,211,255,0.15)',
+                      background: m.id === currentModel ? 'rgba(63,255,176,0.12)' : '#0a182b',
+                      color: '#e0f7ff',
+                      cursor: 'pointer',
+                      fontSize: '11px',
+                    }}
+                  >
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.id}</span>
+                    <span style={{ fontSize: '9px', color: '#8be9ff', marginLeft: '6px' }}>{m.provider}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

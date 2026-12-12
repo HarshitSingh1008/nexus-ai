@@ -213,45 +213,15 @@ class AgentOrchestrator:
         from langgraph.prebuilt import create_react_agent
         from langgraph.checkpoint.memory import MemorySaver
 
-        # Get tools from registry
+        # Get all registered tools (built-in + plugins + synthesized + MCP)
         registry = get_tool_registry()
         registry.load_builtin_tools()
 
-        # Convert registry tools to LangChain tools format
-        # For planner, only include tools needed for complex tasks
-        PLANNER_TOOLS = {
-            "run_system_command",
-            "file_manager",
-            "web_search",
-            "web_manager",
-            "browser_ghost",
-            "desktop_automation",
-            "python_interpreter",
-            "document_builder",
-            "local_vector_db",
-            "process_manager",
-            "image_processor",
-            "data_analyzer",
-            "code_editor_control",
-            "workflow_macro",
-            "git_operations",
-            "capability_synthesizer",
-            "system_monitor",
-            "window_manager",
-            "clipboard_manager",
-            "notification_sender",
-            "calendar_manager",
-            "email_client",
-            "image_processor",
-            "data_analyzer",
-        }
-
         tools = []
         for name in registry.list_tools():
-            if name in PLANNER_TOOLS:
-                func = registry.get_tool(name)
-                if func:
-                    tools.append(func)
+            func = registry.get_tool(name)
+            if func:
+                tools.append(func)
 
         logger.info(f"Initialized planner agent with {len(tools)} tools")
 
@@ -285,7 +255,7 @@ class AgentOrchestrator:
             )
         else:
             logger.warning(
-                "GROQ_API_KEY not set — ReAct planner agent disabled; using LLM router fallback"
+                "GROQ_API_KEY not set — using local-first ReAct loop with LLM router"
             )
             self._agent_executor = None
 
@@ -554,14 +524,9 @@ class AgentOrchestrator:
         tracer,
         user_input: str,
     ) -> Dict[str, Any]:
-        """Full ReAct loop with planner LLM."""
+        """Full ReAct loop with planner LLM (Groq LangGraph or local-first ReAct fallback)."""
         if self._agent_executor is None:
-            await self._run_chat_only_path(state, request_id, tracer)
-            return {
-                "final_response": state.get("final_response", "Task completed."),
-                "intent": state.get("intent", "general"),
-                "llm_calls": 1,
-            }
+            return await self._run_local_react_path(state, request_id, tracer, user_input)
 
         await emit_ui_state(UIState.THINKING, "Processing...", request_id)
         tracer.mark("llm_request_sent")
@@ -614,6 +579,143 @@ class AgentOrchestrator:
             }
         finally:
             pass
+
+    async def _run_local_react_path(
+        self,
+        state: NexusState,
+        request_id: str,
+        tracer,
+        user_input: str,
+        max_steps: int = 8,
+    ) -> Dict[str, Any]:
+        """Local-first multi-step ReAct tool-calling loop using LLMRouter + ToolRegistry."""
+        from nexus_brain.loop_guard import LoopGuard
+        from nexus_brain.conversation_summarizer import get_conversation_summarizer
+
+        await emit_ui_state(UIState.THINKING, "Reasoning with tools...", request_id)
+        tracer.mark("llm_request_sent")
+
+        registry = get_tool_registry()
+        guard = LoopGuard()
+        summarizer = get_conversation_summarizer()
+        tools_prompt = registry.format_for_prompt()
+
+        sys_prompt = (
+            "You are NEXUS AI, an autonomous local-first desktop omni-agent.\n"
+            "Available tools:\n"
+            f"{tools_prompt}\n\n"
+            "To invoke a tool, respond ONLY with JSON:\n"
+            '{"tool": "<tool_name>", "args": {<arguments>}}\n'
+            "When you have the final answer for the user, respond ONLY with JSON:\n"
+            '{"final": "<clear helpful answer>"}\n'
+            "Or respond in plain text if no tools are needed."
+        )
+
+        messages: List[Dict[str, str]] = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_input},
+        ]
+
+        llm_calls = 0
+        final_answer = ""
+
+        for _ in range(max_steps):
+            windowed = summarizer.precompress_tool_outputs(messages)
+            resp = await self._llm_router.generate(
+                messages=windowed,
+                role="planner",
+                temperature=0.1,
+                max_tokens=1500,
+            )
+            llm_calls += 1
+
+            raw = (getattr(resp, "content", "") or "").strip()
+            if not getattr(resp, "success", False) or not raw:
+                err = getattr(resp, "error", None) or "No LLM backend available."
+                final_answer = f"I couldn't reach a local or cloud model ({err})."
+                break
+
+            parsed = self._extract_json_action(raw)
+            if not parsed:
+                final_answer = raw
+                break
+
+            if "final" in parsed:
+                final_answer = str(parsed["final"]).strip() or "Task completed."
+                break
+
+            tool_name = str(parsed.get("tool", "")).strip()
+            tool_args = parsed.get("args") or {}
+            if not isinstance(tool_args, dict):
+                tool_args = {}
+
+            if not tool_name:
+                final_answer = raw
+                break
+
+            verdict = guard.check_call(tool_name, json.dumps(tool_args, sort_keys=True))
+            if verdict.blocked:
+                messages.append({"role": "assistant", "content": raw})
+                messages.append(
+                    {
+                        "role": "tool",
+                        "content": f"LOOP_GUARD_BLOCKED: {verdict.reason} Provide your final answer now.",
+                    }
+                )
+                continue
+
+            await emit_tool_call(request_id, tool_name, tool_args)
+            t0 = time.perf_counter()
+            if self._tool_executor:
+                tool_out = await self._tool_executor(tool_name, tool_args, False)
+            else:
+                tool_out = await registry.execute(tool_name, tool_args, False)
+            dur_ms = (time.perf_counter() - t0) * 1000
+            await emit_tool_result(request_id, tool_name, True, tool_out, dur_ms)
+
+            obs = str(tool_out)
+            if verdict.warned:
+                obs = f"[LoopGuard warning: {verdict.reason}]\n{obs}"
+
+            messages.append({"role": "assistant", "content": raw})
+            messages.append({"role": "tool", "content": obs})
+
+        if not final_answer:
+            final_answer = "Task completed."
+
+        await emit_ui_text_final(request_id, final_answer, intent="general")
+        await self._speak_response(final_answer)
+        await emit_ui_state(UIState.IDLE, "Ready", request_id)
+        return {
+            "final_response": final_answer,
+            "intent": "general",
+            "llm_calls": llm_calls,
+        }
+
+    @staticmethod
+    def _extract_json_action(raw: str) -> Optional[Dict[str, Any]]:
+        """Extract a JSON action object from raw LLM output (supports markdown fences)."""
+        text = raw.strip()
+        if text.startswith("```"):
+            lines = text.splitlines()
+            lines = [ln for ln in lines if not ln.strip().startswith("```")]
+            text = "\n".join(lines).strip()
+        if text.startswith("{") and text.endswith("}"):
+            try:
+                obj = json.loads(text)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if match:
+            try:
+                obj = json.loads(match.group(0))
+                if isinstance(obj, dict) and ("tool" in obj or "final" in obj):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+        return None
 
 
 # ─── Singleton Accessor ──────────────────────────────────────────────────────
