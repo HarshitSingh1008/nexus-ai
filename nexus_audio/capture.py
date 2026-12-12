@@ -117,7 +117,7 @@ class AudioCapture(ServiceBase):
         super().__init__("audio_capture")
         self._settings = get_settings()
         self._config = AudioConfig(
-            sample_rate=self._settings.AUDIO_SAMPLE_RATE,
+            sample_rate=16000,  # STT + WebRTC VAD require 8/16/32/48kHz (16kHz mono)
             blocksize=self._settings.AUDIO_BUFFER_SIZE,
         )
         
@@ -274,18 +274,35 @@ class AudioCapture(ServiceBase):
             if frame:
                 yield frame
     
+    def ensure_started(self) -> bool:
+        """Synchronously ensure the sounddevice input stream is running."""
+        if self._running and self._stream is not None:
+            return True
+        try:
+            self._start_stream()
+            return True
+        except Exception as e:
+            logger.error("Failed to start audio capture stream: %s", e)
+            return False
+
     def capture_once(
         self,
         callback: Callable[[str], None],
         max_duration: float = 30.0,
         silence_timeout: float = 0.7,
         min_speech_duration: float = 0.3,
+        on_frame: Optional[Callable[[bytes], None]] = None,
     ) -> None:
         """
         Capture one utterance with VAD endpointing (push-to-talk).
         
         Runs in background thread, calls callback(transcript) when done.
         """
+        if not self.ensure_started():
+            if callback:
+                callback("")
+            return
+
         with self._session_lock:
             if self._capture_session and self._capture_session.active:
                 logger.warning("Capture session already active")
@@ -298,6 +315,7 @@ class AudioCapture(ServiceBase):
                 silence_timeout=silence_timeout,
                 min_speech_duration=min_speech_duration,
                 vad=self._vad,
+                on_frame=on_frame,
             )
             self._capture_session = session
             session.start()
@@ -358,6 +376,7 @@ class _CaptureSession:
         silence_timeout: float,
         min_speech_duration: float,
         vad: VadDetector,
+        on_frame: Optional[Callable[[bytes], None]] = None,
     ):
         self.capture = capture
         self.callback = callback
@@ -365,6 +384,7 @@ class _CaptureSession:
         self.silence_timeout = silence_timeout
         self.min_speech_duration = min_speech_duration
         self.vad = vad
+        self.on_frame = on_frame
         
         self.active = False
         self._thread: Optional[threading.Thread] = None
@@ -379,6 +399,7 @@ class _CaptureSession:
         
         # State
         self._speech_started = False
+        self._finalized = False
         self._speech_start_time = 0.0
         self._last_speech_time = 0.0
         self._session_start_time = 0.0
@@ -414,6 +435,12 @@ class _CaptureSession:
                 frame = self.capture.get_frame(timeout=0.1)
                 if frame is None:
                     continue
+
+                if self.on_frame:
+                    try:
+                        self.on_frame(frame)
+                    except Exception:
+                        pass
                 
                 is_speech = self.vad.is_speech(frame)
                 now = time.time()
@@ -453,6 +480,13 @@ class _CaptureSession:
                         self._pre_speech_buffer.append(frame)
                         if len(self._pre_speech_buffer) > self._max_pre_speech_frames:
                             self._pre_speech_buffer.pop(0)
+
+            # Loop exited via max_duration or stop_capture()
+            if not self._finalized:
+                if self._speech_started and self._audio_buffer:
+                    self._finalize_and_transcribe()
+                elif self.callback:
+                    self.callback("")
             
         except Exception as e:
             logger.error(f"Capture session error: {e}")
@@ -471,6 +505,9 @@ class _CaptureSession:
     
     def _finalize_and_transcribe(self) -> None:
         """Convert buffered audio to WAV and transcribe."""
+        if self._finalized:
+            return
+        self._finalized = True
         if not self._audio_buffer:
             if self.callback:
                 self.callback("")

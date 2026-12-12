@@ -101,7 +101,7 @@ class Settings(BaseSettings):
     OVERLAY_WINDOW_WIDTH: int = Field(360, ge=160, le=480, description="Overlay window width")
     OVERLAY_WINDOW_HEIGHT: int = Field(520, ge=160, le=720, description="Overlay window height")
     OVERLAY_ALWAYS_ON_TOP: bool = Field(True, description="Keep overlay always on top")
-    OVERLAY_FRAMeless: bool = Field(True, description="Frameless overlay window")
+    OVERLAY_FRAMELESS: bool = Field(True, description="Frameless overlay window")
     OVERLAY_TRANSPARENT: bool = Field(True, description="Transparent overlay background")
     
     AUDIT_LOG_MAX_BYTES: int = Field(10485760)
@@ -209,9 +209,9 @@ def validate_on_boot():
     try:
         import chromadb
         chromadb.Client()
-    except ImportError:
+    except Exception as e:
         degraded.append("vector_memory")
-        warnings.append("chromadb not installed. Vector memory will use in-memory fallback (not persistent).")
+        warnings.append(f"chromadb unavailable ({e}). Vector memory will use in-memory fallback (not persistent).")
 
     # Check 5: pygame audio
     try:

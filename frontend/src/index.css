@@ -3,11 +3,37 @@ html, body, #app {
   padding: 0;
   width: 100%;
   height: 100%;
-  background: transparent;
+  background: #050a14;
+  color: #e0f7ff;
 }
+
 body {
   overflow: hidden;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Ubuntu, sans-serif;
 }
+
 * {
   box-sizing: border-box;
+}
+
+.nexus-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.nexus-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.nexus-scroll::-webkit-scrollbar-thumb {
+  background: rgba(63, 211, 255, 0.3);
+  border-radius: 3px;
+}
+
+@keyframes micPulse {
+  0%, 100% {
+    box-shadow: 0 0 12px rgba(63, 211, 255, 0.5);
+  }
+  50% {
+    box-shadow: 0 0 24px rgba(63, 211, 255, 0.9);
+  }
 }

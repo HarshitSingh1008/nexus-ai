@@ -27,10 +27,14 @@ import asyncio
 from pathlib import Path
 from typing import Optional, Dict, Any
 
-# Fix Unicode encoding for Windows console
-if sys.platform.startswith("win"):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8")
+# Configure Windows console UTF-8 encoding inside main() so importing main never
+# wraps/closes an existing stdout/stderr capture stream (e.g. pytest).
+def _configure_windows_stdio() -> None:
+    if sys.platform.startswith("win"):
+        if sys.stdout and hasattr(sys.stdout, "buffer") and getattr(sys.stdout, "encoding", "").lower() != "utf-8":
+            sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+        if sys.stderr and hasattr(sys.stderr, "buffer") and getattr(sys.stderr, "encoding", "").lower() != "utf-8":
+            sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8")
 
 # ─── Boot Constants ──────────────────────────────────────────────────────────
 
@@ -110,6 +114,7 @@ def main():
 
     Called when running `python main.py` or `nexus run`.
     """
+    _configure_windows_stdio()
     # ─── Step 0: Parse CLI arguments ─────────────────────────────────────────
     import argparse
 
@@ -139,7 +144,24 @@ def main():
     parser.add_argument(
         "--selftest", action="store_true", help="Run audio capture selftest and exit"
     )
+    parser.add_argument(
+        "--webview-only",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--webview-dev",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
+
+    # Fast-path: when spawned as a frozen child process for the pywebview UI,
+    # run the webview loop directly without re-running core boot.
+    if args.webview_only:
+        from nexus_ui.webview_app import run_webui
+
+        sys.exit(run_webui(dev=args.webview_dev, debug=args.verbose))
 
     # Handle --headless alias
     if args.headless:
@@ -383,15 +405,25 @@ def _run_overlay_ui(orchestrator, overlay_integration):
 
     logger = logging.getLogger("nexus.boot")
 
-    overlay_proc = subprocess.Popen([sys.executable, "-m", "nexus_ui.webview_app"])
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--webview-only"]
+    else:
+        cmd = [sys.executable, "-m", "nexus_ui.webview_app"]
+
+    overlay_proc = subprocess.Popen(cmd)
 
     logger.info("Web UI process started (PID: %d)", overlay_proc.pid)
 
     try:
-        overlay_proc.wait()
+        rc = overlay_proc.wait()
+        if rc != 0:
+            logger.warning("Web UI process exited with code %d", rc)
     except KeyboardInterrupt:
         overlay_proc.terminate()
-        overlay_proc.wait(timeout=2)
+        try:
+            overlay_proc.wait(timeout=3)
+        except Exception:
+            overlay_proc.kill()
 
 
 def _run_hud_ui(orchestrator, loop: asyncio.AbstractEventLoop):

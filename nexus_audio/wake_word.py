@@ -220,25 +220,25 @@ class WakeWordDaemon(ServiceBase):
         """Start the wake word detection daemon (sync wrapper)."""
         import asyncio
         try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
-                # Can't await in running loop, start in background
+            try:
+                loop = asyncio.get_running_loop()
                 asyncio.create_task(self._start())
                 return True
-            else:
-                return loop.run_until_complete(self._start()) is not False
+            except RuntimeError:
+                asyncio.run(self._start())
+                return self._running
         except Exception:
             return False
-    
+
     def stop(self) -> None:
         """Stop the wake word daemon (sync wrapper)."""
         import asyncio
         try:
-            loop = asyncio.get_event_loop()
-            if loop.is_running():
+            try:
+                asyncio.get_running_loop()
                 asyncio.create_task(self._stop())
-            else:
-                loop.run_until_complete(self._stop())
+            except RuntimeError:
+                asyncio.run(self._stop())
         except Exception:
             pass
     
@@ -400,9 +400,17 @@ class WakeWordDaemon(ServiceBase):
         self._recording = False
         self._set_state(WakeWordState.TRANSCRIBING)
         
-        # Convert buffer to bytes
-        audio_data = bytes(self._audio_buffer)
-        
+        # Convert signed int16 samples from PvRecorder to float32 waveform for Whisper
+        import numpy as np
+
+        if not self._audio_buffer:
+            self._set_state(WakeWordState.IDLE)
+            return
+
+        audio_data = (
+            np.asarray(self._audio_buffer, dtype=np.int16).astype(np.float32) / 32768.0
+        )
+
         # Queue for transcription
         self._transcription_queue.put(audio_data)
         
@@ -443,7 +451,7 @@ class WakeWordDaemon(ServiceBase):
                     continue
                 
                 # Transcribe
-                logger.debug("Transcribing %d bytes of audio...", len(audio_data))
+                logger.debug("Transcribing %d audio samples...", len(audio_data))
                 segments, info = model.transcribe(
                     audio_data,
                     beam_size=1,               # Fastest (vs 5 for best quality)

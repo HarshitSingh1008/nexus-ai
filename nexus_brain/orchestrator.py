@@ -255,13 +255,6 @@ class AgentOrchestrator:
 
         logger.info(f"Initialized planner agent with {len(tools)} tools")
 
-        # Create LLM (Groq primary)
-        llm = ChatGroq(
-            model="openai/gpt-oss-20b",
-            temperature=0,
-            max_tokens=8192,
-        )
-
         # Create LLM router for chat-only path
         from nexus_brain.llm_router import get_llm_router
 
@@ -273,13 +266,28 @@ class AgentOrchestrator:
         # Initialize TTS engine
         self._tts_engine = get_tts_engine()
 
-        # Create ReAct agent
-        self._agent_executor = create_react_agent(
-            llm,
-            tools,
-            messages_modifier=SYSTEM_PROMPT,
-            checkpointer=self._memory,
+        # Create LLM (Groq primary for ReAct planner); fall back gracefully when no API key is set
+        groq_key = os.environ.get("GROQ_API_KEY") or getattr(
+            get_settings(), "GROQ_API_KEY", None
         )
+        if groq_key:
+            llm = ChatGroq(
+                model="openai/gpt-oss-20b",
+                api_key=groq_key,
+                temperature=0,
+                max_tokens=8192,
+            )
+            self._agent_executor = create_react_agent(
+                llm,
+                tools,
+                messages_modifier=SYSTEM_PROMPT,
+                checkpointer=self._memory,
+            )
+        else:
+            logger.warning(
+                "GROQ_API_KEY not set — ReAct planner agent disabled; using LLM router fallback"
+            )
+            self._agent_executor = None
 
         # Also keep the tool executor for direct tool calls
         async def tool_executor(
@@ -547,6 +555,14 @@ class AgentOrchestrator:
         user_input: str,
     ) -> Dict[str, Any]:
         """Full ReAct loop with planner LLM."""
+        if self._agent_executor is None:
+            await self._run_chat_only_path(state, request_id, tracer)
+            return {
+                "final_response": state.get("final_response", "Task completed."),
+                "intent": state.get("intent", "general"),
+                "llm_calls": 1,
+            }
+
         await emit_ui_state(UIState.THINKING, "Processing...", request_id)
         tracer.mark("llm_request_sent")
 

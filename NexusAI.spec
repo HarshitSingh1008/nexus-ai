@@ -1,12 +1,61 @@
 # -*- mode: python ; coding: utf-8 -*-
+from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
+ROOT = Path(SPECPATH)
+
+datas = []
+frontend_dist = ROOT / 'frontend' / 'dist'
+if frontend_dist.exists():
+    datas.append((str(frontend_dist), 'frontend/dist'))
+
+datas += collect_data_files('chromadb')
+datas += collect_data_files('customtkinter')
+
+hiddenimports = [
+    'onnxruntime',
+    'onnxruntime.capi.onnxruntime_pybind11_state',
+    'nexus_ui.webview_app',
+    'nexus_overlay.core_integration',
+    'nexus_overlay.websocket_server',
+    'nexus_overlay.audio_tap',
+    'nexus_overlay.config',
+    'webview',
+    'bottle',
+    'proxy_tools',
+    'websockets',
+    'sounddevice',
+    'screeninfo',
+    'edge_tts',
+    'pygame',
+    'faster_whisper',
+    'ctranslate2',
+    'chromadb.api.segment',
+    'chromadb.db.impl.sqlite',
+    'chromadb.db.impl.sqlite_pool',
+    'chromadb.db.mixins.embeddings_queue',
+    'chromadb.db.mixins.sysdb',
+    'chromadb.ingest.impl',
+    'chromadb.ingest.impl.simple_policy',
+    'chromadb.ingest.impl.utils',
+    'chromadb.segment.impl.manager.local',
+    'chromadb.segment.impl.metadata.sqlite',
+    'chromadb.segment.impl.vector.batch',
+    'chromadb.segment.impl.vector.brute_force_index',
+    'chromadb.segment.impl.vector.hnsw_params',
+    'chromadb.segment.impl.vector.local_hnsw',
+    'chromadb.segment.impl.vector.local_persistent_hnsw',
+    'chromadb.telemetry.product.posthog',
+    'chromadb.telemetry.product.events',
+]
+hiddenimports += collect_submodules('chromadb')
 
 a = Analysis(
     ['main.py'],
-    pathex=[],
+    pathex=[str(ROOT)],
     binaries=[],
-    datas=[],
-    hiddenimports=['onnxruntime', 'onnxruntime.capi.onnxruntime_pybind11_state'],
+    datas=datas,
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

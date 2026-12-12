@@ -95,6 +95,10 @@ def run_health_check() -> HealthCheckResult:
             else:
                 dep_results[dep_name] = {"status": "missing_optional"}
     
+    missing_required = [
+        name for name, info in dep_results.items() if info.get("status") == "missing"
+    ]
+    dep_results["status"] = "ok" if not missing_required else "issues"
     result.checks["dependencies"] = dep_results
     
     # Check 4: Disk space

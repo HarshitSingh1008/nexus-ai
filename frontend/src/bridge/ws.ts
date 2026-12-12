@@ -23,8 +23,8 @@ export class WsClient {
   private onOpen: (() => void) | undefined
   private onClose: (() => void) | undefined
   private onError: ((err: any) => void) | undefined
-  private reconnectTimer: number | null = null
-  private heartbeatTimer: number | null = null
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private closedByUser = false
   private reconnectAttempts = 0
 
@@ -93,17 +93,31 @@ export class WsClient {
     )
     this.reconnectTimer = setTimeout(() => {
       this.connect()
-    }, delay) as any
+    }, delay)
   }
 
-  send(data: any): void {
+  send(data: any): boolean {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(data))
+      return true
     }
+    return false
   }
 
-  sendUserInput(text: string): void {
-    this.send({ type: 'user_input', text })
+  sendUserInput(text: string): boolean {
+    return this.send({ type: 'user_input', text })
+  }
+
+  sendMicToggle(): boolean {
+    return this.send({ type: 'mic_toggle' })
+  }
+
+  sendStopSpeaking(): boolean {
+    return this.send({ type: 'stop_speaking' })
+  }
+
+  sendVoiceInput(audioBase64: string, format = 'webm'): boolean {
+    return this.send({ type: 'voice_input', audio: audioBase64, format })
   }
 
   close(): void {

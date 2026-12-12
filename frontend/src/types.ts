@@ -43,11 +43,11 @@ export interface Config {
 }
 
 export interface WsMessageCoreToUi {
-  type: 'state' | 'audio' | 'message' | 'config' | 'pong'
+  type: 'state' | 'audio' | 'message' | 'config' | 'pong' | 'response' | 'error'
   [key: string]: any
 }
 
 export interface WsMessageUiToCore {
-  type: 'user_input' | 'ping'
+  type: 'user_input' | 'ping' | 'mic_toggle' | 'mic_start' | 'mic_stop' | 'stop_speaking' | 'voice_input'
   [key: string]: any
 }

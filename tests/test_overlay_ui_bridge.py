@@ -1,0 +1,154 @@
+"""Tests for overlay UI, pywebview launch configuration, mic/WS bridge, and packaging."""
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+
+def test_webview_dist_resolution_dev_and_meipass(tmp_path, monkeypatch):
+    from nexus_ui import webview_app
+
+    dist_dir = webview_app._get_frontend_dist()
+    assert dist_dir.name == "dist"
+    assert (dist_dir / "index.html").exists()
+
+    meipass_dist = tmp_path / "frontend" / "dist"
+    meipass_dist.mkdir(parents=True)
+    (meipass_dist / "index.html").write_text("<html></html>", encoding="utf-8")
+    monkeypatch.setattr(sys, "_MEIPASS", str(tmp_path), raising=False)
+    assert webview_app._get_frontend_dist() == meipass_dist
+
+
+def test_webview_create_window_disables_clickthrough_and_uses_http_server(tmp_path, monkeypatch):
+    from nexus_ui import webview_app
+
+    dist_dir = tmp_path / "frontend" / "dist"
+    dist_dir.mkdir(parents=True)
+    index_html = dist_dir / "index.html"
+    index_html.write_text("<html></html>", encoding="utf-8")
+
+    mock_window = MagicMock()
+    mock_window.events = MagicMock()
+    mock_window.events.moved = MagicMock()
+
+    mock_webview = MagicMock()
+    mock_webview.create_window.return_value = mock_window
+
+    monkeypatch.setattr(webview_app, "webview", mock_webview)
+    monkeypatch.setattr(webview_app, "_get_frontend_dist", lambda: dist_dir)
+    monkeypatch.setattr(webview_app, "_load_overlay_config", lambda: None)
+
+    rc = webview_app.run_webui(dev=False, debug=False)
+    assert rc == 0
+
+    _, kwargs = mock_webview.create_window.call_args
+    args, _ = mock_webview.create_window.call_args
+    assert not str(args[1]).startswith("file://")
+    assert Path(args[1]) == index_html
+    assert kwargs["transparent"] is False
+    assert kwargs["easy_drag"] is False
+    assert kwargs["text_select"] is True
+    assert kwargs["background_color"] == webview_app.DEFAULT_BG_COLOR
+
+    _, start_kwargs = mock_webview.start.call_args
+    assert start_kwargs["http_server"] is True
+
+
+def test_ws_server_handles_mic_control_and_terminal_states():
+    from nexus_overlay.websocket_server import OverlayWebSocketServer
+
+    server = OverlayWebSocketServer()
+    mic_cb = AsyncMock()
+    ctrl_cb = AsyncMock()
+    voice_cb = AsyncMock(return_value="ok")
+    server.set_mic_callback(mic_cb)
+    server.set_control_callback(ctrl_cb)
+    server.set_voice_input_callback(voice_cb)
+
+    async def exercise():
+        ws = MagicMock()
+        await server._handle_incoming_message(ws, json.dumps({"type": "mic_toggle"}))
+        await server._handle_incoming_message(ws, json.dumps({"type": "stop_speaking"}))
+        await server._handle_incoming_message(
+            ws, json.dumps({"type": "voice_input", "audio": "AQID", "format": "webm"})
+        )
+
+    asyncio.run(exercise())
+    mic_cb.assert_awaited_once_with("mic_toggle")
+    ctrl_cb.assert_awaited_once_with("stop_speaking")
+    voice_cb.assert_awaited_once_with("AQID", "webm")
+
+    # Terminal states ("idle"/"error") must not be swallowed by debounce window
+    enqueued = []
+    server._enqueue = enqueued.append
+    server.send_state("listening")
+    server.send_state("idle")
+    assert json.loads(enqueued[0]) == {"type": "state", "value": "listening"}
+    assert json.loads(enqueued[1]) == {"type": "state", "value": "idle"}
+
+
+def test_core_integration_tts_hook_and_mic_toggle():
+    from nexus_audio import tts_engine as tts_mod
+    from nexus_overlay.core_integration import OverlayIntegration
+
+    integration = OverlayIntegration()
+    mock_tts = MagicMock()
+    mock_tts.is_speaking.return_value = False
+    mock_tts.stop = AsyncMock()
+    mock_audio_tap = MagicMock()
+    integration._audio_tap = mock_audio_tap
+    integration._tts_engine = mock_tts
+    integration._hook_tts_engine()
+
+    assert tts_mod._tts_audio_tap_callback is not None
+    tts_mod._tts_audio_tap_callback(b"\x01\x02\x03\x04")
+    mock_audio_tap.push_tts_data.assert_called_once_with(b"\x01\x02\x03\x04")
+
+    # Mic toggle falls back to AudioCapture when wake word is absent
+    mock_capture = MagicMock()
+    mock_capture.is_capturing.return_value = False
+    mock_capture.ensure_started.return_value = True
+
+    with patch("nexus_audio.capture.get_audio_capture", return_value=mock_capture):
+        asyncio.run(integration._handle_mic_toggle("mic_toggle"))
+
+    assert integration._current_state == "listening"
+    mock_capture.capture_once.assert_called_once()
+
+    # Stop speaking control
+    asyncio.run(integration._handle_control("stop_speaking"))
+    mock_tts.stop.assert_awaited_once()
+    assert integration._current_state == "idle"
+
+
+def test_audio_tap_accepts_pvrecorder_list_and_capture_uses_16khz():
+    from nexus_overlay.audio_tap import AudioTapManager
+    from nexus_audio.capture import AudioCapture
+
+    tap = AudioTapManager()
+    tap.push_mic_frame([0, 100, -100, 32767])
+    assert len(tap._mic_buffer) == 4
+
+    cap = AudioCapture()
+    assert cap._config.sample_rate == 16000
+
+
+def test_main_run_overlay_ui_uses_webview_only_when_frozen(monkeypatch):
+    import main as nexus_main
+
+    mock_proc = MagicMock()
+    mock_proc.pid = 1234
+    mock_proc.wait.return_value = 0
+
+    with patch("subprocess.Popen", return_value=mock_proc) as popen_mock:
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        nexus_main._run_overlay_ui(None, None)
+        assert popen_mock.call_args[0][0] == [sys.executable, "--webview-only"]
+
+        monkeypatch.setattr(sys, "frozen", False, raising=False)
+        nexus_main._run_overlay_ui(None, None)
+        assert popen_mock.call_args[0][0] == [sys.executable, "-m", "nexus_ui.webview_app"]

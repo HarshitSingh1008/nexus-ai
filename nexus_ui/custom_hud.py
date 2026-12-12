@@ -416,33 +416,35 @@ class NexusHUD:
         
         def capture_thread():
             try:
-                # Import here to avoid circular deps
                 from nexus_audio.capture import get_audio_capture
-                
+
                 capture = get_audio_capture()
-                
-                # Start capture with VAD endpointing
+                if not capture.ensure_started():
+                    self._voice_capture_active = False
+                    if self.root:
+                        self.root.after(0, lambda: self.set_ui_state(UIState.ERROR, "Mic unavailable"))
+                    return
+
                 def on_transcript(text: str):
+                    self._voice_capture_active = False
                     if text and text.strip():
-                        # Submit to agent on UI thread
                         if self.root and self._input_callback:
-                            self.root.after(0, lambda: self._input_callback(text.strip()))
-                
-                # This runs in background thread
+                            self.root.after(0, lambda t=text.strip(): self._input_callback(t))
+                    else:
+                        if self.root:
+                            self.root.after(0, lambda: self.set_ui_state(UIState.IDLE))
+
                 capture.capture_once(
                     callback=on_transcript,
                     max_duration=30.0,
                     silence_timeout=0.7,
                 )
-                
+
             except Exception as e:
+                self._voice_capture_active = False
                 logger.error(f"Voice capture error: {e}")
                 if self.root:
-                    self.root.after(0, lambda: self.set_ui_state(UIState.ERROR, f"Mic error: {e}"))
-            finally:
-                self._voice_capture_active = False
-                if self.root:
-                    self.root.after(0, lambda: self.set_ui_state(UIState.IDLE))
+                    self.root.after(0, lambda err=str(e): self.set_ui_state(UIState.ERROR, f"Mic error: {err}"))
         
         self._voice_capture_thread = threading.Thread(
             target=capture_thread,
@@ -454,7 +456,12 @@ class NexusHUD:
     def _stop_voice_capture(self) -> None:
         """Stop voice capture."""
         self._voice_capture_active = False
-        # The capture thread will exit on its own via timeout or callback
+        try:
+            from nexus_audio.capture import get_audio_capture
+
+            get_audio_capture().stop_capture()
+        except Exception:
+            pass
     
     def _on_mic_button(self) -> None:
         """Handle mic button click - toggle push-to-talk."""

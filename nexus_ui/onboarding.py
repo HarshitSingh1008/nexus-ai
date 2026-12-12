@@ -147,7 +147,7 @@ class OnboardingWizard:
         
         progress_label = ctk.CTkLabel(
             progress_frame,
-            text="Step 1 of 4",
+            text="Step 1 of 3",
             font=self._theme.get_font("small"),
             text_color=colors.text_secondary,
         )
@@ -233,7 +233,7 @@ class OnboardingWizard:
         else:
             label("Choose your theme. Finish saves your configuration and launches the application.")
             theme = ctk.CTkOptionMenu(self._content_frame,
-                                      values=["dark_platinum", "midnight_blue", "void_black"])
+                                      values=["jarvis", "jarvis_classic", "jarvis_prime", "midnight_blue", "void_black"])
             theme.set(self._config["UI_THEME"])
             theme.pack(pady=15)
             self._fields["UI_THEME"] = theme
@@ -269,12 +269,12 @@ class OnboardingWizard:
         # Step 2: Theme
         print("\n[Step 2/3] Theme Selection")
         print("-" * 40)
-        print("  1) Dark Platinum (default) — Dark gray with cyan accents")
+        print("  1) JARVIS (default) — Deep navy with cyan & gold accents")
         print("  2) Midnight Blue — Deep blue with gold accents")
         print("  3) Void Black — True black with purple accents")
         theme_choice = input("  Choose theme [1]: ").strip()
-        theme_map = {"1": "dark_platinum", "2": "midnight_blue", "3": "void_black"}
-        self._config["UI_THEME"] = theme_map.get(theme_choice, "dark_platinum")
+        theme_map = {"1": "jarvis", "2": "midnight_blue", "3": "void_black"}
+        self._config["UI_THEME"] = theme_map.get(theme_choice, "jarvis")
         
         # Step 3: Save
         self._save_config()
@@ -303,7 +303,11 @@ class OnboardingWizard:
             set_key(str(env_file), key, str(value), encoding="utf-8")
             # Settings may already have been loaded into the process environment.
             os.environ[key] = str(value)
-        get_settings.cache_clear()
+        from nexus_config.settings import get_cached_settings
+
+        if hasattr(get_settings, "cache_clear"):
+            get_settings.cache_clear()
+        get_cached_settings.cache_clear()
         self._settings = get_settings()
         self._theme.set_theme(self._config["UI_THEME"])
         logger.info("Onboarding config saved to %s", env_file)

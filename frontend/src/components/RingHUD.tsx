@@ -14,14 +14,25 @@ interface RingHUDProps {
   audioLevel: number
   audioBins: number[]
   config?: Partial<Config>
+  onRingClick?: () => void
+}
+
+const STATE_HINTS: Record<State, string> = {
+  idle: 'IDLE · CLICK TO SPEAK',
+  listening: 'LISTENING · CLICK TO STOP',
+  thinking: 'PROCESSING...',
+  speaking: 'SPEAKING · CLICK TO INTERRUPT',
+  error: 'ERROR · CLICK TO RETRY',
 }
 
 export function RingHUD(props: RingHUDProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const frameRef = useRef<number>(0)
-  const [status, setStatus] = useState('')
-  const [bars, setBars] = useState<number[]>([])
+  const [hovered, setHovered] = useState(false)
+  const [bars, setBars] = useState<number[]>(() =>
+    Array(DEFAULT_CONFIG.barCount).fill(0.1)
+  )
 
   // Live props ref so the animation loop always sees current values
   const propsRef = useRef(props)
@@ -54,12 +65,35 @@ export function RingHUD(props: RingHUDProps) {
 
     const cfg: Config = { ...DEFAULT_CONFIG, ...props.config }
 
+    const stateColors: Record<State, { color: THREE.Color; accent: THREE.Color }> = {
+      idle: {
+        color: new THREE.Color(DEFAULT_STATES.idle.color),
+        accent: new THREE.Color(DEFAULT_STATES.idle.accent),
+      },
+      listening: {
+        color: new THREE.Color(DEFAULT_STATES.listening.color),
+        accent: new THREE.Color(DEFAULT_STATES.listening.accent),
+      },
+      thinking: {
+        color: new THREE.Color(DEFAULT_STATES.thinking.color),
+        accent: new THREE.Color(DEFAULT_STATES.thinking.accent),
+      },
+      speaking: {
+        color: new THREE.Color(DEFAULT_STATES.speaking.color),
+        accent: new THREE.Color(DEFAULT_STATES.speaking.accent),
+      },
+      error: {
+        color: new THREE.Color(DEFAULT_STATES.error.color),
+        accent: new THREE.Color(DEFAULT_STATES.error.accent),
+      },
+    }
+
     // rings
     const rings: THREE.Mesh[] = []
     for (let i = 0; i < cfg.ringCount; i++) {
       const geo = new THREE.TorusGeometry(1.2 * (cfg.ringMultipliers[i] ?? 1), 0.08, 16, 100)
       const mat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(DEFAULT_STATES.idle.color),
+        color: stateColors.idle.color.clone(),
         transparent: true,
         opacity: cfg.ringGlobalAlphas[i] ?? 0.8,
       })
@@ -70,7 +104,7 @@ export function RingHUD(props: RingHUDProps) {
 
     // core sphere
     const coreGeo = new THREE.SphereGeometry(0.5, 32, 32)
-    const coreMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(DEFAULT_STATES.idle.accent) })
+    const coreMat = new THREE.MeshBasicMaterial({ color: stateColors.idle.accent.clone() })
     const core = new THREE.Mesh(coreGeo, coreMat)
     scene.add(core)
 
@@ -79,7 +113,7 @@ export function RingHUD(props: RingHUDProps) {
     const pGeo = new THREE.BufferGeometry()
     const positions = new Float32Array(MAX_PARTICLES * 3)
     const colors = new Float32Array(MAX_PARTICLES * 3)
-    const particleVel = new Float32Array(MAX_PARTICLES * 2) // vx, vy
+    const particleVel = new Float32Array(MAX_PARTICLES * 2)
     const particleLife = new Float32Array(MAX_PARTICLES)
     const particleDecay = new Float32Array(MAX_PARTICLES)
     pGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3))
@@ -95,7 +129,7 @@ export function RingHUD(props: RingHUDProps) {
     const points = new THREE.Points(pGeo, pMat)
     scene.add(points)
     let particleCursor = 0
-    const accentColor = new THREE.Color(DEFAULT_STATES.idle.accent)
+    const accentColor = stateColors.idle.accent.clone()
 
     const spawnBurst = () => {
       const n = Math.min(cfg.particleBurstCount, MAX_PARTICLES)
@@ -121,8 +155,8 @@ export function RingHUD(props: RingHUDProps) {
     const handleResize = () => {
       if (!container) return
       const rect = container.getBoundingClientRect()
-      const width = rect.width || 1
-      const height = rect.height || 1
+      const width = Math.max(1, rect.width)
+      const height = Math.max(1, rect.height)
       camera.aspect = width / height
       camera.updateProjectionMatrix()
       renderer.setSize(width, height)
@@ -144,9 +178,15 @@ export function RingHUD(props: RingHUDProps) {
       const state = cur.state
       const audioLevel = cur.audioLevel
       const s = DEFAULT_STATES[state] ?? DEFAULT_STATES.idle
+      const palette = stateColors[state] ?? stateColors.idle
 
       if (state !== lastState) {
         lastState = state
+        accentColor.copy(palette.accent)
+        rings.forEach((m) => {
+          ;(m.material as THREE.MeshBasicMaterial).color.copy(palette.color)
+        })
+        ;(core.material as THREE.MeshBasicMaterial).color.copy(palette.accent)
         spawnBurst()
       }
 
@@ -157,20 +197,15 @@ export function RingHUD(props: RingHUDProps) {
           ? 1 + Math.sin(now / cfg.idleBreatheSpeed) * cfg.idleBreatheAmplitude
           : 1 + audioLevel * cfg.activeBreatheFactor
 
-      // rings: color, breathing scale, counter-rotation
       rings.forEach((m, i) => {
         const rotSpeed = cfg.ringRotationSpeeds[i] ?? 1
         m.rotation.z = rotation * rotSpeed
         const sc = breathe * (cfg.ringMultipliers[i] ?? 1)
         m.scale.setScalar(sc)
-        ;(m.material as THREE.MeshBasicMaterial).color.set(s.color)
       })
 
       core.scale.setScalar(breathe)
-      ;(core.material as THREE.MeshBasicMaterial).color.set(s.accent)
 
-      // particles update (fade via vertex color under additive blending)
-      accentColor.set(s.accent)
       for (let i = 0; i < MAX_PARTICLES; i++) {
         if (particleLife[i] <= 0) continue
         positions[i * 3] += particleVel[i * 2]
@@ -184,7 +219,6 @@ export function RingHUD(props: RingHUDProps) {
       pGeo.attributes.position.needsUpdate = true
       pGeo.attributes.color.needsUpdate = true
 
-      // per-state bloom strength via intensity (threshold/radius are constructor-only in postprocessing)
       bloom.intensity = cfg.bloomStrength * s.speed * 0.4
 
       composer.render()
@@ -195,6 +229,14 @@ export function RingHUD(props: RingHUDProps) {
     return () => {
       cancelAnimationFrame(frameRef.current)
       window.removeEventListener('resize', handleResize)
+      rings.forEach((m) => {
+        m.geometry.dispose()
+        ;(m.material as THREE.Material).dispose()
+      })
+      coreGeo.dispose()
+      coreMat.dispose()
+      pGeo.dispose()
+      pMat.dispose()
       composer.dispose()
       renderer.dispose()
     }
@@ -202,17 +244,39 @@ export function RingHUD(props: RingHUDProps) {
   }, [])
 
   useEffect(() => {
-    setStatus(props.state.toUpperCase())
-  }, [props.state])
-
-  useEffect(() => {
     setBars(props.audioBins.slice(0, DEFAULT_CONFIG.barCount))
   }, [props.audioBins])
+
+  const activeState = DEFAULT_STATES[props.state] ?? DEFAULT_STATES.idle
+  const hint = STATE_HINTS[props.state] ?? props.state.toUpperCase()
 
   return (
     <div
       ref={containerRef}
-      style={{ position: 'relative', width: '100%', height: '100%', background: 'transparent' }}
+      role="button"
+      tabIndex={0}
+      aria-label={hint}
+      title={hint}
+      onClick={() => props.onRingClick?.()}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          props.onRingClick?.()
+        }
+      }}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      style={{
+        position: 'relative',
+        width: '100%',
+        height: '100%',
+        cursor: 'pointer',
+        outline: 'none',
+        background: hovered
+          ? 'radial-gradient(circle at center, rgba(63,211,255,0.08) 0%, transparent 68%)'
+          : 'transparent',
+        transition: 'background 0.2s ease',
+      }}
     >
       <canvas ref={canvasRef} style={{ width: '100%', height: '100%', display: 'block' }} />
       <svg
@@ -234,14 +298,22 @@ export function RingHUD(props: RingHUDProps) {
               y1={cy + Math.sin(angle) * r1}
               x2={cx + Math.cos(angle) * r2}
               y2={cy + Math.sin(angle) * r2}
-              stroke="#8be9ff"
+              stroke={activeState.accent}
               strokeWidth={2}
               opacity={0.5 + v * 0.4}
             />
           )
         })}
-        <text x="200" y="360" textAnchor="middle" fill="#3fd3ff" fontSize="12" style={{ fontFamily: 'system-ui' }}>
-          {status}
+        <text
+          x="200"
+          y="366"
+          textAnchor="middle"
+          fill={activeState.color}
+          fontSize="11"
+          letterSpacing="1.4"
+          style={{ fontFamily: 'system-ui' }}
+        >
+          {hint}
         </text>
       </svg>
     </div>

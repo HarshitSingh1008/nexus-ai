@@ -72,13 +72,14 @@ class OverlayMessage:
                 }
             )
         if self.type == "message":
-            return json.dumps(
-                {
-                    "type": "message",
-                    "role": self.role,
-                    "text": self.text,
-                }
-            )
+            payload = {
+                "type": "message",
+                "role": self.role,
+                "text": self.text,
+            }
+            if self.source:
+                payload["source"] = self.source
+            return json.dumps(payload)
         return json.dumps({"type": self.type})
 
 
@@ -113,7 +114,10 @@ class OverlayWebSocketServer:
         # Diagnostics callbacks (optional, for logging/debugging only)
         self._state_change_callback: Optional[Callable[[str], None]] = None
         self._audio_frame_callback: Optional[Callable[[str, float, list], None]] = None
-        self._input_callback: Optional[Callable[[str], None]] = None
+        self._input_callback: Optional[Callable[[str], Awaitable[str]]] = None
+        self._mic_callback: Optional[Callable[[str], Awaitable[None]]] = None
+        self._voice_input_callback: Optional[Callable[[str, str], Awaitable[str]]] = None
+        self._control_callback: Optional[Callable[[str], Awaitable[None]]] = None
 
     def set_state_callback(self, callback: Callable[[str], None]) -> None:
         self._state_change_callback = callback
@@ -176,8 +180,11 @@ class OverlayWebSocketServer:
         # Never send the same state twice in a row.
         if state == self._last_state:
             return
-        # Suppress rapid flapping below the debounce window.
-        if now - self._last_state_time < self._config.state_debounce_ms / 1000.0:
+        # Suppress rapid flapping below the debounce window (never drop terminal idle/error).
+        if (
+            state not in ("idle", "error")
+            and now - self._last_state_time < self._config.state_debounce_ms / 1000.0
+        ):
             return
 
         self._last_state = state
@@ -191,10 +198,10 @@ class OverlayWebSocketServer:
             except Exception:
                 pass
 
-    def send_message(self, role: str, text: str) -> None:
+    def send_message(self, role: str, text: str, source: Optional[str] = None) -> None:
         """Push a clean final message event to the overlay (non-blocking)."""
         role = (role or "").strip().lower()
-        if role not in ("user", "assistant"):
+        if role not in ("user", "assistant", "system"):
             logger.warning("Ignoring message with invalid role '%s'", role)
             return
         text = (text or "").strip()
@@ -205,6 +212,7 @@ class OverlayWebSocketServer:
                 type="message",
                 role=role,
                 text=text,
+                source=source,
             ).to_json()
         )
 
@@ -322,6 +330,8 @@ class OverlayWebSocketServer:
         self._loop = loop
         try:
             loop.run_until_complete(self._serve())
+        except asyncio.CancelledError:
+            pass
         except Exception as e:  # pragma: no cover - defensive
             if not self._stopped:
                 logger.error("Overlay WS server error: %s", e)
@@ -348,6 +358,8 @@ class OverlayWebSocketServer:
         dispatch = asyncio.create_task(self._drain_queue())
         try:
             await self._server.serve_forever()
+        except asyncio.CancelledError:
+            pass
         finally:
             dispatch.cancel()
             try:
@@ -409,10 +421,35 @@ class OverlayWebSocketServer:
                     except Exception as e:
                         logger.error("Input callback error: %s", e)
 
+        elif msg_type in ("mic_toggle", "mic_start", "mic_stop"):
+            if self._mic_callback:
+                try:
+                    await self._mic_callback(msg_type)
+                except Exception as e:
+                    logger.error("Mic callback error: %s", e)
+            else:
+                await self._send_to_client(
+                    websocket,
+                    {"type": "message", "role": "system", "text": "Voice input is not initialized."},
+                )
+
+        elif msg_type == "stop_speaking":
+            if self._control_callback:
+                try:
+                    await self._control_callback("stop_speaking")
+                except Exception as e:
+                    logger.error("Control callback error: %s", e)
+
         elif msg_type == "voice_input":
-            # Voice input is handled by the wake-word daemon, not here
-            # The overlay sends base64 audio which the core would need to process
-            logger.debug("Overlay voice input received (not handled by WS server)")
+            audio_b64 = data.get("audio", "")
+            audio_fmt = data.get("format", "webm")
+            if audio_b64 and self._voice_input_callback:
+                try:
+                    await self._voice_input_callback(audio_b64, audio_fmt)
+                except Exception as e:
+                    logger.error("Voice input callback error: %s", e)
+            else:
+                logger.debug("Overlay voice input received without handler")
 
         elif msg_type == "get_config":
             # Client requesting config - already sent on connect via injection
@@ -435,6 +472,18 @@ class OverlayWebSocketServer:
     def set_input_callback(self, callback: Callable[[str], Awaitable[str]]) -> None:
         """Set async callback for text input from overlay. Returns response."""
         self._input_callback = callback
+
+    def set_mic_callback(self, callback: Callable[[str], Awaitable[None]]) -> None:
+        """Set async callback for mic toggle/start/stop actions from overlay."""
+        self._mic_callback = callback
+
+    def set_voice_input_callback(self, callback: Callable[[str, str], Awaitable[str]]) -> None:
+        """Set async callback for base64 voice audio from overlay."""
+        self._voice_input_callback = callback
+
+    def set_control_callback(self, callback: Callable[[str], Awaitable[None]]) -> None:
+        """Set async callback for overlay control actions (e.g. stop_speaking)."""
+        self._control_callback = callback
 
     async def _drain_queue(self) -> None:
         """Background task: pull enqueued frames and broadcast to all clients."""

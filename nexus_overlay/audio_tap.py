@@ -94,19 +94,23 @@ class AudioTapManager:
         """Set callback for raw TTS frames (for external processing)."""
         self._tts_frame_callback = callback
     
-    def push_mic_frame(self, frame: bytes) -> None:
+    def push_mic_frame(self, frame) -> None:
         """
-        Push a mic audio frame (called from wake word detection loop).
-        
-                Frame is 512 samples at 16kHz = 32ms of 16-bit PCM.
+        Push a mic audio frame (called from wake word detection or push-to-talk loop).
+
+        Frame is 512 samples at 16kHz = 32ms of 16-bit PCM (bytes or sequence of int16).
         """
-        # Buffer frames unconditionally — the processing thread may not have
-        # started yet when early mic frames arrive, but they must not be dropped.
+        if not frame:
+            return
         with self._mic_lock:
-            # Convert bytes to int16 array and append
-            if len(frame) >= 2:
-                samples = np.frombuffer(frame, dtype=np.int16)
-                self._mic_buffer.extend(samples.astype(np.float32) / 32768.0)
+            if isinstance(frame, (bytes, bytearray, memoryview)):
+                if len(frame) >= 2:
+                    samples = np.frombuffer(frame, dtype=np.int16)
+                    self._mic_buffer.extend(samples.astype(np.float32) / 32768.0)
+            else:
+                samples = np.asarray(frame, dtype=np.int16)
+                if len(samples) > 0:
+                    self._mic_buffer.extend(samples.astype(np.float32) / 32768.0)
         
         # Call external callback if set
         if self._mic_frame_callback:
