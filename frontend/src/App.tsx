@@ -433,7 +433,7 @@ export default function App() {
                     {m.role === 'user' ? 'YOU  ' : 'NEXUS  '}
                   </span>
                 )}
-                <span>{m.text}</span>
+                <span style={{ whiteSpace: 'pre-wrap' }}>{m.text}</span>
                 {m.role === 'assistant' && (
                   <button
                     type="button"

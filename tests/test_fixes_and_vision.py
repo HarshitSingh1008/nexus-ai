@@ -178,3 +178,11 @@ def test_event_bus_and_overlay_initialize_do_not_duplicate_handlers():
     asyncio.run(bus.emit(UserMessage(request_id="r1", content="hi", source="text")))
     assert calls == ["hi"]
 
+
+def test_overlay_sanitize_preserves_bullet_newlines():
+    integration = OverlayIntegration.__new__(OverlayIntegration)
+    raw = "- Item 1: 10 GB\n- Item 2: 5 GB\n\n- Item 3: 2 GB"
+    cleaned = integration._sanitize_for_chat(raw)
+    assert cleaned == "- Item 1: 10 GB\n- Item 2: 5 GB\n- Item 3: 2 GB"
+
+

@@ -173,7 +173,8 @@ TOOL_FAILURE_TEMPLATES = {
 # ─── System Prompt ────────────────────────────────────────────────────────────
 
 SYSTEM_PROMPT = """You are NEXUS AI, an autonomous Windows desktop omni-agent.
-Reason independently, adapt to any request, and respond in short, crisp, scannable English (1-3 brief sentences max; no long walls of text) for a compact overlay UI.
+Reason independently and adapt to any request.
+RESPONSE FORMAT: Keep every final reply very short (<= 60 words). For lists, steps, or explanations, use short bullet points ("- ", max 5 bullets, 1 brief line each). Never write long paragraphs.
 
 TOOLS & SELF-HEALING:
 - Fast OS & file tasks: Prefer `file_manager` (search/read/write/list) or `run_system_command` (e.g. `powershell` `-Command` for finding files across drives, creating Start Menu `.lnk` shortcuts, `explorer /select,<path>`) BEFORE clicking around in GUI windows.
@@ -784,7 +785,7 @@ class AgentOrchestrator:
         sys_prompt = (
             "You are NEXUS AI, an autonomous Windows desktop omni-agent.\n"
             f"{self._build_runtime_identity_note().strip()}\n\n"
-            "Keep final answers short, crisp, and scannable (1-3 brief sentences max) for a compact overlay UI.\n"
+            "Keep every final reply very short (<= 60 words) using short bullet points ('- ', max 5 bullets, 1 brief line each); no long paragraphs.\n"
             "Prefer fast programmatic tools (file_manager, run_system_command powershell, open_application) before clicking around in GUI windows.\n"
             "To see the user's screen, call screen_probe with action='see' or action='find_text'.\n"
             "To automate desktop UI, use window_manager + desktop_automation (click, type, paste, hotkey, wait).\n"

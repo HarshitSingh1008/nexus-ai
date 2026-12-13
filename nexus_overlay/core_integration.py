@@ -621,7 +621,7 @@ class OverlayIntegration:
         cleaned = "\n".join(lines).strip()
         if cleaned.startswith("{") or cleaned.startswith("["):
             return ""
-        cleaned = " ".join(cleaned.split())
+        cleaned = "\n".join(" ".join(ln.split()) for ln in cleaned.splitlines() if ln.strip())
         try:
             from nexus_tools.security_guard import redact_secrets
 
