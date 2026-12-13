@@ -33,9 +33,12 @@ def cli() -> None:
         epilog="""
 Examples:
   nexus run              Start the agent (GUI mode)
+  nexus doctor           Auto-detect hardware & verify local backends
+  nexus init             Generate hardware-tuned nexus.toml
+  nexus serve            Start local OpenAI-compatible HTTP server
   nexus health           Check system health
   nexus install plugin   Install a marketplace plugin
-  nexus workflow list    List compiled workflows
+  nexus workflow list    List compiled workflows / skills
   nexus memory query     Query agent memory
   nexus logs             Show recent audit log entries
   nexus config show      Display current configuration
@@ -47,7 +50,8 @@ Examples:
     parser.add_argument("--headless", action="store_true", help="Run without GUI")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose output")
     
-    args = parser.parse_args()
+    args, extra_args = parser.parse_known_args()
+    subcommand_args = list(args.args) + list(extra_args)
     
     if args.verbose:
         logging.basicConfig(level=logging.DEBUG)
@@ -56,6 +60,9 @@ Examples:
     
     command_map = {
         "run": _cmd_run,
+        "doctor": _cmd_doctor,
+        "init": _cmd_init,
+        "serve": _cmd_serve,
         "health": _cmd_health,
         "install": _cmd_install,
         "workflow": _cmd_workflow,
@@ -66,11 +73,68 @@ Examples:
     
     cmd_func = command_map.get(args.command)
     if cmd_func:
-        cmd_func(args.args, headless=args.headless)
+        cmd_func(subcommand_args, headless=args.headless)
     else:
         print(f"Unknown command: {args.command}")
         parser.print_help()
         sys.exit(1)
+
+
+def _cmd_doctor(args: list, headless: bool = False) -> None:
+    """Detect hardware, backend reachability, audio devices, and model recommendations."""
+    import json as _json
+    from nexus_config.hardware import format_doctor_report, run_doctor_report
+
+    as_json = "--json" in args
+    probe_engines = "--no-probe" not in args
+    report = run_doctor_report(probe_local_engines=probe_engines)
+    if as_json:
+        print(_json.dumps(report.to_dict(), indent=2))
+    else:
+        print(format_doctor_report(report))
+    if not report.config_valid:
+        sys.exit(1)
+
+
+def _cmd_init(args: list, headless: bool = False) -> None:
+    """Detect hardware and generate a validated nexus.toml config."""
+    import argparse as _argparse
+    from pathlib import Path as _Path
+    from nexus_config.hardware import detect_hardware, recommend_profile, write_initial_config
+
+    p = _argparse.ArgumentParser(prog="nexus init", add_help=False)
+    p.add_argument("--output", default=None)
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--engine", default=None)
+    parsed, _ = p.parse_known_args(args)
+
+    out_path = _Path(parsed.output) if parsed.output else None
+    try:
+        written = write_initial_config(
+            out_path,
+            force=parsed.force,
+            engine_override=parsed.engine,
+        )
+    except FileExistsError as exc:
+        print(f"Error: {exc}")
+        sys.exit(1)
+
+    rec = recommend_profile(detect_hardware())
+    print(f"Wrote {written} (profile={rec.tier}, engine={parsed.engine or rec.engine}, fast={rec.fast_model})")
+
+
+def _cmd_serve(args: list, headless: bool = False) -> None:
+    """Start local OpenAI-compatible HTTP endpoint on 127.0.0.1."""
+    import argparse as _argparse
+    from nexus.server import serve
+    from nexus_config.runtime_spec import load_runtime_spec
+
+    spec = load_runtime_spec()
+    p = _argparse.ArgumentParser(prog="nexus serve", add_help=False)
+    p.add_argument("--host", default=spec.tools_and_memory.ui.serve_host)
+    p.add_argument("--port", type=int, default=spec.tools_and_memory.ui.serve_port)
+    parsed, _ = p.parse_known_args(args)
+    serve(host=parsed.host, port=parsed.port)
 
 
 def _cmd_run(args: list, headless: bool = False) -> None:

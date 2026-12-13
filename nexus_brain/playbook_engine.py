@@ -1,63 +1,32 @@
 """
-NEXUS AI v4.0 — LAW 1.1 Playbook Engine
-Hardware: Intel i3 7th Gen · 12GB RAM · Ollama + Groq API
+NEXUS AI — LAW 1.1 PlaybookEngine adapter over unified SkillEngine (`SKILL.md`).
 
-LAW 1.1 fires when the Task Planner and LAW 1 agree the gap isn't a missing tool
-— it's a missing *workflow* made of many tools. This engine provides:
-
-  STEP 0 — Playbook Match: Check goal against a human-approved library of
-           pre-designed, already-tested workflows stored at
-           ~/.nexus_ai/playbooks/*.json.
-
-  STEP 1 — Playbook: local_business_site
-  STEP 2 — Playbook: compliant_outreach_campaign
-  STEP 3 — Bounded Decomposition for genuinely new goals
-  STEP 4 — API Discovery & Adaptation
-  STEP 5 — Project Memory persistence
-
-Key bounds (from settings):
-  - Max recursion depth: 3
-  - Max sub-goal nodes per project: 20
-  - Max debug-retry attempts per code sub-goal: 3, then escalate
+Consolidates playbook loading, keyword/intent matching (`STEP 0`), and step
+execution onto `SkillEngine`, while preserving bounded decomposition (`STEP 3`),
+API discovery delegation (`STEP 4`), and project memory (`STEP 5`).
 """
 
-import asyncio
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from functools import lru_cache
 import json
 import logging
 import time
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import uuid
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Optional, Dict, Any, List, Callable, Awaitable, Tuple
-from functools import lru_cache
 
-from nexus_config.settings import get_settings, APP_ROOT
-from nexus_config.audit_logger import get_audit_logger
 from nexus_brain.llm_router import get_llm_router
+from nexus_brain.skill_engine import SkillEngine, SkillSpec, SkillStepSpec
+from nexus_config.audit_logger import get_audit_logger
+from nexus_config.settings import APP_ROOT, get_settings
 
 logger = logging.getLogger("nexus.playbook_engine")
 
 
-# ─── Playbook Types ────────────────────────────────────────────────────────────
-
-
 @dataclass
 class PlaybookStep:
-    """
-    A single step in a playbook workflow.
-
-    Fields:
-        id: Unique step ID (e.g. "discover", "classify", "select_template").
-        description: Human-readable description of what this step does.
-        tool: Tool name to call, or "llm" for an LLM reasoning step, or "sub_playbook".
-        tool_input: Static input dict for the tool (may be merged with playbook_state).
-        sub_playbook: If tool=="sub_playbook", the name of the nested playbook.
-        llm_prompt_template: If tool=="llm", the prompt template (uses {state} placeholders).
-        output_key: Key in playbook_state to store this step's result.
-        can_fail_safely: If True, step failure doesn't halt the playbook.
-        requires_human_checkpoint: If True, pause for human approval before executing.
-        max_retries: Max retries for this step (default: 1).
-    """
+    """A single step in a playbook workflow."""
 
     id: str
     description: str
@@ -73,20 +42,7 @@ class PlaybookStep:
 
 @dataclass
 class Playbook:
-    """
-    A complete playbook workflow definition.
-
-    Fields:
-        name: Unique playbook name (e.g. "local_business_site").
-        description: What this playbook accomplishes.
-        version: Semantic version.
-        trigger_keywords: List of keywords that suggest this playbook.
-        trigger_intents: List of intent labels that match this playbook.
-        steps: Ordered list of PlaybookStep to execute.
-        required_tools: Tools that must be registered before running.
-        required_human_setup: Description of one-time human setup needed.
-        output_schema: Dict describing what the playbook produces.
-    """
+    """Playbook definition synchronized with a `kind='playbook'` SkillSpec."""
 
     name: str
     description: str
@@ -98,21 +54,67 @@ class Playbook:
     required_human_setup: str = ""
     output_schema: Dict[str, str] = field(default_factory=dict)
 
+    def to_skill_spec(self) -> SkillSpec:
+        return SkillSpec(
+            name=self.name,
+            description=self.description,
+            kind="playbook",
+            version=self.version,
+            tags=["playbook"],
+            trigger_keywords=list(self.trigger_keywords),
+            trigger_intents=list(self.trigger_intents),
+            steps=[
+                SkillStepSpec(
+                    id=s.id,
+                    description=s.description,
+                    tool=s.tool,
+                    tool_input=dict(s.tool_input or {}),
+                    output_key=s.output_key or "",
+                    max_retries=s.max_retries,
+                    can_fail_safely=s.can_fail_safely,
+                    requires_human_checkpoint=s.requires_human_checkpoint,
+                    llm_prompt_template=s.llm_prompt_template,
+                    sub_playbook=s.sub_playbook,
+                )
+                for s in self.steps
+            ],
+            required_tools=list(self.required_tools),
+            required_human_setup=self.required_human_setup,
+            output_schema=dict(self.output_schema),
+        )
+
+    @classmethod
+    def from_skill_spec(cls, spec: SkillSpec) -> "Playbook":
+        return cls(
+            name=spec.name,
+            description=spec.description,
+            version=spec.version,
+            trigger_keywords=list(spec.trigger_keywords),
+            trigger_intents=list(spec.trigger_intents),
+            steps=[
+                PlaybookStep(
+                    id=s.id,
+                    description=s.description,
+                    tool=s.tool,
+                    tool_input=dict(s.tool_input or {}) if s.tool_input else None,
+                    sub_playbook=s.sub_playbook,
+                    llm_prompt_template=s.llm_prompt_template,
+                    output_key=s.output_key or None,
+                    can_fail_safely=s.can_fail_safely,
+                    requires_human_checkpoint=s.requires_human_checkpoint,
+                    max_retries=s.max_retries,
+                )
+                for s in spec.steps
+            ],
+            required_tools=list(spec.required_tools),
+            required_human_setup=spec.required_human_setup,
+            output_schema=dict(spec.output_schema),
+        )
+
 
 @dataclass
 class PlaybookResult:
-    """
-    Result of executing a playbook.
-
-    Fields:
-        success: True if all non-skippable steps succeeded.
-        playbook_state: Accumulated state dict across all steps.
-        failed_steps: List of (step_id, error) tuples.
-        duration_ms: Total execution time.
-        partial: True if some steps failed but playbook continued.
-        preview_url: For site playbooks, the deployment URL.
-        campaign_id: For outreach playbooks, the campaign identifier.
-    """
+    """Result of executing a playbook."""
 
     success: bool = False
     playbook_state: Dict[str, Any] = field(default_factory=dict)
@@ -123,25 +125,9 @@ class PlaybookResult:
     campaign_id: Optional[str] = None
 
 
-# ─── Decomposition Types ───────────────────────────────────────────────────────
-
-
 @dataclass
 class SubGoal:
-    """
-    A single node in a bounded decomposition tree.
-
-    Fields:
-        id: Unique sub-goal ID.
-        description: What this sub-goal accomplishes.
-        tool: Tool to use, or "decompose" to recurse, or "llm" for LLM reasoning.
-        tool_input: Input for the tool.
-        dependencies: List of sub-goal IDs that must complete first.
-        status: "pending" | "running" | "completed" | "failed" | "escalated".
-        result: Output from execution.
-        error: Error message if failed.
-        debug_retries: Number of retry attempts so far.
-    """
+    """A single node in a bounded decomposition tree."""
 
     id: str
     description: str
@@ -153,8 +139,6 @@ class SubGoal:
     error: Optional[str] = None
     debug_retries: int = 0
 
-
-# ─── Playbook Engine ───────────────────────────────────────────────────────────
 
 DECOMPOSITION_PROMPT = """You are NEXUS AI's bounded decomposition engine. Break the following goal into a tree of sub-goals that can be executed by available tools.
 
@@ -186,29 +170,20 @@ Respond with JSON ONLY:
 
 class PlaybookEngine:
     """
-    LAW 1.1 Playbook Engine — matches goals to playbooks, executes them,
-    and falls back to bounded decomposition for genuinely new goals.
-
-    Usage:
-        engine = get_playbook_engine()
-        # STEP 0: Match
-        match = engine.match_playbook("Build a website for Joe's Pizza")
-        if match:
-            result = await engine.execute_playbook(match, tool_executor)
-        else:
-            # STEP 3: Bounded decomposition
-            tree = await engine.decompose_goal(goal, tools_list)
-            result = await engine.execute_decomposition(tree, tool_executor)
+    LAW 1.1 Playbook Engine — delegates playbook loading, STEP 0 matching, and
+    step execution to unified `SkillEngine`, while retaining bounded decomposition.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._settings = get_settings()
         self._audit_logger = get_audit_logger()
         self._llm_router = get_llm_router()
         self._playbooks_dir = APP_ROOT / "playbooks"
         self._playbooks_dir.mkdir(parents=True, exist_ok=True)
+        self._skills_dir = APP_ROOT / "skills" / "playbooks"
+        self._engine = SkillEngine(skills_dir=self._skills_dir, include_builtins=False)
         self._playbooks: Dict[str, Playbook] = {}
-        self._tool_executor: Optional[Callable] = None
+        self._tool_executor: Optional[Callable[[str, Dict[str, Any], bool], Awaitable[str]]] = None
         self._load_playbooks()
 
     def set_tool_executor(
@@ -218,56 +193,33 @@ class PlaybookEngine:
         """Set the tool execution function (injected by application layer)."""
         self._tool_executor = executor
 
-    # ── Playbook Loading ──────────────────────────────────────────────────
+    # ── Playbook Loading & Migration ──────────────────────────────────────
 
     def _load_playbooks(self) -> int:
-        """Load all playbook JSON files from the playbooks directory."""
+        """Load SKILL.md playbooks and migrate legacy `playbooks/*.json` into SkillEngine."""
         count = 0
+        self._engine = SkillEngine(skills_dir=self._skills_dir, include_builtins=False)
+        self._playbooks.clear()
+
         for file_path in sorted(self._playbooks_dir.glob("*.json")):
             try:
-                playbook = self._load_playbook_file(file_path)
-                self._playbooks[playbook.name] = playbook
+                spec = self._engine.migrate_playbook_json(file_path, persist=True)
+                pb = Playbook.from_skill_spec(spec)
+                self._playbooks[pb.name] = pb
                 count += 1
-                logger.info("Loaded playbook '%s' v%s", playbook.name, playbook.version)
             except Exception as e:
                 logger.warning("Failed to load playbook '%s': %s", file_path.stem, e)
-        logger.info("Loaded %d playbooks from %s", count, self._playbooks_dir)
-        return count
 
-    def _load_playbook_file(self, file_path: Path) -> Playbook:
-        """Parse a playbook JSON file into a Playbook dataclass."""
-        data = json.loads(file_path.read_text(encoding="utf-8"))
-        steps = []
-        for s in data.get("steps", []):
-            steps.append(
-                PlaybookStep(
-                    id=s["id"],
-                    description=s.get("description", ""),
-                    tool=s["tool"],
-                    tool_input=s.get("tool_input"),
-                    sub_playbook=s.get("sub_playbook"),
-                    llm_prompt_template=s.get("llm_prompt_template"),
-                    output_key=s.get("output_key"),
-                    can_fail_safely=s.get("can_fail_safely", False),
-                    requires_human_checkpoint=s.get("requires_human_checkpoint", False),
-                    max_retries=s.get("max_retries", 1),
-                )
-            )
-        return Playbook(
-            name=data["name"],
-            description=data.get("description", ""),
-            version=data.get("version", "1.0.0"),
-            trigger_keywords=data.get("trigger_keywords", []),
-            trigger_intents=data.get("trigger_intents", []),
-            steps=steps,
-            required_tools=data.get("required_tools", []),
-            required_human_setup=data.get("required_human_setup", ""),
-            output_schema=data.get("output_schema", {}),
-        )
+        for spec in self._engine.list_skills(kind="playbook"):
+            if spec.name not in self._playbooks:
+                self._playbooks[spec.name] = Playbook.from_skill_spec(spec)
+                count += 1
+
+        logger.info("Loaded %d playbooks from %s", len(self._playbooks), self._playbooks_dir)
+        return len(self._playbooks)
 
     def reload_playbooks(self) -> int:
-        """Reload all playbooks from disk (for hot-reload)."""
-        self._playbooks.clear()
+        """Reload all playbooks from disk."""
         return self._load_playbooks()
 
     def get_playbook(self, name: str) -> Optional[Playbook]:
@@ -285,56 +237,11 @@ class PlaybookEngine:
         goal: str,
         intent: Optional[str] = None,
     ) -> Optional[Playbook]:
-        """
-        Match a goal against the loaded playbook library.
-
-        Matching logic:
-        1. Check trigger_keywords in the goal text (case-insensitive).
-        2. Check trigger_intents against the classified intent.
-        3. Return the best match (most keyword hits).
-
-        Args:
-            goal: The user's goal/task description.
-            intent: Optional classified intent label.
-
-        Returns:
-            The best-matching Playbook, or None if no match.
-        """
-        if not self._playbooks:
+        """Match a goal against loaded playbooks via SkillEngine."""
+        matched_spec = self._engine.match(goal, intent=intent, kind="playbook")
+        if matched_spec is None:
             return None
-
-        goal_lower = goal.lower()
-        best_match: Optional[Playbook] = None
-        best_score = 0
-
-        for playbook in self._playbooks.values():
-            score = 0
-
-            # Check keyword matches
-            for kw in playbook.trigger_keywords:
-                if kw.lower() in goal_lower:
-                    score += 1
-
-            # Check intent match
-            if intent and intent in playbook.trigger_intents:
-                score += 2  # Intent match is weighted higher
-
-            if score > best_score:
-                best_score = score
-                best_match = playbook
-
-        # Require at least 1 keyword or intent match
-        if best_score >= 1:
-            logger.info(
-                "Playbook match: '%s' (score=%d) for goal: %.60s",
-                best_match.name,
-                best_score,
-                goal,
-            )
-            return best_match
-
-        logger.info("No playbook match for goal: %.60s", goal)
-        return None
+        return self._playbooks.get(matched_spec.name) or Playbook.from_skill_spec(matched_spec)
 
     # ── STEP 1/2: Playbook Execution ──────────────────────────────────────
 
@@ -344,155 +251,48 @@ class PlaybookEngine:
         state: Optional[Dict[str, Any]] = None,
         progress_callback: Optional[Callable[[str, str], Awaitable[None]]] = None,
     ) -> PlaybookResult:
-        """
-        Execute a playbook workflow step by step.
+        """Execute a playbook workflow by delegating step execution to SkillEngine."""
+        spec = playbook.to_skill_spec()
 
-        Args:
-            playbook: The playbook to execute.
-            state: Initial state dict (e.g. business info from discovery).
-            progress_callback: Async callable(step_id, status) for progress updates.
+        async def _llm_bridge(step_spec: SkillStepSpec, pb_state: Dict[str, Any]) -> str:
+            step = PlaybookStep(
+                id=step_spec.id,
+                description=step_spec.description,
+                tool=step_spec.tool,
+                llm_prompt_template=step_spec.llm_prompt_template,
+            )
+            return await self._execute_llm_step(step, pb_state)
 
-        Returns:
-            PlaybookResult with accumulated state and outcomes.
-        """
-        start = time.perf_counter()
-        pb_state: Dict[str, Any] = dict(state or {})
-        failed_steps: List[Tuple[str, str]] = []
+        async def _tool_bridge(tool_name: str, tool_input: Dict[str, Any], is_ui: bool) -> str:
+            if self._tool_executor is None:
+                raise RuntimeError("Tool executor not set — call set_tool_executor() first.")
+            return await self._tool_executor(tool_name, tool_input, is_ui)
 
-        logger.info(
-            "Executing playbook '%s' (%d steps)", playbook.name, len(playbook.steps)
+        exec_res = await self._engine.execute(
+            spec,
+            state=state,
+            tool_executor=_tool_bridge,
+            llm_executor=_llm_bridge,
+            progress_callback=progress_callback,
+            persist_stats=False,
         )
 
-        for _step_idx, step in enumerate(playbook.steps):
-            step_start = time.perf_counter()
-
-            if progress_callback:
-                await progress_callback(step.id, "running")
-
-            # ── Human Checkpoint ──────────────────────────────────────
-            if step.requires_human_checkpoint:
-                logger.info(
-                    "Playbook '%s' step '%s' requires human approval. "
-                    "Pausing for checkpoint.",
-                    playbook.name,
-                    step.id,
-                )
-                if progress_callback:
-                    await progress_callback(step.id, "awaiting_approval")
-                # In a real implementation, this would surface a UI prompt
-                # and wait for user confirmation. For now, we log and continue.
-                logger.warning("Human checkpoint not implemented — auto-continuing.")
-
-            # ── Execute Step ──────────────────────────────────────────
-            step_success = False
-            step_error = ""
-            step_result = ""
-
-            for attempt in range(1, step.max_retries + 1):
-                try:
-                    if step.tool == "llm":
-                        step_result = await self._execute_llm_step(step, pb_state)
-                    elif step.tool == "sub_playbook":
-                        sub = self._playbooks.get(step.sub_playbook or "")
-                        if sub:
-                            sub_result = await self.execute_playbook(
-                                sub, pb_state, progress_callback
-                            )
-                            step_result = json.dumps(
-                                {
-                                    "success": sub_result.success,
-                                    "state": sub_result.playbook_state,
-                                }
-                            )
-                            pb_state.update(sub_result.playbook_state)
-                        else:
-                            step_error = f"Sub-playbook '{step.sub_playbook}' not found"
-                            continue
-                    else:
-                        step_result = await self._execute_tool_step(step, pb_state)
-
-                    step_success = True
-                    break  # Success — exit retry loop
-
-                except Exception as e:
-                    step_error = f"{type(e).__name__}: {e}"
-                    logger.warning(
-                        "Playbook step '%s' attempt %d/%d failed: %s",
-                        step.id,
-                        attempt,
-                        step.max_retries,
-                        step_error,
-                    )
-                    if attempt < step.max_retries:
-                        await asyncio.sleep(1)  # Brief backoff
-
-            # ── Handle Step Result ────────────────────────────────────
-            if step_success:
-                if step.output_key:
-                    pb_state[step.output_key] = step_result
-                if progress_callback:
-                    await progress_callback(step.id, "completed")
-            else:
-                failed_steps.append((step.id, step_error))
-                if step.can_fail_safely:
-                    logger.warning(
-                        "Playbook step '%s' failed safely: %s", step.id, step_error
-                    )
-                    if progress_callback:
-                        await progress_callback(step.id, "skipped")
-                else:
-                    logger.error(
-                        "Playbook step '%s' failed — halting: %s", step.id, step_error
-                    )
-                    if progress_callback:
-                        await progress_callback(step.id, "failed")
-                    break
-
-            step_duration = (time.perf_counter() - step_start) * 1000
-            logger.debug("Step '%s' completed in %.0fms", step.id, step_duration)
-
-        duration = (time.perf_counter() - start) * 1000
-        all_success = len(failed_steps) == 0
-
-        # Extract common outputs
-        preview_url = pb_state.get("preview_url")
-        campaign_id = pb_state.get("campaign_id")
-
-        result = PlaybookResult(
-            success=all_success,
-            playbook_state=pb_state,
-            failed_steps=failed_steps,
-            duration_ms=duration,
-            partial=not all_success,
-            preview_url=preview_url,
-            campaign_id=campaign_id,
+        return PlaybookResult(
+            success=exec_res.success,
+            playbook_state=exec_res.state,
+            failed_steps=exec_res.failed_steps,
+            duration_ms=exec_res.duration_ms,
+            partial=exec_res.partial,
+            preview_url=exec_res.state.get("preview_url"),
+            campaign_id=exec_res.state.get("campaign_id"),
         )
-
-        # Log completion
-        self._audit_logger.log(
-            event_type="PLAYBOOK_EXECUTION",
-            data={
-                "playbook": playbook.name,
-                "version": playbook.version,
-                "steps_total": len(playbook.steps),
-                "steps_failed": len(failed_steps),
-                "duration_ms": duration,
-                "success": all_success,
-            },
-            module="nexus_brain.playbook_engine",
-            function_name="execute_playbook",
-            duration_ms=duration,
-            success=all_success,
-        )
-
-        return result
 
     async def _execute_llm_step(
         self,
         step: PlaybookStep,
         pb_state: Dict[str, Any],
     ) -> str:
-        """Execute an LLM reasoning step."""
+        """Execute an LLM reasoning step via configured router."""
         if not step.llm_prompt_template:
             raise ValueError(f"LLM step '{step.id}' has no prompt template")
 
@@ -500,23 +300,17 @@ class PlaybookEngine:
             state=json.dumps(pb_state, indent=2),
             **pb_state,
         )
-
         response = await self._llm_router.generate(
             messages=[
-                {
-                    "role": "system",
-                    "content": "You are NEXUS AI executing a playbook step.",
-                },
+                {"role": "system", "content": "You are NEXUS AI executing a playbook step."},
                 {"role": "user", "content": prompt},
             ],
             temperature=0.2,
             max_tokens=1024,
             prefer_provider="groq",
         )
-
         if not response.success:
             raise RuntimeError(f"LLM step failed: {response.error}")
-
         return response.content.strip()
 
     async def _execute_tool_step(
@@ -524,23 +318,10 @@ class PlaybookEngine:
         step: PlaybookStep,
         pb_state: Dict[str, Any],
     ) -> str:
-        """Execute a tool step."""
+        """Execute a single tool step with `${var}` resolution."""
         if self._tool_executor is None:
-            raise RuntimeError(
-                "Tool executor not set — call set_tool_executor() first."
-            )
-
-        # Merge static tool_input with dynamic state values
-        tool_input = dict(step.tool_input or {})
-        for key, value in list(tool_input.items()):
-            if (
-                isinstance(value, str)
-                and value.startswith("${")
-                and value.endswith("}")
-            ):
-                state_key = value[2:-1]
-                tool_input[key] = pb_state.get(state_key, "")
-
+            raise RuntimeError("Tool executor not set — call set_tool_executor() first.")
+        tool_input = self._engine.resolve_templates(dict(step.tool_input or {}), None, pb_state)
         return await self._tool_executor(step.tool, tool_input, False)
 
     # ── STEP 3: Bounded Decomposition ────────────────────────────────────
@@ -551,20 +332,7 @@ class PlaybookEngine:
         tools_list: str,
         depth: int = 0,
     ) -> List[SubGoal]:
-        """
-        Decompose a goal into a bounded tree of sub-goals.
-
-        Args:
-            goal: The goal to decompose.
-            tools_list: Available tools description.
-            depth: Current recursion depth (starts at 0).
-
-        Returns:
-            List of SubGoal objects.
-
-        Raises:
-            RuntimeError: If max recursion depth is exceeded.
-        """
+        """Decompose a goal into a bounded tree of sub-goals."""
         max_depth = self._settings.MAX_RECURSION_DEPTH
         max_nodes = self._settings.MAX_DAG_NODES
 
@@ -582,10 +350,7 @@ class PlaybookEngine:
 
         response = await self._llm_router.generate(
             messages=[
-                {
-                    "role": "system",
-                    "content": "You are a task decomposition expert. Respond with JSON only.",
-                },
+                {"role": "system", "content": "You are a task decomposition expert. Respond with JSON only."},
                 {"role": "user", "content": prompt},
             ],
             temperature=0.1,
@@ -595,47 +360,20 @@ class PlaybookEngine:
         )
 
         if not response.success:
-            # Fallback: single sub-goal
-            return [
-                SubGoal(
-                    id="sg_0",
-                    description=goal[:200],
-                    tool="llm",
-                    tool_input={"prompt": goal},
-                )
-            ]
+            return [SubGoal(id="sg_0", description=goal[:200], tool="llm", tool_input={"prompt": goal})]
 
         try:
             data = json.loads(response.content)
             raw_goals = data.get("sub_goals", [])
         except (json.JSONDecodeError, KeyError) as e:
             logger.warning("Decomposition parsing failed: %s", e)
-            return [
-                SubGoal(
-                    id="sg_0",
-                    description=goal[:200],
-                    tool="llm",
-                    tool_input={"prompt": goal},
-                )
-            ]
+            return [SubGoal(id="sg_0", description=goal[:200], tool="llm", tool_input={"prompt": goal})]
 
         if not raw_goals:
-            return [
-                SubGoal(
-                    id="sg_0",
-                    description=goal[:200],
-                    tool="llm",
-                    tool_input={"prompt": goal},
-                )
-            ]
+            return [SubGoal(id="sg_0", description=goal[:200], tool="llm", tool_input={"prompt": goal})]
 
-        # Enforce max nodes
         if len(raw_goals) > max_nodes:
-            logger.warning(
-                "Decomposition produced %d sub-goals, truncating to %d",
-                len(raw_goals),
-                max_nodes,
-            )
+            logger.warning("Decomposition produced %d sub-goals, truncating to %d", len(raw_goals), max_nodes)
             raw_goals = raw_goals[:max_nodes]
 
         sub_goals: List[SubGoal] = []
@@ -650,23 +388,17 @@ class PlaybookEngine:
                 )
             )
 
-        # Recurse for "decompose" sub-goals
         final_goals: List[SubGoal] = []
         for sg in sub_goals:
             if sg.tool == "decompose":
                 try:
-                    children = await self.decompose_goal(
-                        sg.description,
-                        tools_list,
-                        depth + 1,
-                    )
-                    # Mark parent as completed, children will run
+                    children = await self.decompose_goal(sg.description, tools_list, depth + 1)
                     sg.status = "completed"
                     final_goals.append(sg)
                     final_goals.extend(children)
                 except RuntimeError as e:
                     logger.warning("Decomposition recursion halted: %s", e)
-                    sg.tool = "llm"  # Fallback to LLM reasoning
+                    sg.tool = "llm"
                     final_goals.append(sg)
             else:
                 final_goals.append(sg)
@@ -678,58 +410,32 @@ class PlaybookEngine:
         sub_goals: List[SubGoal],
         progress_callback: Optional[Callable[[str, str], Awaitable[None]]] = None,
     ) -> Dict[str, Any]:
-        """
-        Execute a decomposition tree of sub-goals.
-
-        Args:
-            sub_goals: List of SubGoal objects to execute.
-            progress_callback: Async callable(goal_id, status).
-
-        Returns:
-            Dict mapping goal_id → result string.
-        """
+        """Execute a bounded decomposition tree of SubGoals."""
         if self._tool_executor is None:
-            raise RuntimeError(
-                "Tool executor not set — call set_tool_executor() first."
-            )
+            raise RuntimeError("Tool executor not set — call set_tool_executor() first.")
 
         max_retries = self._settings.MAX_DEBUG_RETRIES
         results: Dict[str, Any] = {}
-        completed: set = set()
+        completed: set[str] = set()
         failed: List[Tuple[str, str]] = []
         escalated: List[str] = []
 
-        # Build dependency map
-        dependents: Dict[str, List[str]] = {}
-        for g in sub_goals:
-            for dep in g.dependencies:
-                if dep not in dependents:
-                    dependents[dep] = []
-                dependents[dep].append(g.id)
-
         while len(completed) + len(failed) + len(escalated) < len(sub_goals):
-            # Find ready goals
             ready = []
             for g in sub_goals:
-                if (
-                    g.id in completed
-                    or g.id in [f[0] for f in failed]
-                    or g.id in escalated
-                ):
+                if g.id in completed or g.id in [f[0] for f in failed] or g.id in escalated:
                     continue
                 if g.status == "completed":
                     continue
-                deps_satisfied = all(d in completed for d in g.dependencies)
-                if deps_satisfied:
+                if all(d in completed for d in g.dependencies):
                     ready.append(g)
 
             if not ready:
-                break  # Stuck or done
+                break
 
             for goal in ready:
                 if progress_callback:
                     await progress_callback(goal.id, "running")
-
                 try:
                     if goal.tool == "llm":
                         prompt = (
@@ -746,53 +452,29 @@ class PlaybookEngine:
                             max_tokens=1024,
                             prefer_provider="groq",
                         )
-                        result = (
-                            response.content
-                            if response.success
-                            else f"Error: {response.error}"
-                        )
+                        result = response.content if response.success else f"Error: {response.error}"
                     else:
-                        result = await self._tool_executor(
-                            goal.tool,
-                            goal.tool_input or {},
-                            False,
-                        )
+                        result = await self._tool_executor(goal.tool, goal.tool_input or {}, False)
 
                     results[goal.id] = result
                     goal.status = "completed"
                     completed.add(goal.id)
                     if progress_callback:
                         await progress_callback(goal.id, "completed")
-
                 except Exception as e:
                     goal.debug_retries += 1
                     error_msg = f"{type(e).__name__}: {e}"
-
                     if goal.debug_retries >= max_retries:
-                        # Escalate to human review
                         escalated.append(goal.id)
                         goal.status = "escalated"
                         results[goal.id] = f"ESCALATED: {error_msg}"
                         if progress_callback:
                             await progress_callback(goal.id, "escalated")
-                        logger.warning(
-                            "Sub-goal '%s' escalated after %d retries: %s",
-                            goal.id,
-                            max_retries,
-                            error_msg,
-                        )
                     else:
                         failed.append((goal.id, error_msg))
                         goal.status = "failed"
                         if progress_callback:
                             await progress_callback(goal.id, "failed")
-                        logger.warning(
-                            "Sub-goal '%s' failed (retry %d/%d): %s",
-                            goal.id,
-                            goal.debug_retries,
-                            max_retries,
-                            error_msg,
-                        )
 
         return results
 
@@ -803,29 +485,18 @@ class PlaybookEngine:
         service_name: str,
         docs_url: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        Discover an API and model its endpoints for tool synthesis.
+        """Discover REST endpoints and auth setup via `nexus_tools.api_discovery`."""
+        from nexus_tools.api_discovery import get_api_discoverer
 
-        Args:
-            service_name: Name of the service (e.g. "sendgrid", "netlify").
-            docs_url: Optional URL to API documentation.
-
-        Returns:
-            Dict with "endpoints", "auth_type", "base_url" keys.
-        """
-        # This is a stub — full implementation in nexus_tools/api_discovery.py
-        logger.info("API discovery requested for '%s'", service_name)
+        discovery = await get_api_discoverer().discover(service_name=service_name, docs_url=docs_url)
         return {
-            "service": service_name,
-            "status": "needs_human_setup",
-            "message": (
-                f"To integrate {service_name}:\n"
-                f"1. Create an account at {service_name}.com\n"
-                f"2. Generate an API key\n"
-                f"3. Configure SPF/DKIM/DMARC (for email services)\n"
-                f"4. Provide the API key via NEXUS settings\n"
-                f"After setup, run 'discover {service_name}' again."
-            ),
+            "service": discovery.service_name,
+            "base_url": discovery.base_url,
+            "auth_type": discovery.auth_type,
+            "endpoints": [asdict(ep) for ep in discovery.endpoints],
+            "needs_human_setup": discovery.needs_human_setup,
+            "status": "needs_human_setup" if discovery.needs_human_setup else "ready",
+            "message": discovery.human_setup_instructions,
         }
 
     # ── STEP 5: Project Memory ────────────────────────────────────────────
@@ -836,22 +507,11 @@ class PlaybookEngine:
         playbook_name: str,
         result: PlaybookResult,
     ) -> str:
-        """
-        Store a completed project in project memory.
-
-        Args:
-            goal: The original goal.
-            playbook_name: The playbook that was executed.
-            result: The execution result.
-
-        Returns:
-            ChromaDB document ID for the stored memory.
-        """
+        """Persist completed project outcome into vector memory."""
         try:
             from nexus_memory.vector_store import get_vector_store
 
             store = get_vector_store()
-
             doc_id = f"proj_{uuid.uuid4().hex[:12]}"
             document = json.dumps(
                 {
@@ -865,7 +525,6 @@ class PlaybookEngine:
                 },
                 indent=2,
             )
-
             store.add_memory(
                 collection="project_memory",
                 doc_id=doc_id,
@@ -877,10 +536,7 @@ class PlaybookEngine:
                     "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 },
             )
-
-            logger.info("Stored project memory: %s", doc_id)
             return doc_id
-
         except Exception as e:
             logger.warning("Failed to store project memory: %s", e)
             return ""
@@ -890,27 +546,16 @@ class PlaybookEngine:
         query: str,
         n: int = 3,
     ) -> List[Dict[str, Any]]:
-        """
-        Query project memory for similar past projects.
-
-        Args:
-            query: Search query.
-            n: Max results.
-
-        Returns:
-            List of matching project memory documents.
-        """
+        """Query project memory for similar past executions."""
         try:
             from nexus_memory.vector_store import get_vector_store
 
-            store = get_vector_store()
-            result = store.query("project_memory", query, n)
+            result = get_vector_store().query("project_memory", query, n)
             documents = []
-            if result and "documents" in result and result["documents"]:
+            if result and result.get("documents"):
                 for doc in result["documents"][0]:
                     try:
-                        parsed = json.loads(doc)
-                        documents.append(parsed)
+                        documents.append(json.loads(doc))
                     except (json.JSONDecodeError, TypeError):
                         documents.append({"raw": doc})
             return documents
@@ -926,37 +571,24 @@ class PlaybookEngine:
         sub_goals: List[SubGoal],
         result: Dict[str, Any],
     ) -> str:
-        """
-        Generate a candidate playbook JSON from a successful decomposition.
-
-        This is called when a bounded decomposition succeeds — the workflow
-        is written up as a candidate for human approval to join STEP 0's library.
-
-        Args:
-            goal: The original goal.
-            sub_goals: The sub-goals that were executed.
-            result: The execution results.
-
-        Returns:
-            Path to the candidate playbook file.
-        """
+        """Persist a candidate playbook in both SKILL.md and JSON review formats."""
         playbook_name = f"candidate_{uuid.uuid4().hex[:8]}"
-        steps = []
-        for sg in sub_goals:
-            if sg.tool == "decompose":
-                continue  # Skip decomposed parents
-            steps.append(
-                {
-                    "id": sg.id,
-                    "description": sg.description,
-                    "tool": sg.tool,
-                    "tool_input": sg.tool_input,
-                    "output_key": sg.id,
-                    "can_fail_safely": True,
-                    "max_retries": 1,
-                }
-            )
-
+        steps = [
+            {
+                "id": sg.id,
+                "description": sg.description,
+                "tool": sg.tool,
+                "tool_input": sg.tool_input,
+                "output_key": sg.id,
+                "can_fail_safely": True,
+                "max_retries": 1,
+            }
+            for sg in sub_goals
+            if sg.tool != "decompose"
+        ]
+        req_tools = sorted(
+            {sg.tool for sg in sub_goals if sg.tool not in ("llm", "decompose")}
+        )
         candidate = {
             "name": playbook_name,
             "description": f"Candidate playbook for: {goal[:200]}",
@@ -964,29 +596,17 @@ class PlaybookEngine:
             "trigger_keywords": [],
             "trigger_intents": [],
             "steps": steps,
-            "required_tools": list(
-                set(sg.tool for sg in sub_goals if sg.tool not in ("llm", "decompose"))
-            ),
+            "required_tools": req_tools,
             "required_human_setup": "Review and approve this candidate playbook before adding to the library.",
             "output_schema": {},
         }
-
         candidate_path = self._playbooks_dir / f"{playbook_name}.json"
-        candidate_path.write_text(
-            json.dumps(candidate, indent=2),
-            encoding="utf-8",
-        )
-
-        logger.info("Candidate playbook written to %s", candidate_path)
+        candidate_path.write_text(json.dumps(candidate, indent=2), encoding="utf-8")
+        self._engine.migrate_playbook_json(candidate_path, persist=True)
         return str(candidate_path)
 
 
 @lru_cache(maxsize=1)
 def get_playbook_engine() -> PlaybookEngine:
-    """
-    Return the singleton PlaybookEngine instance.
-
-    Returns:
-        PlaybookEngine: The singleton playbook engine instance.
-    """
+    """Return the singleton PlaybookEngine instance."""
     return PlaybookEngine()

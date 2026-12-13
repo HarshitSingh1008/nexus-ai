@@ -6,7 +6,14 @@ Exports the main configuration objects used across the entire application.
 All imports are lazy to prevent circular dependencies at boot time.
 """
 
-from nexus_config.settings import get_settings, validate_on_boot, APP_ROOT, BootStatus
+from nexus_config.settings import (
+    get_settings,
+    get_runtime_spec,
+    validate_on_boot,
+    APP_ROOT,
+    BootStatus,
+)
+from nexus_config.runtime_spec import NexusRuntimeSpec, load_runtime_spec, describe_primitives
 from nexus_config.audit_logger import get_audit_logger, auto_redact, audited
 from nexus_config.metrics import get_metrics_collector
 from nexus_config.crash_reporter import write_crash_report
@@ -14,6 +21,10 @@ from nexus_config.health_check import run_health_check, HealthCheckResult
 
 __all__ = [
     "get_settings",
+    "get_runtime_spec",
+    "NexusRuntimeSpec",
+    "load_runtime_spec",
+    "describe_primitives",
     "validate_on_boot",
     "APP_ROOT",
     "BootStatus",

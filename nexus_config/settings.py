@@ -123,7 +123,68 @@ class Settings(BaseSettings):
     platform_name: str = Field(default_factory=lambda: {"Windows": "Windows", "Darwin": "macOS", "Linux": "Linux"}.get(platform.system(), "Unknown"), exclude=True)
     app_version: str = Field("4.0.0", exclude=True)
 
-    model_config = {"env_file": str(APP_ROOT / ".env"), "env_file_encoding": "utf-8", "extra": "ignore", "case_sensitive": False}
+    model_config = {
+        "env_file": str(APP_ROOT / ".env"),
+        "env_file_encoding": "utf-8",
+        "extra": "ignore",
+        "case_sensitive": False,
+    }
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls,
+        init_settings,
+        env_settings,
+        dotenv_settings,
+        file_secret_settings,
+    ):
+        """Precedence: init kwargs > env vars > .env > nexus.toml > Field defaults."""
+
+        def toml_settings_source() -> dict:
+            try:
+                from nexus_config.runtime_spec import load_runtime_spec, resolve_toml_path
+
+                if resolve_toml_path() is None:
+                    return {}
+                spec = load_runtime_spec()
+                return {
+                    "OLLAMA_BASE_URL": spec.engine.ollama_url,
+                    "LLM_TEMPERATURE": spec.intelligence.temperature,
+                    "LLM_REQUEST_TIMEOUT": min(max(spec.engine.request_timeout_s, 10), 300),
+                    "MAX_RECURSION_DEPTH": spec.agents.max_recursion_depth,
+                    "MAX_DAG_NODES": spec.agents.max_dag_nodes,
+                    "MAX_DEBUG_RETRIES": spec.agents.max_debug_retries,
+                    "PARALLEL_TOOL_WORKERS": spec.tools_and_memory.tools.parallel_tool_workers,
+                    "MEMORY_INJECTION_RESULTS": spec.tools_and_memory.memory.injection_results,
+                    "MEMORY_MAX_TOKENS": spec.tools_and_memory.memory.max_tokens,
+                    "CONVERSATION_CONTEXT_WINDOW": spec.tools_and_memory.memory.working_memory_turns,
+                    "ENABLE_WAKE_WORD": spec.tools_and_memory.audio.wake_word_enabled,
+                    "WAKE_WORDS": spec.tools_and_memory.audio.wake_words,
+                    "DEFAULT_TTS_VOICE": spec.tools_and_memory.audio.tts_voice,
+                    "UI_THEME": spec.tools_and_memory.ui.theme,
+                    "OVERLAY_WS_HOST": spec.tools_and_memory.ui.ws_host,
+                    "OVERLAY_WS_PORT": spec.tools_and_memory.ui.ws_port,
+                    "METRICS_ENABLED": spec.privacy.telemetry_enabled,
+                    "AUDIT_LOG_MAX_BYTES": spec.privacy.audit_log_max_bytes,
+                }
+            except Exception:
+                return {}
+
+        return (
+            init_settings,
+            env_settings,
+            dotenv_settings,
+            toml_settings_source,
+            file_secret_settings,
+        )
+
+    @property
+    def runtime_spec(self):
+        """Return validated NexusRuntimeSpec loaded from nexus.toml."""
+        from nexus_config.runtime_spec import load_runtime_spec
+
+        return load_runtime_spec()
 
     @field_validator("WAKE_WORDS")
     @classmethod
@@ -177,6 +238,13 @@ def get_cached_settings() -> Settings:
 
 # Alias for backward compatibility
 get_settings_cached = get_cached_settings
+
+
+def get_runtime_spec(config_path=None):
+    """Return validated NexusRuntimeSpec (nexus.toml + 5-primitive defaults)."""
+    from nexus_config.runtime_spec import load_runtime_spec
+
+    return load_runtime_spec(config_path)
 
 
 def validate_on_boot(fast: bool = False):

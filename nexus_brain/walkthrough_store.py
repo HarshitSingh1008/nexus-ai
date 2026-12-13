@@ -1,9 +1,6 @@
 """
-NEXUS AI v4.0 — Reusable App Walkthrough Recorder & Replay
-Inspired by potlakai/nus-desktop (companion/src/guide/walkthroughs.js).
-
-Stores step-by-step UI walkthroughs per application so repeated tasks
-can be replayed deterministically without extra LLM calls.
+NEXUS AI — Reusable App Walkthrough Store backed by unified SkillEngine (`SKILL.md`).
+Maintains full backward compatibility with legacy `walkthroughs.json` files.
 """
 
 from __future__ import annotations
@@ -16,6 +13,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 import uuid
 
+from nexus_brain.skill_engine import SkillEngine, SkillSpec
 from nexus_config.settings import APP_ROOT
 
 
@@ -46,61 +44,82 @@ class Walkthrough:
             created_at=d.get("created_at", datetime.now().isoformat()),
         )
 
+    @classmethod
+    def from_spec(cls, spec: SkillSpec) -> "Walkthrough":
+        wt_id = str(spec.metadata.get("walkthrough_id") or spec.name)
+        steps = list(spec.instruction_steps)
+        if not steps and spec.instructions:
+            for line in spec.instructions.splitlines():
+                cleaned = line.strip()
+                if cleaned and cleaned[0].isdigit() and ". " in cleaned:
+                    steps.append(cleaned.split(". ", 1)[1].strip())
+        return cls(
+            id=wt_id,
+            app=spec.app.strip().lower(),
+            goal=spec.description,
+            steps=steps,
+            created_at=spec.created_at,
+        )
+
 
 class WalkthroughStore:
-    def __init__(self, store_path: Optional[Path] = None) -> None:
-        self._path = store_path or (APP_ROOT / "walkthroughs.json")
-        self._items: Dict[str, Walkthrough] = {}
-        self._load()
+    """Adapter storing walkthroughs as `kind='walkthrough'` SKILL.md manifests."""
+
+    def __init__(
+        self,
+        store_path: Optional[Path] = None,
+        skills_dir: Optional[Path] = None,
+    ) -> None:
+        self._path = Path(store_path) if store_path else (APP_ROOT / "walkthroughs.json")
+        self._skills_dir = (
+            Path(skills_dir)
+            if skills_dir
+            else (self._path.parent / "skills" / "walkthroughs")
+        )
+        self._engine = SkillEngine(skills_dir=self._skills_dir, include_builtins=False)
+        if self._path.exists():
+            self._engine.migrate_walkthroughs_json(self._path, persist=True)
 
     def save(self, app: str, goal: str, steps: List[str]) -> Walkthrough:
-        wt = Walkthrough(
-            id=uuid.uuid4().hex[:8],
-            app=app.strip().lower(),
-            goal=goal.strip(),
-            steps=[s.strip() for s in steps if s.strip()],
+        wt_id = uuid.uuid4().hex[:8]
+        clean_app = app.strip().lower()
+        clean_goal = goal.strip()
+        clean_steps = [s.strip() for s in steps if s.strip()]
+        spec = SkillSpec(
+            name=f"walkthrough-{clean_app}-{wt_id}",
+            description=clean_goal,
+            instructions="\n".join(f"{i + 1}. {s}" for i, s in enumerate(clean_steps)),
+            kind="walkthrough",
+            app=clean_app,
+            tags=["walkthrough", clean_app] if clean_app else ["walkthrough"],
+            instruction_steps=clean_steps,
+            metadata={"walkthrough_id": wt_id},
         )
-        self._items[wt.id] = wt
-        self._persist()
-        return wt
+        self._engine.register(spec, persist=True)
+        self._sync_legacy_json()
+        return Walkthrough.from_spec(spec)
 
     def find(self, app: str = "", query: str = "") -> List[Walkthrough]:
-        a = app.strip().lower()
-        q = query.strip().lower()
-        out = []
-        for wt in self._items.values():
-            if a and a not in wt.app:
-                continue
-            if q and q not in wt.goal.lower() and not any(q in s.lower() for s in wt.steps):
-                continue
-            out.append(wt)
-        return out
+        specs = self._engine.search(query=query, kind="walkthrough", app=app)
+        return [Walkthrough.from_spec(s) for s in specs]
 
     def delete(self, walkthrough_id: str) -> bool:
-        if walkthrough_id in self._items:
-            del self._items[walkthrough_id]
-            self._persist()
-            return True
+        target_id = (walkthrough_id or "").strip()
+        for spec in self._engine.list_skills(kind="walkthrough"):
+            if spec.metadata.get("walkthrough_id") == target_id or spec.name == target_id:
+                ok = self._engine.unregister(spec.name, delete_disk=True)
+                if ok:
+                    self._sync_legacy_json()
+                return ok
         return False
 
-    def _load(self) -> None:
-        if not self._path.exists():
-            return
+    def _sync_legacy_json(self) -> None:
+        """Keep legacy walkthroughs.json synchronized for older callers if parent writable."""
         try:
-            for item in json.loads(self._path.read_text(encoding="utf-8")):
-                wt = Walkthrough.from_dict(item)
-                self._items[wt.id] = wt
-        except Exception:
-            pass
-
-    def _persist(self) -> None:
-        try:
+            items = [Walkthrough.from_spec(s).to_dict() for s in self._engine.list_skills(kind="walkthrough")]
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(
-                json.dumps([w.to_dict() for w in self._items.values()], indent=2),
-                encoding="utf-8",
-            )
-        except Exception:
+            self._path.write_text(json.dumps(items, indent=2), encoding="utf-8")
+        except OSError:
             pass
 
 
