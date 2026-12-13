@@ -68,13 +68,45 @@ class SkillDiscovery:
         ]
         return list(self._discovered)
 
-    def register_discovered(self, catalog: Any = None) -> int:
-        """Persist discovered skills as canonical SKILL.md artifacts (or via custom catalog adapter)."""
+    def analyze_from_runtime_traces(self, limit: int = 200) -> List[DiscoveredSkill]:
+        """Collect execution traces from TimingTracer/MetricsCollector buffer and mine skills."""
+        from nexus_brain.learning_gate import get_execution_trace_buffer
+
+        traces = get_execution_trace_buffer().list_traces(limit=limit)
+        return self.analyze_traces(traces)
+
+    def register_discovered(
+        self,
+        catalog: Any = None,
+        *,
+        run_eval_suite: bool = False,
+        enforce_eval_gate: bool = True,
+    ) -> int:
+        """
+        Persist discovered skills as canonical SKILL.md artifacts ONLY after passing
+        closed-loop `EvalGate` checks (no secret/leak/injection/tool regressions).
+        """
         if not self._discovered:
             return 0
 
+        gate = None
+        if enforce_eval_gate:
+            from nexus_brain.learning_gate import EvalGate
+
+            gate = EvalGate()
+
         count = 0
         for skill in self._discovered:
+            if gate is not None:
+                verdict = gate.evaluate_discovered_skill(skill, run_suite=run_eval_suite)
+                if not verdict.approved:
+                    logger.warning(
+                        "Rejected discovered skill '%s': %s",
+                        skill.name,
+                        "; ".join(verdict.reasons),
+                    )
+                    continue
+
             steps_md = "\n".join(
                 f"{i + 1}. Call `{t}`" for i, t in enumerate(skill.tool_sequence)
             )
@@ -100,6 +132,34 @@ class SkillDiscovery:
                 )
             count += 1
         return count
+
+    def discover_and_promote(
+        self,
+        catalog: Any = None,
+        *,
+        traces: Optional[List[Any]] = None,
+        run_eval_suite: bool = True,
+    ) -> Dict[str, Any]:
+        """Closed-loop trace discovery -> EvalGate non-regression check -> promotion."""
+        source_traces = traces if traces is not None else self._runtime_traces()
+        candidates = self.analyze_traces(source_traces)
+        promoted = self.register_discovered(
+            catalog=catalog,
+            run_eval_suite=run_eval_suite,
+            enforce_eval_gate=True,
+        )
+        return {
+            "traces_analyzed": len(source_traces),
+            "candidates_found": len(candidates),
+            "promoted": promoted,
+            "rejected": len(candidates) - promoted,
+        }
+
+    @staticmethod
+    def _runtime_traces(limit: int = 200) -> List[Dict[str, Any]]:
+        from nexus_brain.learning_gate import get_execution_trace_buffer
+
+        return get_execution_trace_buffer().list_traces(limit=limit)
 
     @property
     def discovered_skills(self) -> List[DiscoveredSkill]:
@@ -129,10 +189,26 @@ class AdaptivePlaybook:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._path.write_text(json.dumps(self._entries[-100:], indent=2), encoding="utf-8")
 
-    def record_lesson(self, rule: str, helpful: bool = True, tag: str = "general") -> Dict[str, Any]:
+    def record_lesson(
+        self,
+        rule: str,
+        helpful: bool = True,
+        tag: str = "general",
+        *,
+        run_eval_suite: bool = False,
+        enforce_eval_gate: bool = True,
+    ) -> Dict[str, Any]:
         clean = " ".join((rule or "").split())[:220]
         if not clean:
             return {}
+        if enforce_eval_gate:
+            from nexus_brain.learning_gate import EvalGate
+
+            verdict = EvalGate().evaluate_heuristic(clean, run_suite=run_eval_suite)
+            if not verdict.approved:
+                logger.warning("EvalGate blocked playbook heuristic promotion: %s", "; ".join(verdict.reasons))
+                return {"rejected": True, "reasons": verdict.reasons}
+
         for entry in self._entries:
             if entry.get("rule", "").lower() == clean.lower():
                 if helpful:
@@ -151,6 +227,16 @@ class AdaptivePlaybook:
         self._entries.append(entry)
         self._save()
         return entry
+
+    def promote_lesson(self, rule: str, helpful: bool = True, tag: str = "general") -> Dict[str, Any]:
+        """Promote a new heuristic ONLY after full offline eval-suite non-regression passes."""
+        return self.record_lesson(
+            rule,
+            helpful=helpful,
+            tag=tag,
+            run_eval_suite=True,
+            enforce_eval_gate=True,
+        )
 
     def top_lessons(self, limit: int = 5) -> List[str]:
         ranked = sorted(

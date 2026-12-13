@@ -134,6 +134,7 @@ class TimingTracer:
         trace = self._current_trace
         trace.add_span("request_complete")
         
+        duration_ms = sum(s.duration_ms for s in trace.spans)
         # Log to audit
         audit = get_audit_logger()
         audit.log(
@@ -141,10 +142,33 @@ class TimingTracer:
             data=trace.to_audit_dict(),
             module="nexus_brain.timing",
             function_name="end_request",
-            duration_ms=sum(s.duration_ms for s in trace.spans),
+            duration_ms=duration_ms,
             success=True,
         )
-        
+
+        # Feed completed request trace into closed-loop telemetry & learning buffer
+        try:
+            from nexus_brain.learning_gate import TraceRecord, get_execution_trace_buffer
+
+            tools = [
+                str(s.metadata["tool"])
+                for s in trace.spans
+                if s.metadata.get("tool")
+            ]
+            get_execution_trace_buffer().record(
+                TraceRecord(
+                    request_id=trace.request_id,
+                    query=trace.user_input_preview,
+                    tools=tools,
+                    duration_ms=duration_ms,
+                    outcome=1.0,
+                    backend_used=trace.backend_used,
+                    routed_intent=trace.routed_intent,
+                )
+            )
+        except Exception:
+            pass
+
         if DEBUG:
             print(f"[TIMING] {trace.to_summary_line()}")
         

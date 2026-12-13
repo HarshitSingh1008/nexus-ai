@@ -880,6 +880,10 @@ class AgentOrchestrator:
                 continue
 
             await emit_tool_call(request_id, tool_name, tool_args)
+            try:
+                tracer.mark("tool_call", tool=tool_name)
+            except Exception:
+                pass
             t0 = time.perf_counter()
             ok = False
             tool_out = ""
