@@ -710,7 +710,10 @@ class LLMRouter(TestableSingleton):
                                 )
                         except Exception:
                             pass
-                # Brief retry on transient 429 TPM rate limit
+                # Daily quota (TPD) exhausted -> fail fast without sleeping so fallback model takes over immediately
+                if "tokens per day" in err_str.lower() or "tpd" in err_str.lower():
+                    raise
+                # Brief retry on transient per-minute (TPM) 429 rate limit
                 if ("429" in err_str or "rate_limit" in err_str) and attempt < 2:
                     await asyncio.sleep(0.8 * (attempt + 1))
                     continue
