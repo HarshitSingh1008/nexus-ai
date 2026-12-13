@@ -9,6 +9,7 @@ Never opens two streams.
 
 import asyncio
 import logging
+import os
 import queue
 import threading
 import time
@@ -138,9 +139,53 @@ class AudioCapture(ServiceBase):
         # Capture session state (for push-to-talk)
         self._capture_session: Optional["_CaptureSession"] = None
         self._session_lock = threading.Lock()
-        
+
+        # Real-time VAD barge-in callbacks
+        self._barge_in_callback: Optional[Callable[[], None]] = None
+        self._is_speaking_fn: Optional[Callable[[], bool]] = None
+        self._barge_in_streak: int = 0
+        self._barge_in_enabled: bool = True
+
         # Device info
         self._device_info: Optional[Dict] = None
+
+    def set_barge_in_handler(
+        self,
+        on_barge_in: Optional[Callable[[], None]],
+        is_speaking_fn: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        """Configure real-time VAD barge-in interruption while assistant speaks."""
+        self._barge_in_callback = on_barge_in
+        self._is_speaking_fn = is_speaking_fn
+        self._barge_in_streak = 0
+
+    def check_frame_for_barge_in(self, frame_bytes: bytes, *, min_frames: int = 2) -> bool:
+        """
+        Inspect an audio frame during active TTS playback. Triggers immediate
+        barge-in once `min_frames` consecutive speech frames are detected (~40-60ms).
+        """
+        if not self._barge_in_enabled or not self._barge_in_callback:
+            return False
+        speaking = self._is_speaking_fn() if self._is_speaking_fn else False
+        if not speaking:
+            self._barge_in_streak = 0
+            return False
+
+        from nexus_audio.audio_processor import detect_barge_in_frame
+
+        speech_hit = self._vad.is_speech(frame_bytes) or detect_barge_in_frame(frame_bytes)
+        if speech_hit:
+            self._barge_in_streak += 1
+            if self._barge_in_streak >= max(1, int(min_frames)):
+                self._barge_in_streak = 0
+                try:
+                    self._barge_in_callback()
+                except Exception as exc:
+                    logger.debug("Barge-in callback error: %s", exc)
+                return True
+        else:
+            self._barge_in_streak = 0
+        return False
     
     # ── Service Lifecycle ───────────────────────────────────────────────────
     
@@ -218,6 +263,7 @@ class AudioCapture(ServiceBase):
                 try:
                     # Copy frame data (indata is numpy array)
                     frame_bytes = indata.tobytes()
+                    self.check_frame_for_barge_in(frame_bytes)
                     self._frame_queue.put_nowait(frame_bytes)
                 except queue.Full:
                     # Drop oldest frame if queue full
@@ -536,107 +582,184 @@ class _CaptureSession:
         threading.Thread(target=transcribe_thread, daemon=True, name="nexus-transcribe").start()
     
     def _transcribe_audio(self, audio_data: bytes) -> str:
-        """Transcribe audio using Groq Whisper (online) or faster-whisper (offline)."""
-        # Try Groq first (online, fast)
-        text = self._transcribe_groq(audio_data)
-        if text:
-            return text
-        
-        # Fallback to local faster-whisper
-        return self._transcribe_local(audio_data)
-    
+        """Transcribe audio using configured online/local STT pipeline."""
+        return transcribe_audio_bytes(audio_data, audio_format="pcm16")
+
     def _transcribe_groq(self, audio_data: bytes) -> Optional[str]:
         """Transcribe via Groq Whisper API."""
-        try:
-            from groq import Groq
-            import io
-            
-            settings = get_settings()
-            if not settings.GROQ_API_KEY:
-                return None
-            
-            client = Groq(api_key=settings.GROQ_API_KEY)
-            
-            # Create WAV in memory
-            wav_buffer = io.BytesIO()
-            self._write_wav(wav_buffer, audio_data)
-            wav_buffer.seek(0)
-            wav_buffer.name = "audio.wav"
-            
-            response = client.audio.transcriptions.create(
-                file=wav_buffer,
-                model="whisper-large-v3-turbo",  # or "whisper-large-v3"
-                language="en",
-                response_format="text",
-                temperature=0.0,
-            )
-            
-            return response.strip() if response else None
-            
-        except Exception as e:
-            logger.debug(f"Groq transcription failed: {e}")
-            return None
-    
+        return _transcribe_groq_bytes(audio_data, is_pcm16=True)
+
     def _transcribe_local(self, audio_data: bytes) -> str:
-        """Transcribe using local faster-whisper."""
-        try:
-            from faster_whisper import WhisperModel
-            import tempfile
-            import os
-            
-            settings = get_settings()
-            model_size = settings.WHISPER_MODEL_SIZE
-            
-            # Load model (cached)
-            if not hasattr(_CaptureSession, "_whisper_model"):
-                logger.info(f"Loading local Whisper model: {model_size}")
-                _CaptureSession._whisper_model = WhisperModel(
-                    model_size_or_path=model_size,
-                    device="cpu",
-                    compute_type="int8",
-                    cpu_threads=2,
-                )
-            
-            model = _CaptureSession._whisper_model
-            
-            # Write to temp file (faster-whisper needs file path)
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-                self._write_wav(f, audio_data)
-                temp_path = f.name
-            
-            try:
-                segments, info = model.transcribe(
-                    temp_path,
-                    beam_size=1,
-                    best_of=1,
-                    temperature=0.0,
-                    vad_filter=True,
-                    vad_parameters={"threshold": 0.5, "min_speech_duration_ms": 250},
-                    language="en",
-                )
-                
-                text = " ".join(seg.text for seg in segments).strip()
-                return text
-            finally:
-                try:
-                    os.unlink(temp_path)
-                except Exception:
-                    pass
-            
-        except Exception as e:
-            logger.error(f"Local transcription failed: {e}")
-            return ""
-    
+        """Transcribe using hardware-sized local faster-whisper / whisper.cpp."""
+        return _transcribe_local_bytes(audio_data, is_pcm16=True)
+
     @staticmethod
     def _write_wav(file_obj, audio_data: bytes) -> None:
         """Write PCM16 mono audio data as WAV."""
         import wave
-        
+
         with wave.open(file_obj, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)  # 16-bit
             wf.setframerate(16000)
             wf.writeframes(audio_data)
+
+
+def resolve_local_stt_profile() -> Dict[str, str]:
+    """
+    Resolve local Whisper model size & compute settings from nexus.toml + hardware profiler:
+    - >= 3.5 GB VRAM GPU -> `small.en` (`cuda`, `int8_float16`)
+    - CPU-only -> `base.en` / `tiny.en` (`cpu`, `int8`)
+    """
+    backend = "faster_whisper"
+    model_size = ""
+    try:
+        from nexus_config.runtime_spec import load_runtime_spec
+
+        spec = load_runtime_spec()
+        backend = spec.tools_and_memory.audio.stt_backend
+        model_size = spec.tools_and_memory.audio.stt_model
+    except Exception:
+        pass
+
+    device = "cpu"
+    compute_type = "int8"
+    try:
+        from nexus_config.hardware import detect_hardware, recommend_profile
+
+        hw = detect_hardware()
+        rec = recommend_profile(hw)
+        if not model_size:
+            model_size = rec.stt_model
+        if hw.gpu and hw.gpu.vendor == "nvidia" and hw.gpu.vram_gb >= 3.5:
+            device = "cuda"
+            compute_type = "int8_float16"
+    except Exception:
+        pass
+
+    if not model_size:
+        try:
+            model_size = get_settings().WHISPER_MODEL_SIZE or "base.en"
+        except Exception:
+            model_size = "base.en"
+
+    return {
+        "backend": backend,
+        "model_size": model_size,
+        "device": device,
+        "compute_type": compute_type,
+    }
+
+
+def _pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+def _transcribe_groq_bytes(audio_data: bytes, *, audio_format: str = "wav", is_pcm16: bool = False) -> Optional[str]:
+    try:
+        import io
+        from groq import Groq
+
+        settings = get_settings()
+        if not settings.GROQ_API_KEY:
+            return None
+
+        payload_bytes = _pcm16_to_wav_bytes(audio_data) if is_pcm16 else audio_data
+        ext = "wav" if is_pcm16 else audio_format.lstrip(".")
+        buf = io.BytesIO(payload_bytes)
+        buf.name = f"audio.{ext}"
+        client = Groq(api_key=settings.GROQ_API_KEY)
+        resp = client.audio.transcriptions.create(
+            file=buf,
+            model="whisper-large-v3-turbo",
+            language="en",
+            response_format="text",
+            temperature=0.0,
+        )
+        return resp.strip() if resp else None
+    except Exception as exc:
+        logger.debug("Groq transcription failed: %s", exc)
+        return None
+
+
+_CACHED_WHISPER: Dict[str, Any] = {}
+
+
+def _transcribe_local_bytes(audio_data: bytes, *, audio_format: str = "wav", is_pcm16: bool = False) -> str:
+    profile = resolve_local_stt_profile()
+    backend = profile["backend"]
+    if backend == "disabled":
+        return ""
+
+    # Optional whisper.cpp local HTTP server endpoint
+    if backend == "whisper_cpp":
+        try:
+            import httpx
+
+            endpoint = os.environ.get("WHISPER_CPP_URL", "http://127.0.0.1:8081/inference")
+            payload = _pcm16_to_wav_bytes(audio_data) if is_pcm16 else audio_data
+            r = httpx.post(endpoint, files={"file": (f"audio.{audio_format}", payload)}, timeout=30)
+            r.raise_for_status()
+            return str(r.json().get("text", "")).strip()
+        except Exception as exc:
+            logger.debug("whisper.cpp fallback to faster_whisper (%s)", exc)
+
+    try:
+        import os as _os
+        import tempfile
+        from faster_whisper import WhisperModel
+
+        key = f"{profile['model_size']}:{profile['device']}:{profile['compute_type']}"
+        if key not in _CACHED_WHISPER:
+            _CACHED_WHISPER[key] = WhisperModel(
+                model_size_or_path=profile["model_size"],
+                device=profile["device"],
+                compute_type=profile["compute_type"],
+                cpu_threads=2,
+            )
+        model = _CACHED_WHISPER[key]
+        payload = _pcm16_to_wav_bytes(audio_data) if is_pcm16 else audio_data
+        suffix = ".wav" if is_pcm16 else f".{audio_format.lstrip('.')}"
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
+            f.write(payload)
+            temp_path = f.name
+        try:
+            segments, _info = model.transcribe(
+                temp_path,
+                beam_size=1,
+                best_of=1,
+                temperature=0.0,
+                vad_filter=True,
+                vad_parameters={"threshold": 0.5, "min_speech_duration_ms": 250},
+                language="en",
+            )
+            return " ".join(seg.text for seg in segments).strip()
+        finally:
+            try:
+                _os.unlink(temp_path)
+            except Exception:
+                pass
+    except Exception as exc:
+        logger.error("Local transcription failed: %s", exc)
+        return ""
+
+
+def transcribe_audio_bytes(audio_data: bytes, audio_format: str = "wav") -> str:
+    """Unified STT entrypoint: Groq Whisper turbo when online, else hardware-sized local Whisper."""
+    is_pcm = audio_format.lower() in ("pcm", "pcm16")
+    text = _transcribe_groq_bytes(audio_data, audio_format=audio_format, is_pcm16=is_pcm)
+    if text:
+        return text
+    return _transcribe_local_bytes(audio_data, audio_format=audio_format, is_pcm16=is_pcm)
 
 
 # ─── Singleton Accessor ──────────────────────────────────────────────────────

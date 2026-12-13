@@ -229,3 +229,57 @@ def trim_silence(audio_data: bytes, threshold: float = SILENCE_THRESHOLD) -> byt
     
     trimmed = audio_data[start_frame * frame_size:end_frame * frame_size]
     return trimmed
+
+
+_SENTENCE_SPLIT_RE = __import__("re").compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])|\n+")
+
+
+def split_sentences(text: str, min_chunk_chars: int = 12) -> List[str]:
+    """
+    Split text into spoken sentences for low-latency streaming TTS, preserving
+    short fragments by merging them with adjacent sentences.
+    """
+    cleaned = " ".join((text or "").replace("\r", "\n").split())
+    if not cleaned:
+        return []
+    raw_parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(text.strip()) if p.strip()]
+    if not raw_parts:
+        return [cleaned]
+    merged: List[str] = []
+    for part in raw_parts:
+        compact = " ".join(part.split())
+        if merged and len(merged[-1]) < min_chunk_chars:
+            merged[-1] = f"{merged[-1]} {compact}"
+        else:
+            merged.append(compact)
+    return merged
+
+
+def detect_barge_in_frame(
+    audio_frame: bytes,
+    *,
+    rms_threshold: float = SILENCE_THRESHOLD,
+    min_zcr: float = 0.015,
+) -> bool:
+    """
+    Fast speech-activity check on a single PCM16 mono frame for <100ms barge-in.
+    Combines normalized RMS energy and zero-crossing rate to distinguish speech from hums.
+    """
+    if not audio_frame or len(audio_frame) < 32:
+        return False
+    rms = calculate_rms(audio_frame, sample_width=2)
+    if rms < rms_threshold:
+        return False
+    fmt = "<" + "h" * (len(audio_frame) // 2)
+    valid = audio_frame[: len(audio_frame) - (len(audio_frame) % 2)]
+    try:
+        samples = struct.unpack(fmt, valid)
+    except struct.error:
+        return False
+    if len(samples) < 2:
+        return False
+    crossings = sum(
+        1 for i in range(1, len(samples)) if (samples[i - 1] >= 0) != (samples[i] >= 0)
+    )
+    zcr = crossings / (len(samples) - 1)
+    return zcr >= min_zcr

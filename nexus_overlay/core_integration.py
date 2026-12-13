@@ -302,6 +302,29 @@ class OverlayIntegration:
 
             self._tts_engine.say = wrapped_say
 
+        try:
+            from nexus_audio.capture import get_audio_capture
+
+            cap = get_audio_capture()
+            cap.set_barge_in_handler(
+                on_barge_in=self._on_vad_barge_in,
+                is_speaking_fn=lambda: bool(self._tts_engine and self._tts_engine.is_speaking()),
+            )
+        except Exception as e:
+            logger.debug("VAD barge-in registration skipped: %s", e)
+
+    def _on_vad_barge_in(self) -> None:
+        """Immediately cancel TTS and transition HUD straight to listening on speech."""
+        if self._tts_engine:
+            barge_fn = getattr(self._tts_engine, "barge_in", None)
+            if callable(barge_fn):
+                barge_fn()
+            else:
+                stop_sync = getattr(self._tts_engine, "_stop_current", None)
+                if callable(stop_sync):
+                    stop_sync()
+        self.set_state("listening")
+
     def _tts_frame_pushed(self, pcm_data: bytes) -> None:
         """Called back by the TTS engine each time an utterance's PCM is ready."""
         if pcm_data:

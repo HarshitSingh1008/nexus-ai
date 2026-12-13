@@ -16,6 +16,7 @@ by the ring overlay.
 import asyncio
 import logging
 import os
+import queue
 import sys
 import tempfile
 import threading
@@ -175,6 +176,11 @@ class TTSEngine(ServiceBase):
         self._current_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
+        self._speech_queue: "queue.Queue[tuple[int, str, VoiceProfile]]" = queue.Queue()
+        self._generation_id: int = 0
+        self._active_sapi_proc: Optional[Any] = None
+        self._speaking_active: bool = False
+        self._last_backend: str = "edge_tts"
         self._pygame_initialized = False
         
         # Track temp files for cleanup
@@ -270,105 +276,165 @@ class TTSEngine(ServiceBase):
         wait: bool = False,
     ) -> bool:
         """
-        Speak the given text using the specified voice profile.
-        
-        This is async-compatible but the actual synthesis and playback
-        happen on a background thread to never block the caller.
-        
-        Args:
-            text: Text to speak. Truncated to MAX_TTS_TEXT_LENGTH.
-            profile: Voice profile. Defaults to settings.DEFAULT_TTS_VOICE.
-            wait: If True, blocks until playback completes.
-        
-        Returns:
-            True if speech was queued/played successfully.
+        Speak the given text sentence-by-sentence using Edge Neural TTS with
+        automatic offline fallback (pyttsx3 / Windows SAPI5) and <100ms barge-in.
         """
-        if not self._settings.ENABLE_TTS or not self._pygame_initialized:
+        if not self._settings.ENABLE_TTS:
             return False
-        
+
         cleaned = clean_text_for_speech(text)
         if not cleaned:
             return False
         text = cleaned
-        
-        # Truncate long text
+
         if len(text) > MAX_TTS_TEXT_LENGTH:
             logger.warning("TTS text truncated from %d to %d chars", len(text), MAX_TTS_TEXT_LENGTH)
             text = text[:MAX_TTS_TEXT_LENGTH] + "... [truncated]"
-        
+
         profile = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
-        
-        # Stop any currently playing speech
+
+        from nexus_audio.audio_processor import split_sentences
+
+        sentences = split_sentences(text) or [text]
+
+        # Interrupt any active playback and flush previous queued chunks
         self._stop_current()
-        self._stop_event.clear()
-        
-        # Start synthesis + playback on background thread
+        with self._lock:
+            self._generation_id += 1
+            gen_id = self._generation_id
+            self._stop_event.clear()
+            self._speaking_active = True
+            for sent in sentences:
+                self._speech_queue.put((gen_id, sent, profile))
+
         thread = threading.Thread(
-            target=self._synthesize_and_play,
-            args=(text, profile),
+            target=self._run_sentence_worker,
+            args=(gen_id,),
             daemon=True,
             name="nexus-tts-playback",
         )
         thread.start()
-        
         self._current_thread = thread
-        
+
         if wait:
             thread.join()
-        
+
         return True
-    
-    def _synthesize_and_play(self, text: str, profile: VoiceProfile) -> None:
-        """
-        Synthesize speech and play it (runs on background thread).
-        
-        Uses edge-tts for synthesis → writes temp MP3 → decodes to PCM for audio tap → plays via pygame.
-        """
-        if self._stop_event.is_set():
-            return
-        
+
+    async def say_stream(
+        self,
+        token_stream,
+        profile: Optional[VoiceProfile] = None,
+    ) -> str:
+        """Stream LLM tokens sentence-by-sentence into TTS for minimal TTFA."""
+        profile = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
+        buf: List[str] = []
+        full_chunks: List[str] = []
+        async for chunk in token_stream:
+            if not chunk:
+                continue
+            buf.append(chunk)
+            full_chunks.append(chunk)
+            joined = "".join(buf)
+            if any(p in joined for p in (". ", "? ", "! ", "\n")):
+                from nexus_audio.audio_processor import split_sentences
+
+                parts = split_sentences(joined)
+                if len(parts) > 1:
+                    for complete in parts[:-1]:
+                        await self.say(complete, profile=profile, wait=True)
+                    buf = [parts[-1]]
+        tail = "".join(buf).strip()
+        if tail:
+            await self.say(tail, profile=profile, wait=True)
+        return "".join(full_chunks)
+
+    def synthesize_to_bytes(
+        self,
+        text: str,
+        profile: Optional[VoiceProfile] = None,
+    ) -> tuple[bytes, str]:
+        """Synthesize *text* into audio bytes (MP3 via edge-tts) for voice replies."""
+        from pathlib import Path as _Path
+
+        cleaned = clean_text_for_speech(text) or text.strip()
+        if not cleaned:
+            return b"", "reply.mp3"
+        prof = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
         temp_path = None
         try:
-            # Generate TTS audio via edge-tts
-            import edge_tts
-            
-            voice = profile.value
-            style = VOICE_STYLES.get(profile, {})
-            rate = str(style.get("rate", self._settings.TTS_SPEAKING_RATE))
-            pitch = style.get("pitch")
-            comm_kwargs = {"voice": voice, "rate": rate}
-            if pitch:
-                comm_kwargs["pitch"] = str(pitch)
-            
-            communicate = edge_tts.Communicate(text, **comm_kwargs)
-            
-            # Write to temp file
-            tmp = tempfile.NamedTemporaryFile(
-                suffix=".mp3",
-                delete=False,
-                dir=str(APP_ROOT / "temp"),
-            )
-            temp_path = tmp.name
-            tmp.close()
-            
-            # Run the async communicate in a new event loop
-            async def _synthesize():
-                await communicate.save(temp_path)
-            
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(_synthesize())
-            loop.close()
-            
-            if self._stop_event.is_set():
+            temp_path = self._synthesize_edge_file(cleaned, prof)
+            return _Path(temp_path).read_bytes(), "reply.mp3"
+        except Exception:
+            return b"", "reply.mp3"
+        finally:
+            if temp_path:
                 self._cleanup_file(temp_path)
+
+    def _run_sentence_worker(self, gen_id: int) -> None:
+        try:
+            while not self._stop_event.is_set() and gen_id == self._generation_id:
+                try:
+                    item_gen, sentence, prof = self._speech_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if item_gen != self._generation_id or self._stop_event.is_set():
+                    break
+                self._synthesize_and_play(sentence, prof, gen_id=gen_id)
+        finally:
+            if gen_id == self._generation_id:
+                self._speaking_active = False
+
+    def _synthesize_edge_file(self, text: str, profile: VoiceProfile) -> str:
+        import edge_tts
+
+        voice = profile.value
+        style = VOICE_STYLES.get(profile, {})
+        rate = str(style.get("rate", self._settings.TTS_SPEAKING_RATE))
+        pitch = style.get("pitch")
+        comm_kwargs = {"voice": voice, "rate": rate}
+        if pitch:
+            comm_kwargs["pitch"] = str(pitch)
+
+        communicate = edge_tts.Communicate(text, **comm_kwargs)
+        temp_dir = APP_ROOT / "temp"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        tmp = tempfile.NamedTemporaryFile(suffix=".mp3", delete=False, dir=str(temp_dir))
+        temp_path = tmp.name
+        tmp.close()
+
+        async def _synthesize():
+            await communicate.save(temp_path)
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(_synthesize())
+        finally:
+            loop.close()
+        return temp_path
+
+    def _synthesize_and_play(
+        self, text: str, profile: VoiceProfile, *, gen_id: Optional[int] = None
+    ) -> None:
+        """Synthesize sentence via Edge TTS, with automatic offline pyttsx3/SAPI5 fallback."""
+        if self._stop_event.is_set() or (gen_id is not None and gen_id != self._generation_id):
+            return
+
+        temp_path = None
+        try:
+            style = VOICE_STYLES.get(profile, {})
+            temp_path = self._synthesize_edge_file(text, profile)
+            self._last_backend = "edge_tts"
+
+            if self._stop_event.is_set() or (gen_id is not None and gen_id != self._generation_id):
+                self._cleanup_file(temp_path)
+                temp_path = None
                 return
-            
-            # Track for cleanup
+
             with self._lock:
                 self._temp_files.append(temp_path)
-            
-            # Decode MP3 to PCM for audio tap & optional cyber FX
+
             pcm_data = _decode_mp3_to_pcm(temp_path)
             if pcm_data and _tts_audio_tap_callback:
                 try:
@@ -381,6 +447,7 @@ class TTSEngine(ServiceBase):
                 try:
                     import numpy as np
                     import sounddevice as sd
+
                     arr = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
                     fx = apply_cyber_fx(arr, sample_rate=16000)
                     sd.play(fx, samplerate=16000)
@@ -388,41 +455,68 @@ class TTSEngine(ServiceBase):
                     return
                 except Exception as fx_err:
                     logger.debug("Cyber FX sounddevice playback skipped (%s); using pygame", fx_err)
-            
-            # Play via pygame
-            self._play_mp3(temp_path)
-            
+
+            if self._pygame_initialized:
+                self._play_mp3(temp_path)
+
         except ImportError:
-            logger.warning("edge-tts not installed; falling back to offline Windows SAPI")
+            logger.warning("edge-tts not installed; falling back to offline TTS")
             self._speak_sapi_offline(text)
         except Exception as e:
-            logger.warning("TTS synthesis failed (%s); falling back to offline Windows SAPI", e)
+            logger.warning("Edge TTS failed (%s); falling back to offline TTS", e)
             self._speak_sapi_offline(text)
         finally:
             if temp_path:
-                # Schedule cleanup after 30 seconds
                 threading.Timer(MAX_TEMP_AGE, self._cleanup_file, args=[temp_path]).start()
 
     def _speak_sapi_offline(self, text: str) -> None:
-        """Offline Windows System.Speech SAPI fallback when edge-tts or network is unavailable."""
-        if self._stop_event.is_set() or sys.platform != "win32":
+        """Offline TTS fallback (pyttsx3 if installed, else interruptible Windows SAPI5)."""
+        if self._stop_event.is_set():
             return
         try:
+            import pyttsx3
+
+            self._last_backend = "pyttsx3"
+            engine = pyttsx3.init()
+            engine.say(text)
+            engine.runAndWait()
+            return
+        except Exception:
+            pass
+
+        if sys.platform != "win32":
+            self._last_backend = "offline_noop"
+            return
+
+        self._last_backend = "sapi5"
+        try:
             import subprocess
+
             safe_text = text.replace("'", "''").replace("\n", " ")[:600]
             ps_cmd = (
                 "Add-Type -AssemblyName System.Speech; "
                 "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
                 f"$s.Speak('{safe_text}')"
             )
-            subprocess.run(
+            proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
-                timeout=30,
-                capture_output=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            self._active_sapi_proc = proc
+            deadline = time.monotonic() + 30.0
+            while proc.poll() is None:
+                if self._stop_event.wait(0.01):
+                    proc.terminate()
+                    break
+                if time.monotonic() >= deadline:
+                    proc.kill()
+                    break
         except Exception as sapi_err:
             logger.debug("Offline SAPI TTS fallback unavailable: %s", sapi_err)
+        finally:
+            self._active_sapi_proc = None
     
     def _play_mp3(self, file_path: str) -> None:
         """
@@ -444,10 +538,9 @@ class TTSEngine(ServiceBase):
             
             # Wait for playback to finish (checking stop event)
             while pygame.mixer.music.get_busy():
-                if self._stop_event.is_set():
+                if self._stop_event.wait(0.01):
                     pygame.mixer.music.stop()
                     break
-                time.sleep(0.1)
         
         except pygame.error as e:
             logger.debug("pygame playback error: %s", e)
@@ -455,17 +548,37 @@ class TTSEngine(ServiceBase):
             logger.warning("Audio playback error: %s", e)
     
     def _stop_current(self) -> None:
-        """Stop any currently playing audio."""
+        """Stop any currently playing audio and flush pending queued sentences (<100ms)."""
+        self._stop_event.set()
+        self._speaking_active = False
+        with self._lock:
+            self._generation_id += 1
+            while not self._speech_queue.empty():
+                try:
+                    self._speech_queue.get_nowait()
+                except queue.Empty:
+                    break
+        if self._active_sapi_proc is not None:
+            try:
+                self._active_sapi_proc.terminate()
+            except Exception:
+                pass
+            self._active_sapi_proc = None
         try:
             import pygame
+
             if self._pygame_initialized:
                 pygame.mixer.music.stop()
         except Exception:
             pass
-        
-        self._stop_event.set()
         self._current_thread = None
-    
+
+    def barge_in(self) -> float:
+        """Immediately interrupt active TTS for real-time user speech; returns elapsed ms."""
+        t0 = time.perf_counter()
+        self._stop_current()
+        return (time.perf_counter() - t0) * 1000.0
+
     async def stop(self) -> None:
         """Stop current speech and clear queue."""
         self._stop_current()
@@ -500,11 +613,14 @@ class TTSEngine(ServiceBase):
                 pass
     
     def is_speaking(self) -> bool:
-        """Check if audio is currently playing."""
+        """Check if audio is currently playing or queued."""
+        if self._speaking_active and not self._stop_event.is_set():
+            return True
         if self._pygame_initialized:
             try:
                 import pygame
-                return pygame.mixer.music.get_busy()
+
+                return bool(pygame.mixer.music.get_busy())
             except Exception:
                 pass
         return False
