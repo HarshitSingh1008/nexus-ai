@@ -61,6 +61,9 @@ class OverlayIntegration:
         self._monitor_thread = None
         self._monitor_running = False
         self._main_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._chat_history: list = []
+        self._thread_id: str = "overlay-main"
+        self._ready_event = threading.Event()
 
     def initialize(
         self, orchestrator=None, wake_word_daemon=None, tts_engine=None
@@ -85,6 +88,8 @@ class OverlayIntegration:
         # Wire orchestrator state changes to overlay
         if orchestrator:
             self._hook_orchestrator()
+            if hasattr(self, "_ready_event"):
+                self._ready_event.set()
 
         # Wire websocket callbacks (text, mic toggle, voice audio, controls)
         self._ws_server.set_input_callback(self._process_text_input)
@@ -524,6 +529,10 @@ class OverlayIntegration:
     ) -> str:
         """Route transcribed or typed text through the orchestrator."""
         if not self._orchestrator:
+            ready_ev = getattr(self, "_ready_event", None)
+            if ready_ev is not None:
+                await asyncio.to_thread(ready_ev.wait, 15.0)
+        if not self._orchestrator:
             return ""
         # Barge-in: talking or typing while NEXUS is speaking interrupts TTS immediately
         if self._tts_engine and self._tts_engine.is_speaking():
@@ -532,8 +541,23 @@ class OverlayIntegration:
             except Exception:
                 pass
         try:
-            result = await self._orchestrator.run(text, input_type=input_type)
-            return result.get("final_response", "")
+            history = getattr(self, "_chat_history", None)
+            if history is None:
+                history = []
+                self._chat_history = history
+            thread_id = getattr(self, "_thread_id", "overlay-main")
+            session_ctx = {"history": list(history[-12:]), "thread_id": thread_id}
+            result = await self._orchestrator.run(
+                text, session_context=session_ctx, input_type=input_type
+            )
+            final_resp = result.get("final_response", "") if isinstance(result, dict) else ""
+            if text.strip():
+                history.append({"role": "user", "content": text})
+            if final_resp:
+                history.append({"role": "assistant", "content": final_resp})
+            if len(history) > 24:
+                del history[:-24]
+            return final_resp
         except Exception as e:
             logger.warning("Overlay: submit text to orchestrator failed: %s", e)
             self.set_state("error")

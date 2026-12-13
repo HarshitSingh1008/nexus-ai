@@ -28,7 +28,7 @@ class HealthCheckResult:
     degraded_subsystems: List[str] = field(default_factory=list)
 
 
-def run_health_check() -> HealthCheckResult:
+def run_health_check(fast: bool = False) -> HealthCheckResult:
     """
     Run full system health check.
     
@@ -48,7 +48,7 @@ def run_health_check() -> HealthCheckResult:
     
     # Check 1: Configuration
     try:
-        boot = validate_on_boot()
+        boot = validate_on_boot(fast=fast) if "fast" in validate_on_boot.__code__.co_varnames else validate_on_boot()
         result.checks["configuration"] = {
             "status": "ok" if boot.ok else "issues",
             "missing_keys": boot.missing_keys,
@@ -74,6 +74,7 @@ def run_health_check() -> HealthCheckResult:
         result.warnings.append(f"Python {sys.version_info.major}.{sys.version_info.minor} < 3.10 required")
     
     # Check 3: Key dependencies
+    import importlib.util
     deps = {
         "chromadb": {"import": "chromadb", "required": True},
         "pygame": {"import": "pygame", "required": False},
@@ -85,15 +86,21 @@ def run_health_check() -> HealthCheckResult:
     
     dep_results = {}
     for dep_name, dep_info in deps.items():
-        try:
-            __import__(dep_info["import"])
+        if fast:
+            found = importlib.util.find_spec(dep_info["import"]) is not None
+        else:
+            try:
+                __import__(dep_info["import"])
+                found = True
+            except ImportError:
+                found = False
+        if found:
             dep_results[dep_name] = {"status": "installed"}
-        except ImportError:
-            if dep_info["required"]:
-                dep_results[dep_name] = {"status": "missing", "required": True}
-                result.warnings.append(f"Required dependency missing: {dep_name}")
-            else:
-                dep_results[dep_name] = {"status": "missing_optional"}
+        elif dep_info["required"]:
+            dep_results[dep_name] = {"status": "missing", "required": True}
+            result.warnings.append(f"Required dependency missing: {dep_name}")
+        else:
+            dep_results[dep_name] = {"status": "missing_optional"}
     
     missing_required = [
         name for name, info in dep_results.items() if info.get("status") == "missing"

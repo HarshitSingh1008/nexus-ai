@@ -103,6 +103,21 @@ class VectorStore:
             self._bm25_indices[collection] = idx
         return self._bm25_indices[collection]
     
+    def warmup_async(self) -> None:
+        """Warm up ChromaDB and embedder in a background daemon thread so startup is instant."""
+        if self._initialized or getattr(self, "_warming_up", False):
+            return
+        self._warming_up = True
+        import threading
+
+        def _bg():
+            try:
+                self.initialize()
+            except Exception as e:
+                logger.debug("Background vector store warmup error: %s", e)
+
+        threading.Thread(target=_bg, daemon=True, name="nexus-vector-warmup").start()
+
     def initialize(self) -> bool:
         """Initialize the vector store."""
         if self._initialized:
@@ -132,19 +147,25 @@ class VectorStore:
         return self._client
     
     def _get_embedder(self):
-        """Get or create sentence transformer embedder."""
+        """Get or create sentence transformer embedder (lazy, prefers local cache)."""
         if self._embedder is None:
             try:
                 from sentence_transformers import SentenceTransformer
                 cache_dir = APP_ROOT / "db" / "model_cache"
                 cache_dir.mkdir(parents=True, exist_ok=True)
-                
-                # Use a fast, lightweight model
-                self._embedder = SentenceTransformer(
-                    "all-MiniLM-L6-v2",
-                    cache_folder=str(cache_dir),
-                    device="cpu",
-                )
+                try:
+                    self._embedder = SentenceTransformer(
+                        "all-MiniLM-L6-v2",
+                        cache_folder=str(cache_dir),
+                        device="cpu",
+                        local_files_only=True,
+                    )
+                except Exception:
+                    self._embedder = SentenceTransformer(
+                        "all-MiniLM-L6-v2",
+                        cache_folder=str(cache_dir),
+                        device="cpu",
+                    )
                 logger.info("Sentence transformer loaded: all-MiniLM-L6-v2")
             except Exception as e:
                 logger.warning("Failed to load embedder: %s", e)
@@ -592,11 +613,10 @@ _vector_store: Optional[VectorStore] = None
 
 
 def get_vector_store() -> VectorStore:
-    """Get the global vector store instance."""
+    """Get the global vector store instance (lazy initialization for fast startup)."""
     global _vector_store
     if _vector_store is None:
         _vector_store = VectorStore()
-        _vector_store.initialize()
     return _vector_store
 
 

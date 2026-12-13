@@ -167,21 +167,34 @@ class LLMRouter(TestableSingleton):
         # HTTP clients (lazy-initialized)
         self._groq_client = None
         self._ollama_client = None
+        self._ollama_down_until: float = 0.0
+        self._ollama_check_cache: Optional[tuple] = None  # (timestamp, reachable)
 
-        # Role → Ollama model mapping (local models)
+        # Role → Cloud Groq model mapping (default when online)
+        self._cloud_role_models: Dict[str, str] = {
+            "planner": self._settings.PLANNER_MODEL,
+            "automation": self._settings.AUTOMATION_MODEL,
+            "voice": self._settings.VOICE_MODEL,
+        }
+
+        # Role → Ollama model mapping (offline-only fallback)
         self._role_models: Dict[str, str] = {
             "planner": self._settings.OLLAMA_MODEL,
             "automation": self._settings.OLLAMA_MODEL,
-            "voice": self._settings.OLLAMA_INTENT_MODEL,  # Ultra-fast model for voice
+            "voice": self._settings.OLLAMA_INTENT_MODEL,
         }
 
-        # Fallback order: Ollama first, then Groq if available
+        # Cloud-first fallback order: Groq cloud models first; local Ollama ONLY when offline
         self._fallback_order = [
-            self._settings.OLLAMA_MODEL,
-            self._settings.PLANNER_MODEL,  # Groq planner model
-            self._settings.AUTOMATION_MODEL,  # Groq automation model
-            self._settings.VOICE_MODEL,  # Groq voice model
+            self._settings.PLANNER_MODEL,      # Default >27B cloud model (openai/gpt-oss-120b)
+            self._settings.AUTOMATION_MODEL,
+            self._settings.VOICE_MODEL,
+            "qwen/qwen3.8-27b",
+            "openai/gpt-oss-20b",
+            self._settings.OLLAMA_MODEL,       # Offline fallback only
+            self._settings.OLLAMA_INTENT_MODEL,
         ]
+        self._online_check_cache: Optional[tuple] = None  # (timestamp, online)
 
     def _get_cb(self, model: str) -> CircuitBreaker:
         """Get or create circuit breaker for a model."""
@@ -222,33 +235,105 @@ class LLMRouter(TestableSingleton):
 
     # ── Model Selection ──────────────────────────────────────────────────────
 
+    def _is_online_fast(self, timeout: float = 0.5) -> bool:
+        """Check internet connectivity quickly (TCP to api.groq.com:443) with 15s TTL cache."""
+        if not getattr(self._settings, "GROQ_API_KEY", None):
+            return False
+        now = time.monotonic()
+        if self._online_check_cache and (now - self._online_check_cache[0]) < 15.0:
+            return bool(self._online_check_cache[1])
+        import socket
+        online = False
+        try:
+            with socket.create_connection(("api.groq.com", 443), timeout=timeout):
+                online = True
+        except OSError:
+            online = False
+        self._online_check_cache = (now, online)
+        return online
+
     def _resolve_model(self, role: Optional[str] = None, model: Optional[str] = None) -> str:
         """
-        Resolve which model to use.
-
-        Priority:
-          1. Explicit `model` parameter
-          2. `role` parameter → role-to-model mapping
-          3. Default: planner (Ollama)
+        Resolve primary model: cloud (>27B Groq) when online & configured, else local Ollama.
         """
         if model:
             return model
+        if self._is_online_fast():
+            if role and role in self._cloud_role_models:
+                return self._cloud_role_models[role]
+            return self._settings.PLANNER_MODEL
         if role and role in self._role_models:
             return self._role_models[role]
         return self._settings.OLLAMA_MODEL
 
     def _get_model_order(self, role: Optional[str] = None) -> List[str]:
         """
-        Return models in priority order for a given role, skipping circuit-broken ones.
+        Return models in priority order.
 
-        Fallback chain: role model → planner → automation → voice
+        Online + GROQ_API_KEY: strictly cloud models (no local model used while connected).
+        Offline / no GROQ_API_KEY: local Ollama models.
         """
-        primary = self._resolve_model(role)
-        order = [primary]
-        for m in self._fallback_order:
-            if m not in order:
+        if self._is_online_fast():
+            primary = self._resolve_model(role)
+            order = [primary]
+            for m in self._fallback_order:
+                if self._is_groq_model(m) and m not in order:
+                    order.append(m)
+            return order
+
+        local_primary = self._role_models.get(role or "planner", self._settings.OLLAMA_MODEL)
+        order = [local_primary]
+        for m in (self._settings.OLLAMA_MODEL, self._settings.OLLAMA_INTENT_MODEL):
+            if m and m not in order:
                 order.append(m)
         return order
+
+    def _is_ollama_reachable_fast(self, timeout: float = 0.4) -> bool:
+        """Quickly probe Ollama /api/tags with short TTL caching."""
+        now = time.monotonic()
+        if now < self._ollama_down_until:
+            return False
+        if self._ollama_check_cache and (now - self._ollama_check_cache[0]) < 30.0:
+            return bool(self._ollama_check_cache[1])
+        import urllib.request
+        base_url = getattr(self._settings, "OLLAMA_BASE_URL", "http://localhost:11434")
+        reachable = False
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/tags", timeout=timeout) as resp:
+                reachable = (resp.status == 200)
+        except Exception:
+            reachable = False
+        self._ollama_check_cache = (now, reachable)
+        if not reachable:
+            self._ollama_down_until = now + self._settings.CIRCUIT_BREAKER_RESET_SECONDS
+        return reachable
+
+    def get_active_model_info(self, role: str = "planner") -> Dict[str, Any]:
+        """Return which model and provider will handle requests right now."""
+        groq_ok = bool(getattr(self._settings, "GROQ_API_KEY", None))
+        online_ok = self._is_online_fast() if groq_ok else False
+        cloud_model = self._cloud_role_models.get(role or "planner", getattr(self._settings, "PLANNER_MODEL", "openai/gpt-oss-120b"))
+        local_model = self._role_models.get(role or "planner", self._settings.OLLAMA_MODEL)
+        if online_ok and groq_ok:
+            return {
+                "active_model": cloud_model,
+                "active_provider": "groq",
+                "local_model": local_model,
+                "cloud_model": cloud_model,
+                "online": True,
+                "ollama_reachable": False,
+                "groq_configured": True,
+            }
+        ollama_ok = self._is_ollama_reachable_fast()
+        return {
+            "active_model": local_model,
+            "active_provider": "ollama",
+            "local_model": local_model,
+            "cloud_model": cloud_model,
+            "online": False,
+            "ollama_reachable": ollama_ok,
+            "groq_configured": groq_ok,
+        }
 
     def _is_groq_model(self, model: str) -> bool:
         """Check if a model name is a Groq model."""
@@ -256,8 +341,10 @@ class LLMRouter(TestableSingleton):
             self._settings.PLANNER_MODEL,
             self._settings.AUTOMATION_MODEL,
             self._settings.VOICE_MODEL,
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
         }
-        return model in groq_models
+        return model in groq_models or model.startswith("qwen/") or model.startswith("openai/")
 
     # ── Public API ───────────────────────────────────────────────────────────
 
@@ -298,15 +385,19 @@ class LLMRouter(TestableSingleton):
 
         # Filter by preferred provider if specified
         if prefer_provider == "ollama":
-            model_order = [m for m in model_order if not self._is_groq_model(m)]
+            model_order = [self._role_models.get(role or "planner", self._settings.OLLAMA_MODEL)]
         elif prefer_provider == "groq":
-            model_order = [m for m in model_order if self._is_groq_model(m)]
+            model_order = [m for m in self._fallback_order if self._is_groq_model(m)]
 
         last_error: Optional[str] = None
         models_tried = 0
 
         for model_name in model_order:
             models_tried += 1
+            if not self._is_groq_model(model_name) and prefer_provider != "ollama":
+                if time.monotonic() < self._ollama_down_until:
+                    logger.debug("Skipping %s — Ollama unreachable cooldown active", model_name)
+                    continue
             if await self._is_circuit_open(model_name):
                 logger.debug("Skipping %s — circuit is OPEN", model_name)
                 continue
@@ -359,6 +450,11 @@ class LLMRouter(TestableSingleton):
             except Exception as e:
                 last_error = str(e)
                 await self._record_failure(model_name)
+                if not self._is_groq_model(model_name) and any(
+                    k in last_error.lower() for k in ("connect", "refused", "10061", "timed out")
+                ):
+                    self._ollama_down_until = time.monotonic() + self._settings.CIRCUIT_BREAKER_RESET_SECONDS
+                    self._ollama_check_cache = (time.monotonic(), False)
                 logger.warning("%s failed: %s. Trying next model.", model_name, e)
                 
                 # Telemetry
@@ -402,6 +498,8 @@ class LLMRouter(TestableSingleton):
         last_error = "No models available"
 
         for model_name in model_order:
+            if not self._is_groq_model(model_name) and time.monotonic() < self._ollama_down_until:
+                continue
             if await self._is_circuit_open(model_name):
                 continue
 
@@ -429,6 +527,11 @@ class LLMRouter(TestableSingleton):
             except Exception as e:
                 last_error = str(e)
                 await self._record_failure(model_name)
+                if not self._is_groq_model(model_name) and any(
+                    k in last_error.lower() for k in ("connect", "refused", "10061", "timed out")
+                ):
+                    self._ollama_down_until = time.monotonic() + self._settings.CIRCUIT_BREAKER_RESET_SECONDS
+                    self._ollama_check_cache = (time.monotonic(), False)
                 logger.warning("Streaming %s failed: %s", model_name, e)
 
         yield f"\n[NEXUS WARNING: All models unavailable — {last_error}]"
@@ -538,9 +641,11 @@ class LLMRouter(TestableSingleton):
             )
         return self._groq_client
 
-    # Groq model max token limits (safety caps)
+    # Groq model max token limits (safety caps aligned with Groq on-demand limits)
     _GROQ_MAX_TOKENS: Dict[str, int] = {
-        "qwen/qwen3.8-27b": 8192,
+        "openai/gpt-oss-120b": 4096,
+        "openai/gpt-oss-20b": 4096,
+        "qwen/qwen3.8-27b": 750,
         "llama3-70b-8192": 8192,
         "llama3-8b-8192": 8192,
         "mixtral-8x7b-32768": 32768,

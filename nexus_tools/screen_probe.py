@@ -75,15 +75,17 @@ def get_foreground_window() -> Dict[str, Any]:
     return json.loads(res.stdout.strip())
 
 
-def list_foreground_controls(max_items: int = 60) -> Dict[str, Any]:
+def list_foreground_controls(max_items: int = 60, include_text: bool = False) -> Dict[str, Any]:
     if sys.platform != "win32":
         return {"error": "UI Automation probe is Windows-only", "controls": []}
     max_items = max(1, min(int(max_items), 150))
+    include_text_flag = 1 if include_text else 0
     ps = rf"""
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 $AE = [System.Windows.Automation.AutomationElement]
+$VP = [System.Windows.Automation.ValuePattern]::Pattern
 $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
 $root = $AE::FocusedElement
 if ($null -eq $root) {{ $root = $AE::RootElement }}
@@ -96,7 +98,8 @@ while ($fg -ne $null -and $fg -ne $AE::RootElement) {{
 $q = New-Object System.Collections.Queue
 $q.Enqueue($fg)
 $out = @()
-$interactive = @{{'Button'=1;'MenuItem'=1;'TabItem'=1;'Hyperlink'=1;'Edit'=1;'ComboBox'=1;'CheckBox'=1;'RadioButton'=1}}
+$interactive = @{{'Button'=1;'MenuItem'=1;'TabItem'=1;'Hyperlink'=1;'Edit'=1;'ComboBox'=1;'CheckBox'=1;'RadioButton'=1;'ListItem'=1;'Document'=1}}
+if ({include_text_flag} -eq 1) {{ $interactive['Text'] = 1 }}
 while ($q.Count -gt 0 -and $out.Count -lt {max_items}) {{
   $el = $q.Dequeue()
   try {{
@@ -104,8 +107,28 @@ while ($q.Count -gt 0 -and $out.Count -lt {max_items}) {{
     $nm = $el.Current.Name
     $aid = $el.Current.AutomationId
     $pwd = $el.Current.IsPassword
+    $rect = $el.Current.BoundingRectangle
     if ($interactive.ContainsKey($ct) -and ($nm -or $aid)) {{
-      $out += @{{ type = $ct; name = $nm; automationId = $aid; isPassword = $pwd }}
+      $item = @{{ type = $ct; name = $nm; automationId = $aid; isPassword = $pwd }}
+      if (-not [double]::IsInfinity($rect.Width) -and $rect.Width -gt 0 -and $rect.Height -gt 0) {{
+        $item['x'] = [int][Math]::Round($rect.X)
+        $item['y'] = [int][Math]::Round($rect.Y)
+        $item['width'] = [int][Math]::Round($rect.Width)
+        $item['height'] = [int][Math]::Round($rect.Height)
+        $item['cx'] = [int][Math]::Round($rect.X + $rect.Width / 2.0)
+        $item['cy'] = [int][Math]::Round($rect.Y + $rect.Height / 2.0)
+      }}
+      if (-not $pwd -and ($ct -eq 'Edit' -or $ct -eq 'ComboBox')) {{
+        $patObj = $null
+        if ($el.TryGetCurrentPattern($VP, [ref]$patObj)) {{
+          $val = [string]$patObj.Current.Value
+          if ($val) {{
+            if ($val.Length -gt 160) {{ $val = $val.Substring(0, 160) }}
+            $item['value'] = $val
+          }}
+        }}
+      }}
+      $out += $item
     }}
     $child = $walker.GetFirstChild($el)
     while ($child -ne $null) {{
@@ -134,7 +157,11 @@ $out | ConvertTo-Json -Compress
             parsed = [parsed]
         for el in parsed:
             if is_sensitive_element(el):
-                items.append({"type": el.get("type"), "name": "[REDACTED:sensitive]", "sensitive": True})
+                redacted = {"type": el.get("type"), "name": "[REDACTED:sensitive]", "sensitive": True}
+                if "cx" in el and "cy" in el:
+                    redacted["cx"] = el["cx"]
+                    redacted["cy"] = el["cy"]
+                items.append(redacted)
             else:
                 items.append(el)
     return {"controls": items, "count": len(items)}
@@ -238,3 +265,89 @@ def ocr_screen_image(image_path: str = "", with_words: bool = False) -> Dict[str
     finally:
         if temp_file and os.path.exists(temp_file):
             os.remove(temp_file)
+
+
+def find_text_on_screen(query: str, image_path: str = "") -> Dict[str, Any]:
+    """Locate visible text on screen via Windows OCR and return clickable (cx, cy) coordinates."""
+    q = (query or "").strip()
+    if not q:
+        return {"error": "query is required", "matches": []}
+    ocr = ocr_screen_image(image_path=image_path, with_words=True)
+    if "error" in ocr:
+        return {"error": ocr["error"], "matches": []}
+
+    words = ocr.get("words") or []
+    q_tokens = [t.lower() for t in q.split() if t.strip()]
+    matches: List[Dict[str, Any]] = []
+    if not q_tokens:
+        return {"matches": [], "count": 0}
+
+    n = len(q_tokens)
+    for i in range(len(words)):
+        w0 = str(words[i].get("text", "")).lower()
+        # Single-token substring match when query is one word
+        if n == 1 and q_tokens[0] in w0:
+            w = words[i]
+            matches.append({
+                "text": w.get("text", ""),
+                "x": w["x"],
+                "y": w["y"],
+                "w": w["w"],
+                "h": w["h"],
+                "cx": w["x"] + w["w"] // 2,
+                "cy": w["y"] + w["h"] // 2,
+            })
+        elif n > 1 and i + n <= len(words):
+            window = words[i : i + n]
+            if all(q_tokens[k] in str(window[k].get("text", "")).lower() for k in range(n)):
+                x1 = min(item["x"] for item in window)
+                y1 = min(item["y"] for item in window)
+                x2 = max(item["x"] + item["w"] for item in window)
+                y2 = max(item["y"] + item["h"] for item in window)
+                matches.append({
+                    "text": " ".join(str(item.get("text", "")) for item in window),
+                    "x": x1,
+                    "y": y1,
+                    "w": x2 - x1,
+                    "h": y2 - y1,
+                    "cx": (x1 + x2) // 2,
+                    "cy": (y1 + y2) // 2,
+                })
+
+    return {
+        "query": q,
+        "matches": matches[:20],
+        "count": len(matches),
+        "screen_width": ocr.get("width"),
+        "screen_height": ocr.get("height"),
+    }
+
+
+def see_screen(
+    max_items: int = 50,
+    include_ocr: bool = True,
+    with_words: bool = False,
+    include_text: bool = True,
+) -> Dict[str, Any]:
+    """Capture a complete structured snapshot of what is currently on the user's screen."""
+    fg = get_foreground_window()
+    ctrls = list_foreground_controls(max_items=max_items, include_text=include_text)
+    snapshot: Dict[str, Any] = {
+        "foreground": fg,
+        "controls": ctrls.get("controls", []),
+        "controls_count": ctrls.get("count", 0),
+    }
+    if ctrls.get("error"):
+        snapshot["controls_error"] = ctrls["error"]
+
+    if include_ocr:
+        ocr = ocr_screen_image(with_words=with_words)
+        if "error" in ocr:
+            snapshot["ocr_error"] = ocr["error"]
+        else:
+            snapshot["screen_size"] = {"width": ocr.get("width"), "height": ocr.get("height")}
+            snapshot["ocr_text"] = (ocr.get("text") or "")[:4000]
+            if with_words:
+                snapshot["words"] = (ocr.get("words") or [])[:120]
+
+    return snapshot

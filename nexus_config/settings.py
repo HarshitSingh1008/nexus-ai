@@ -39,14 +39,14 @@ class Settings(BaseSettings):
         description="Ultra-fast local model for intent classification only."
     )
 
-    # ── LLM Fallback (Groq — Cloud, Rate-Limited, Optional) ────────────────────
+    # ── LLM Primary when online (Groq — Cloud, >27B Default) ─────────────────
     GROQ_API_KEY: Optional[str] = Field(
         None,
-        description="Optional Groq API key for cloud fallback. Get free at https://console.groq.com"
+        description="Groq API key for cloud LLM inference. Get at https://console.groq.com"
     )
-    PLANNER_MODEL: str = Field("qwen/qwen3.8-27b")
-    AUTOMATION_MODEL: str = Field("qwen/qwen3.8-27b")
-    VOICE_MODEL: str = Field("qwen/qwen3.8-27b")
+    PLANNER_MODEL: str = Field("openai/gpt-oss-120b")
+    AUTOMATION_MODEL: str = Field("openai/gpt-oss-120b")
+    VOICE_MODEL: str = Field("openai/gpt-oss-120b")
 
     # Backward compat aliases (used by orchestrator / context builder)
     PRIMARY_MODEL: str = Field("llama3.2:3b-instruct-q4_K_M")
@@ -178,19 +178,19 @@ def get_cached_settings() -> Settings:
 get_settings_cached = get_cached_settings
 
 
-def validate_on_boot():
+def validate_on_boot(fast: bool = False):
+    import importlib.util
     settings = get_settings()
     missing_keys = []
     warnings = []
     platform_notes = []
     degraded = []
 
-    # Check 1: Groq API key (optional — cloud fallback only)
+    # Check 1: Groq API key
     if not settings.GROQ_API_KEY:
-        # Not a missing key — just info that cloud fallback is unavailable
         warnings.append(
             "No GROQ_API_KEY configured. NEXUS AI will use Ollama (local) only. "
-            "Add GROQ_API_KEY to ~/.nexus_ai/.env for cloud fallback."
+            "Add GROQ_API_KEY to ~/.nexus_ai/.env for cloud inference."
         )
 
     # Check 2: Porcupine key (required for wake word)
@@ -205,27 +205,37 @@ def validate_on_boot():
             f"NEXUS AI requires Python 3.10+. Some features may not work."
         )
 
-    # Check 4: chromadb importability
-    try:
-        import chromadb
-        chromadb.Client()
-    except Exception as e:
-        degraded.append("vector_memory")
-        warnings.append(f"chromadb unavailable ({e}). Vector memory will use in-memory fallback (not persistent).")
+    # Check 4: chromadb availability (fast spec check on normal boot)
+    if fast:
+        if importlib.util.find_spec("chromadb") is None:
+            degraded.append("vector_memory")
+            warnings.append("chromadb unavailable. Vector memory will use in-memory fallback.")
+    else:
+        try:
+            import chromadb
+            chromadb.Client()
+        except Exception as e:
+            degraded.append("vector_memory")
+            warnings.append(f"chromadb unavailable ({e}). Vector memory will use in-memory fallback (not persistent).")
 
-    # Check 5: pygame audio
-    try:
-        import pygame
-        pygame.mixer.pre_init(
-            frequency=settings.AUDIO_SAMPLE_RATE,
-            size=-16, channels=1,
-            buffer=settings.AUDIO_BUFFER_SIZE
-        )
-        pygame.mixer.init()
-        pygame.mixer.quit()
-    except Exception as e:
-        degraded.append("audio")
-        warnings.append(f"Audio initialization failed: {e}. TTS disabled, using text fallback.")
+    # Check 5: pygame audio (fast spec check on normal boot)
+    if fast:
+        if importlib.util.find_spec("pygame") is None:
+            degraded.append("audio")
+            warnings.append("pygame unavailable. TTS disabled, using text fallback.")
+    else:
+        try:
+            import pygame
+            pygame.mixer.pre_init(
+                frequency=settings.AUDIO_SAMPLE_RATE,
+                size=-16, channels=1,
+                buffer=settings.AUDIO_BUFFER_SIZE
+            )
+            pygame.mixer.init()
+            pygame.mixer.quit()
+        except Exception as e:
+            degraded.append("audio")
+            warnings.append(f"Audio initialization failed: {e}. TTS disabled, using text fallback.")
 
     # Check 6: Disk space
     try:
@@ -251,23 +261,24 @@ def validate_on_boot():
     except ImportError:
         pass
 
-    # Check 8: Ollama connectivity
-    try:
-        import urllib.request
-        req = urllib.request.Request(
-            f"{settings.OLLAMA_BASE_URL}/api/tags",
-            headers={"User-Agent": "NexusAI/4.0"},
-        )
-        with urllib.request.urlopen(req, timeout=3) as response:
-            if response.status != 200:
-                degraded.append("ollama")
-                warnings.append("Ollama not responding. Local model fallback unavailable.")
-    except Exception:
-        degraded.append("ollama")
-        warnings.append(
-            f"Ollama not reachable at {settings.OLLAMA_BASE_URL}. "
-            f"Install Ollama: https://ollama.ai — then: ollama pull {settings.OLLAMA_MODEL}"
-        )
+    # Check 8: Ollama connectivity (skip blocking probe on fast boot when Groq is configured)
+    if not (fast and settings.GROQ_API_KEY):
+        try:
+            import urllib.request
+            req = urllib.request.Request(
+                f"{settings.OLLAMA_BASE_URL}/api/tags",
+                headers={"User-Agent": "NexusAI/4.0"},
+            )
+            with urllib.request.urlopen(req, timeout=1.5 if fast else 3) as response:
+                if response.status != 200:
+                    degraded.append("ollama")
+                    warnings.append("Ollama not responding. Local model fallback unavailable.")
+        except Exception:
+            degraded.append("ollama")
+            warnings.append(
+                f"Ollama not reachable at {settings.OLLAMA_BASE_URL}. "
+                f"Install Ollama: https://ollama.ai — then: ollama pull {settings.OLLAMA_MODEL}"
+            )
 
     # Check 9: Platform-specific notes
     if is_windows():

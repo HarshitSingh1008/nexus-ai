@@ -194,15 +194,16 @@ def main():
         (APP_ROOT / d).mkdir(parents=True, exist_ok=True)
     logger.info("Runtime directories verified")
 
-    # ─── Step 3.5: Ensure Ollama Server Is Running ───────────────────────────
-    # Starts the local Ollama server if installed but down, so the health
-    # check and LLM router don't hit connection timeouts on every call.
-    _ensure_ollama_running(settings, logger)
+    # ─── Step 3.5: Ensure Ollama Server Only When Offline / No Groq Key ────────
+    # When connected to the net with GROQ_API_KEY configured, cloud models run
+    # directly with zero local Ollama probe blocking startup.
+    if not settings.GROQ_API_KEY:
+        _ensure_ollama_running(settings, logger)
 
     # ─── Step 4: Run Health Check ────────────────────────────────────────────
     from nexus_config.health_check import run_health_check, print_health_report
 
-    health = run_health_check()
+    health = run_health_check(fast=not args.health_only)
 
     if args.health_only:
         print_health_report(health)
@@ -247,7 +248,27 @@ def main():
     except Exception as e:
         logger.warning("Billing subsystem initialization skipped: %s", e)
 
-    # ─── Step 8: Initialize Tool Registry ────────────────────────────────────
+    # ─── Step 8-11: Initialize UI & Core Subsystems (Parallel for Fast Launch) ─
+    overlay_proc = None
+    overlay_integration = None
+    if args.ui_mode == "overlay":
+        try:
+            from nexus_overlay.core_integration import get_overlay_integration
+
+            overlay_integration = get_overlay_integration()
+            overlay_integration.initialize()
+            overlay_integration.start()
+
+            cmd = (
+                [sys.executable, "--webview-only"]
+                if getattr(sys, "frozen", False)
+                else [sys.executable, "-m", "nexus_ui.webview_app"]
+            )
+            overlay_proc = subprocess.Popen(cmd)
+            logger.info("Web UI process launched early (PID: %d)", overlay_proc.pid)
+        except Exception as e:
+            logger.warning("Early overlay launch skipped: %s", e)
+
     logger.info("Initializing tool registry...")
     try:
         from nexus_tools.registry import get_tool_registry
@@ -267,14 +288,14 @@ def main():
         logger.error("Tool registry initialization failed: %s", e)
         sys.exit(1)
 
-    # ─── Step 9: Initialize Memory Subsystem ────────────────────────────────
-    logger.info("Initializing memory subsystem...")
+    # ─── Step 9: Initialize Memory Subsystem (Background Warmup) ────────────
+    logger.info("Initializing memory subsystem (async warmup)...")
     try:
         from nexus_memory.vector_store import get_vector_store
 
         store = get_vector_store()
-        store.heartbeat()
-        logger.info("Memory subsystem ready (ChromaDB)")
+        store.warmup_async()
+        logger.info("Memory subsystem scheduled for background warmup")
     except Exception as e:
         logger.warning("Memory subsystem initialized with in-memory fallback: %s", e)
 
@@ -290,7 +311,6 @@ def main():
 
         orchestrator = get_orchestrator()
 
-        # Set up tool executor (uses registry)
         async def tool_executor(
             tool_name: str, tool_input: Dict[str, Any], is_ui: bool
         ) -> str:
@@ -309,14 +329,18 @@ def main():
         logger.error("Agent orchestrator initialization failed: %s", e)
         sys.exit(1)
 
-    # ─── Step 11b: Initialize Ring Overlay Integration ───────────────────────
-    logger.info("Initializing ring overlay integration...")
+    # ─── Step 11b: Attach Core Components to Ring Overlay Integration ────────
+    logger.info("Wiring ring overlay integration...")
     try:
         from nexus_overlay.core_integration import get_overlay_integration
         from nexus_audio.wake_word import get_wake_word_daemon
         from nexus_audio.tts_engine import get_tts_engine
 
-        overlay_integration = get_overlay_integration()
+        if overlay_integration is None:
+            overlay_integration = get_overlay_integration()
+            overlay_started = False
+        else:
+            overlay_started = True
 
         wake_word_daemon = get_wake_word_daemon() if settings.ENABLE_WAKE_WORD else None
         tts_engine = get_tts_engine() if settings.ENABLE_TTS else None
@@ -334,7 +358,8 @@ def main():
             except Exception as e:
                 logger.warning("Failed to start wake word daemon: %s", e)
 
-        overlay_integration.start()
+        if not overlay_started:
+            overlay_integration.start()
         logger.info("Ring overlay integration ready")
     except Exception as e:
         logger.warning("Ring overlay initialization failed (continuing without): %s", e)
@@ -418,7 +443,7 @@ def main():
         asyncio.set_event_loop(loop)
 
     if args.ui_mode == "overlay":
-        _run_overlay_ui(orchestrator, overlay_integration)
+        _run_overlay_ui(orchestrator, overlay_integration, overlay_proc=overlay_proc)
     elif args.ui_mode == "hud":
         _run_hud_ui(orchestrator, loop)
     else:
@@ -429,7 +454,7 @@ def main():
     logger.info("NEXUS AI shutdown complete.")
 
 
-def _run_overlay_ui(orchestrator, overlay_integration):
+def _run_overlay_ui(orchestrator, overlay_integration, overlay_proc=None):
     """Run the web UI (pywebview) as primary UI in a separate process."""
     import subprocess
     import sys
@@ -437,14 +462,14 @@ def _run_overlay_ui(orchestrator, overlay_integration):
 
     logger = logging.getLogger("nexus.boot")
 
-    if getattr(sys, "frozen", False):
-        cmd = [sys.executable, "--webview-only"]
-    else:
-        cmd = [sys.executable, "-m", "nexus_ui.webview_app"]
+    if overlay_proc is None:
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--webview-only"]
+        else:
+            cmd = [sys.executable, "-m", "nexus_ui.webview_app"]
 
-    overlay_proc = subprocess.Popen(cmd)
-
-    logger.info("Web UI process started (PID: %d)", overlay_proc.pid)
+        overlay_proc = subprocess.Popen(cmd)
+        logger.info("Web UI process started (PID: %d)", overlay_proc.pid)
 
     try:
         rc = overlay_proc.wait()

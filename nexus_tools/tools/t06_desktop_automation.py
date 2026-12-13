@@ -26,34 +26,36 @@ def desktop_automation(
     text: Optional[str] = None,
     button: str = "left",
     clicks: int = 1,
-    interval: float = 0.1,
+    interval: float = 0.02,
     duration: float = 0.2,
     image_path: Optional[str] = None,
     confidence: float = 0.8,
     scroll_amount: int = -1,
     region: Optional[List[int]] = None,
+    return_base64: bool = False,
 ) -> str:
     """
     Control mouse and keyboard for desktop GUI automation.
     
-    Use this tool when: The user needs to click on screen elements, type text,
-    take screenshots, drag items, scroll, or automate any desktop application.
+    Use this tool when: The user needs to click on screen elements, type or paste text,
+    wait for an app/AI response, take screenshots with OCR, drag items, scroll, or press hotkeys.
     
     Args:
-        action: One of: "click", "double_click", "right_click", "type", "hotkey",
+        action: One of: "click", "double_click", "right_click", "type", "paste", "hotkey",
                 "move", "drag", "scroll", "screenshot", "locate", "position",
-                "keypress", "hold", "release"
+                "keypress", "hold", "release", "wait"
         x: X coordinate for mouse actions.
         y: Y coordinate for mouse actions.
-        text: Text to type (for "type" action) or key name (for "keypress").
+        text: Text to type/paste, key name for "keypress", or combo like "ctrl+c" for "hotkey".
         button: Mouse button: "left", "right", "middle".
         clicks: Number of clicks (for "click" action).
-        interval: Seconds between actions.
-        duration: Seconds for mouse movement animation.
+        interval: Seconds between keystrokes/clicks.
+        duration: Seconds for mouse movement animation or "wait" action duration (0.1-30s).
         image_path: Path to image file for "locate" action.
         confidence: Confidence threshold for image recognition (0.0-1.0).
         scroll_amount: Number of scroll clicks (negative = down, positive = up).
         region: [x, y, width, height] for region-specific operations.
+        return_base64: Include raw base64 PNG in "screenshot" result (default False; uses OCR + file path).
     
     Returns:
         JSON string with keys:
@@ -64,8 +66,10 @@ def desktop_automation(
     Examples:
         >>> desktop_automation("click", x=500, y=300)
         >>> desktop_automation("type", text="Hello, world!")
+        >>> desktop_automation("paste", text="Multi-line\nanswer")
         >>> desktop_automation("screenshot")
         >>> desktop_automation("hotkey", text="ctrl+c")
+        >>> desktop_automation("wait", duration=5.0)
     """
     start = time.perf_counter()
     
@@ -100,8 +104,46 @@ def desktop_automation(
         elif action == "type":
             if not text:
                 return json.dumps({"success": False, "result": None, "error": "Text required for type action"})
-            pyautogui.write(text, interval=interval)
-            result = f"Typed: {text[:50]}{'...' if len(text) > 50 else ''}"
+            # Use clipboard paste for multiline, unicode, or longer text so formatting is preserved and instant
+            needs_paste = any(c in text for c in ("\n", "\r", "\t")) or any(ord(c) > 127 for c in text) or len(text) > 60
+            if needs_paste:
+                try:
+                    import pyperclip
+                    prev_clip = None
+                    try:
+                        prev_clip = pyperclip.paste()
+                    except Exception:
+                        pass
+                    pyperclip.copy(text)
+                    time.sleep(0.05)
+                    pyautogui.hotkey("ctrl", "v")
+                    time.sleep(0.05)
+                    if prev_clip is not None:
+                        try:
+                            pyperclip.copy(prev_clip)
+                        except Exception:
+                            pass
+                    result = f"Pasted: {text[:60]}{'...' if len(text) > 60 else ''}"
+                except Exception:
+                    pyautogui.write(text, interval=min(interval, 0.02))
+                    result = f"Typed: {text[:60]}{'...' if len(text) > 60 else ''}"
+            else:
+                pyautogui.write(text, interval=min(interval, 0.02))
+                result = f"Typed: {text[:60]}{'...' if len(text) > 60 else ''}"
+
+        elif action == "paste":
+            if text is None:
+                return json.dumps({"success": False, "result": None, "error": "Text required for paste action"})
+            import pyperclip
+            pyperclip.copy(text)
+            time.sleep(0.05)
+            pyautogui.hotkey("ctrl", "v")
+            result = f"Pasted {len(text)} chars via clipboard"
+
+        elif action == "wait":
+            secs = max(0.1, min(float(duration or 2.0), 30.0))
+            time.sleep(secs)
+            result = f"Waited {secs:.1f}s"
         
         elif action == "hotkey":
             if not text:
@@ -131,10 +173,30 @@ def desktop_automation(
                 screenshot = pyautogui.screenshot(region=tuple(region))
             else:
                 screenshot = pyautogui.screenshot()
-            import base64, io
-            buf = io.BytesIO()
-            screenshot.save(buf, format="PNG")
-            result = base64.b64encode(buf.getvalue()).decode("utf-8")
+            from nexus_config.settings import APP_ROOT
+            temp_dir = APP_ROOT / "temp"
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            out_path = temp_dir / f"screenshot_{int(time.time() * 1000)}.png"
+            screenshot.save(str(out_path), format="PNG")
+            ocr_text = ""
+            try:
+                from nexus_tools.screen_probe import ocr_screen_image
+                ocr_res = ocr_screen_image(image_path=str(out_path))
+                ocr_text = (ocr_res.get("text") or "")[:3000]
+            except Exception:
+                pass
+            payload: Dict[str, Any] = {
+                "path": str(out_path),
+                "width": screenshot.width,
+                "height": screenshot.height,
+                "ocr_text": ocr_text,
+            }
+            if return_base64:
+                import base64, io
+                buf = io.BytesIO()
+                screenshot.save(buf, format="PNG")
+                payload["base64"] = base64.b64encode(buf.getvalue()).decode("utf-8")
+            result = payload
         
         elif action == "locate":
             if not image_path:
@@ -178,7 +240,7 @@ def desktop_automation(
         else:
             return json.dumps({
                 "success": False, "result": None,
-                "error": f"Unknown action: '{action}'. Valid: click, double_click, right_click, type, hotkey, move, drag, scroll, screenshot, locate, position, keypress, hold, release"
+                "error": f"Unknown action: '{action}'. Valid: click, double_click, right_click, type, paste, hotkey, move, drag, scroll, screenshot, locate, position, keypress, hold, release, wait"
             })
         
         return json.dumps({"success": True, "result": result, "error": None})

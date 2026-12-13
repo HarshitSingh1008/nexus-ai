@@ -247,7 +247,6 @@ class CapabilitySynthesizer:
                     ],
                     temperature=0.2,
                     max_tokens=2048,
-                    prefer_provider="ollama",
                 )
 
                 if not response.success:
@@ -307,16 +306,41 @@ class CapabilitySynthesizer:
                         tool_path.unlink()
                     continue
 
-                # Step 7: Register with registry
+                # Step 7: Register with registry (supports real ToolRegistry.register and legacy mocks)
                 registered = False
-                if self._registry and hasattr(self._registry, "register_tool"):
+                if self._registry:
                     try:
-                        self._registry.register_tool(
-                            tool_name=tool_name,
-                            tool_module=module,
-                            description=module.__doc__ or f"Synthesized tool: {tool_name}",
-                        )
-                        registered = True
+                        if hasattr(self._registry, "register"):
+                            exec_fn = getattr(module, "execute", None)
+                            if callable(exec_fn):
+                                from nexus_tools.registry import PluginMetadata
+
+                                async def _synthesized_tool(input_data: Optional[Dict[str, Any]] = None, **kwargs) -> str:
+                                    payload = dict(input_data) if isinstance(input_data, dict) else {}
+                                    payload.update(kwargs)
+                                    out = await exec_fn(payload)
+                                    return json.dumps(out) if isinstance(out, dict) else str(out)
+
+                                _synthesized_tool.__name__ = tool_name
+                                _synthesized_tool.__doc__ = (module.__doc__ or f"Synthesized tool: {tool_name}").strip()
+                                self._registry.register(
+                                    _synthesized_tool,
+                                    source="synthesized",
+                                    metadata=PluginMetadata(
+                                        name=tool_name,
+                                        description=(_synthesized_tool.__doc__.splitlines()[0])[:200],
+                                        source="synthesized",
+                                        module_path=str(tool_path),
+                                    ),
+                                )
+                                registered = True
+                        elif hasattr(self._registry, "register_tool"):
+                            self._registry.register_tool(
+                                tool_name=tool_name,
+                                tool_module=module,
+                                description=module.__doc__ or f"Synthesized tool: {tool_name}",
+                            )
+                            registered = True
                     except Exception as e:
                         logger.warning("Registry registration failed: %s", e)
 

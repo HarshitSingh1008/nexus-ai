@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import uuid
 from enum import Enum
@@ -84,30 +85,23 @@ _COMPILED_DETERMINISTIC = [
     for p, tool, args in DETERMINISTIC_PATTERNS
 ]
 
-# Chat-only patterns (greetings, small talk)
+# Chat-only patterns (pure greetings, farewells, thanks — never hijack multi-word tasks/questions)
 CHAT_ONLY_PATTERNS = [
-    r"^hello",
-    r"^hi\b",
-    r"^hey\b",
-    r"^good morning",
-    r"^good evening",
-    r"^how are you",
-    r"^what'?s up",
-    r"^thanks",
-    r"^thank you",
-    r"^bye",
-    r"^goodbye",
-    r"^see you",
-    r"^nice to meet",
-    r"^who are you",
-    r"^what can you do",
-    r"^help",
+    r"^(?:hello|hi|hey)(?:\s+(?:there|nexus|assistant|buddy))?[\s!.,?]*$",
+    r"^good\s+(?:morning|evening|afternoon)(?:\s+nexus)?[\s!.,?]*$",
+    r"^(?:how\s+are\s+you|what'?s\s+up|how'?s\s+it\s+going)(?:\s+today)?[\s!.,?]*$",
+    r"^(?:thanks|thank\s+you)(?:\s+(?:for\s+your\s+help|very\s+much|so\s+much|a\s+lot))?[\s!.,?]*$",
+    r"^(?:bye|goodbye|see\s+you(?:\s+later)?|nice\s+to\s+meet(?:\s+you)?)[\s!.,?]*$",
+    r"^(?:who\s+are\s+you|what\s+can\s+you\s+do|help)[\s!.,?]*$",
 ]
 
 _COMPILED_CHAT_ONLY = [re.compile(p, re.IGNORECASE) for p in CHAT_ONLY_PATTERNS]
 
 # Response AI system prompt (Chat-Only path)
-RESPONSE_AI_SYSTEM_PROMPT = """You are NEXUS AI's response voice. Reply in natural, concise English.
+RESPONSE_AI_SYSTEM_PROMPT = """You are NEXUS AI's response voice, an autonomous Windows desktop assistant.
+Reply in natural, concise English.
+Never claim to be developed by Alibaba Group, Tongyi Lab, OpenAI, or another third-party lab.
+If asked what AI model you are using, directly state the active model name and backend from the runtime info below.
 Never mention tools, function names, JSON, internal steps, or technical details.
 Never use markdown formatting unless the user asks for it.
 Be helpful, direct, and conversational."""
@@ -146,7 +140,10 @@ def route_request(
         reflex_hits = ReflexRouter().route(user_input)
         if len(reflex_hits) == 1:
             hit = reflex_hits[0]
-            return RouteTier.DETERMINISTIC, hit.tool_name, hit.tool_args
+            args = dict(hit.tool_args)
+            if hit.tool_name == "open_application" and "app_name" in args and "name" not in args:
+                args["name"] = args.pop("app_name")
+            return RouteTier.DETERMINISTIC, hit.tool_name, args
     except Exception:
         pass
 
@@ -175,16 +172,17 @@ TOOL_FAILURE_TEMPLATES = {
 
 # ─── System Prompt ────────────────────────────────────────────────────────────
 
-SYSTEM_PROMPT = """You are NEXUS AI, an autonomous desktop agent. Complete tasks by using tools. Be concise and direct.
+SYSTEM_PROMPT = """You are NEXUS AI, an autonomous Windows desktop omni-agent.
+Reason independently, adapt to any request, and respond naturally in your own words.
 
-CORE RULES:
-1. NEVER REFUSE A TASK. If a tool doesn't exist, use capability_synthesizer to create it.
-2. ALWAYS USE TOOLS FOR ACTIONS. Only skip tools for pure conversation.
-3. PYTHON INTERPRETER is your superpower for any task lacking a specific tool.
-4. BE PROACTIVE: propose logical next steps after completing tasks.
-5. REMEMBER EVERYTHING: Use local_vector_db to recall past tasks and preferences.
-
-When you need to use a tool, respond with a tool_calls array. When you have a final answer, respond directly. Never mention tools, function names, JSON, or internal steps in your final response."""
+TOOLS & SELF-HEALING:
+- Screen vision: `screen_probe` (`see` for active window, UI controls with cx/cy coordinates, and live OCR text; `find_text` for clickable coordinates).
+- Desktop & apps: `open_application`, `window_manager`, `desktop_automation` (`click`, `type`, `paste`, `hotkey`, `scroll`, `wait`, `screenshot`).
+- Web & forms: `browser_ghost` (persistent session: `open`/`navigate`, `inspect`, `fill_form`, `type`, `click`, `select`, `extract`, `close`), `web_search`, `web_fetch`, `http_request`.
+- Files, code & system: `file_manager`, `run_system_command`, `python_interpreter`, `clipboard_manager`, `local_vector_db`, `system_monitor`, `process_manager`.
+- Self-healing: If no built-in tool fits a task or a tool lacks a capability, call `capability_synthesizer` to forge and register a new Python tool, then invoke it with `run_specialized_tool` (or use `python_interpreter`).
+- For specialized tools not directly bound (`chief_of_staff`, `focus_guard`, `walkthrough`, `pdf_reader`, `document_builder`, `email_client`, `calendar_manager`, `git_operations`, `code_editor_control`, `image_processor`, `data_analyzer`, `db_query`, `apply_patch`, `scheduler`, `skill_manager`, `mcp_bridge`, `notification_sender`, `workflow_macro`, `presentation_builder`, `web_manager`), call `run_specialized_tool`.
+- Only use tools when needed for an action or live information; answer conversational or general questions directly without exposing internal tool JSON."""
 
 
 # ─── Agent Orchestrator ──────────────────────────────────────────────────────
@@ -217,23 +215,106 @@ class AgentOrchestrator:
     def __post_init__(self):
         self._init_agent()
 
+    def _build_runtime_identity_note(self) -> str:
+        """Provide factual runtime context (active model & provider) without canned answers."""
+        info: Dict[str, Any] = {}
+        if self._llm_router and hasattr(self._llm_router, "get_active_model_info"):
+            try:
+                res = self._llm_router.get_active_model_info(role="planner")
+                if isinstance(res, dict):
+                    info = res
+            except Exception:
+                info = {}
+        active_model = info.get("active_model") or getattr(self._settings, "PLANNER_MODEL", "openai/gpt-oss-120b")
+        active_provider = info.get("active_provider") or ("groq" if os.environ.get("GROQ_API_KEY") or getattr(self._settings, "GROQ_API_KEY", None) else "ollama")
+        return f"\n\n[Runtime: model={active_model}, provider={active_provider}, platform={sys.platform}]"
+
+    def _wrap_tool_for_langgraph(self, tool_name: str, func: Any, registry: Any):
+        """Wrap any built-in/plugin tool as a compact StructuredTool routed via ToolRegistry."""
+        from langchain_core.tools import BaseTool, StructuredTool
+        try:
+            from langchain_core.pydantic_v1 import create_model
+        except ImportError:
+            from pydantic import create_model
+
+        if isinstance(func, BaseTool):
+            orig_schema = func.args_schema
+            raw_desc = func.description or tool_name
+        else:
+            tmp = StructuredTool.from_function(func)
+            orig_schema = tmp.args_schema
+            raw_desc = tmp.description or (func.__doc__ or tool_name).strip()
+
+        # Keep first line / <= 100 chars so bound tool schemas fit well under Groq's 7k ITPM cap
+        if " - " in raw_desc:
+            raw_desc = raw_desc.split(" - ", 1)[1]
+        short_desc = raw_desc.strip().splitlines()[0].strip()[:100] or tool_name
+
+        # Build a compact args_schema (keep field names, types, defaults; omit verbose prose)
+        compact_schema = orig_schema
+        v1_fields = getattr(orig_schema, "__fields__", None) if orig_schema is not None else None
+        v2_fields = getattr(orig_schema, "model_fields", None) if orig_schema is not None else None
+        if v1_fields:
+            fields_def: Dict[str, Any] = {}
+            for fname, finfo in v1_fields.items():
+                ann = getattr(finfo, "outer_type_", None) or getattr(finfo, "type_", Any)
+                if getattr(finfo, "required", False):
+                    fields_def[fname] = (ann, ...)
+                else:
+                    fields_def[fname] = (ann, finfo.default)
+            compact_schema = create_model(f"{tool_name}_Args", **fields_def)
+        elif v2_fields:
+            fields_def = {}
+            for fname, finfo in v2_fields.items():
+                ann = finfo.annotation if finfo.annotation is not None else Any
+                if finfo.is_required():
+                    fields_def[fname] = (ann, ...)
+                else:
+                    fields_def[fname] = (ann, finfo.default)
+            compact_schema = create_model(f"{tool_name}_Args", **fields_def)
+
+        orchestrator_ref = self
+
+        async def _arun(**kwargs) -> str:
+            req_id = getattr(orchestrator_ref, "_current_request_id", "react")
+            await emit_tool_call(req_id, tool_name, kwargs)
+            t0 = time.perf_counter()
+            if orchestrator_ref._tool_executor is not None:
+                out = await orchestrator_ref._tool_executor(tool_name, kwargs, False)
+            else:
+                out = await registry.execute(tool_name, kwargs, False)
+            dur_ms = (time.perf_counter() - t0) * 1000
+            ok = True
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict) and parsed.get("success") is False:
+                    ok = False
+            except Exception:
+                pass
+            await emit_tool_result(req_id, tool_name, ok, str(out)[:500], dur_ms)
+            return str(out)
+
+        def _sync_run(**kwargs) -> str:
+            return registry.execute_sync(tool_name, kwargs)
+
+        return StructuredTool(
+            name=tool_name,
+            description=short_desc,
+            args_schema=compact_schema,
+            func=_sync_run,
+            coroutine=_arun,
+        )
+
     def _init_agent(self):
         """Initialize the LangGraph ReAct agent."""
         from langchain_groq import ChatGroq
         from langgraph.prebuilt import create_react_agent
         from langgraph.checkpoint.memory import MemorySaver
 
-        # Get all registered tools (built-in + plugins + synthesized + MCP)
+        # Get all registered tools (skip reloading if already loaded at boot)
         registry = get_tool_registry()
-        registry.load_builtin_tools()
-
-        tools = []
-        for name in registry.list_tools():
-            func = registry.get_tool(name)
-            if func:
-                tools.append(func)
-
-        logger.info(f"Initialized planner agent with {len(tools)} tools")
+        if registry.tool_count() == 0:
+            registry.load_builtin_tools()
 
         # Create LLM router for chat-only path
         from nexus_brain.llm_router import get_llm_router
@@ -246,37 +327,7 @@ class AgentOrchestrator:
         # Initialize TTS engine
         self._tts_engine = get_tts_engine()
 
-        # Create LLM (Groq primary for ReAct planner); fall back gracefully when no API key is set
-        groq_key = os.environ.get("GROQ_API_KEY") or getattr(
-            get_settings(), "GROQ_API_KEY", None
-        )
-        if groq_key:
-            try:
-                llm = ChatGroq(
-                    model="openai/gpt-oss-20b",
-                    api_key=groq_key,
-                    temperature=0,
-                    max_tokens=8192,
-                )
-                self._agent_executor = create_react_agent(
-                    llm,
-                    tools,
-                    messages_modifier=SYSTEM_PROMPT,
-                    checkpointer=self._memory,
-                )
-            except Exception as e:
-                logger.warning(
-                    "Groq ReAct agent init failed (%s) — using local-first ReAct loop fallback",
-                    e,
-                )
-                self._agent_executor = None
-        else:
-            logger.warning(
-                "GROQ_API_KEY not set — using local-first ReAct loop with LLM router"
-            )
-            self._agent_executor = None
-
-        # Also keep the tool executor for direct tool calls
+        # Keep the tool executor for direct tool calls and wrapped LangGraph tools
         async def tool_executor(
             tool_name: str, tool_input: Dict[str, Any], is_ui: bool
         ) -> str:
@@ -288,6 +339,109 @@ class AgentOrchestrator:
                 return json.dumps({"success": False, "error": str(e)})
 
         self._tool_executor = tool_executor
+
+        _CORE_PLANNER_TOOLS = (
+            "screen_probe",
+            "desktop_automation",
+            "browser_ghost",
+            "window_manager",
+            "open_application",
+            "file_manager",
+            "run_system_command",
+            "python_interpreter",
+            "web_search",
+            "web_fetch",
+            "clipboard_manager",
+            "local_vector_db",
+            "system_monitor",
+            "process_manager",
+            "http_request",
+            "capability_synthesizer",
+        )
+        all_names = registry.list_tools()
+        wrapped_tools = []
+        extra_names = []
+        for name in all_names:
+            func = registry.get_tool(name)
+            if not func:
+                continue
+            if name in _CORE_PLANNER_TOOLS:
+                try:
+                    wrapped_tools.append(self._wrap_tool_for_langgraph(name, func, registry))
+                except Exception as e:
+                    logger.warning("Skipping tool '%s' in LangGraph binding: %s", name, e)
+            else:
+                extra_names.append(name)
+
+        if extra_names:
+            from langchain_core.tools import StructuredTool
+            try:
+                from langchain_core.pydantic_v1 import create_model
+            except ImportError:
+                from pydantic import create_model
+
+            orchestrator_ref = self
+
+            async def _run_specialized(name: str, args: Optional[Dict[str, Any]] = None) -> str:
+                req_id = getattr(orchestrator_ref, "_current_request_id", "react")
+                payload = args or {}
+                await emit_tool_call(req_id, name, payload)
+                t0 = time.perf_counter()
+                if orchestrator_ref._tool_executor is not None:
+                    out = await orchestrator_ref._tool_executor(name, payload, False)
+                else:
+                    out = await registry.execute(name, payload, False)
+                dur_ms = (time.perf_counter() - t0) * 1000
+                await emit_tool_result(req_id, name, True, str(out)[:500], dur_ms)
+                return str(out)
+
+            def _run_specialized_sync(name: str, args: Optional[Dict[str, Any]] = None) -> str:
+                return registry.execute_sync(name, args or {})
+
+            spec_schema = create_model("run_specialized_tool_Args", name=(str, ...), args=(Optional[Dict[str, Any]], None))
+            wrapped_tools.append(
+                StructuredTool(
+                    name="run_specialized_tool",
+                    description=f"Run specialized tool: {', '.join(extra_names)}"[:240],
+                    args_schema=spec_schema,
+                    func=_run_specialized_sync,
+                    coroutine=_run_specialized,
+                )
+            )
+
+        logger.info(f"Initialized planner agent with {len(wrapped_tools)} bound tools ({len(all_names)} total)")
+
+        # Create LLM (Groq >27B planner model from settings); fall back to offline loop when offline/no key
+        groq_key = os.environ.get("GROQ_API_KEY") or getattr(
+            get_settings(), "GROQ_API_KEY", None
+        )
+        planner_model = getattr(get_settings(), "PLANNER_MODEL", None) or "openai/gpt-oss-120b"
+        if groq_key:
+            try:
+                safe_max_tok = self._llm_router._get_groq_max_tokens(planner_model, 4096)
+                llm = ChatGroq(
+                    model=planner_model,
+                    api_key=groq_key,
+                    temperature=0,
+                    max_tokens=safe_max_tok,
+                )
+                self._agent_executor = create_react_agent(
+                    llm,
+                    wrapped_tools,
+                    messages_modifier=SYSTEM_PROMPT + self._build_runtime_identity_note(),
+                    checkpointer=self._memory,
+                )
+            except Exception as e:
+                logger.warning(
+                    "Groq ReAct agent init failed (%s) — using adaptive ReAct loop",
+                    e,
+                )
+                self._agent_executor = None
+        else:
+            logger.warning(
+                "GROQ_API_KEY not set — using adaptive ReAct loop with LLM router"
+            )
+            self._agent_executor = None
 
     def set_queues(
         self,
@@ -332,47 +486,26 @@ class AgentOrchestrator:
             conversation_history = (
                 session_context.get("history", []) if session_context else []
             )
+            thread_id = (
+                session_context.get("thread_id") if session_context else None
+            ) or request_id
 
             state = make_initial_state(
                 user_input=user_input,
-                session_id=request_id,
+                session_id=thread_id,
                 input_type=input_type,
                 working_memory=working_memory,
                 conversation_history=conversation_history,
             )
+            self._current_request_id = request_id
 
-            # Three-tier router
+            # Pure AI-first execution: let the AI brain reason, adapt, and use tools / self-healing
+            # without hardcoded regex hijacking or canned template responses.
             tracer.mark("routed")
-            route_tier, det_tool, det_args = route_request(user_input)
-            state["route_tier"] = route_tier.value
-
-            if route_tier == RouteTier.CHAT_ONLY:
-                # Fast path: stream response AI directly, no tools, no memory
-                await self._run_chat_only_path(state, request_id, tracer)
-                state["total_duration_ms"] = (
-                    time.perf_counter() - trace.spans[0].start_ns / 1_000_000_000
-                ) * 1000
-                tracer.set_routed_intent(state.get("intent", "chat"))
-                tracer.end_request()
-                return state
-
-            elif route_tier == RouteTier.DETERMINISTIC:
-                # Fast path: direct tool execution with verification
-                await self._run_deterministic_path(
-                    state, request_id, tracer, det_tool, det_args
-                )
-                state["total_duration_ms"] = (
-                    time.perf_counter() - trace.spans[0].start_ns / 1_000_000_000
-                ) * 1000
-                tracer.set_routed_intent(state.get("intent", "simple_command"))
-                tracer.end_request()
-                return state
-
-            # PLANNER path: full ReAct loop
-            state["route_tier"] = "planner"
+            state["route_tier"] = RouteTier.PLANNER.value
 
             # Set UI state to thinking
-            await emit_ui_state(UIState.THINKING, "Processing...", request_id)
+            await emit_ui_state(UIState.THINKING, "Thinking...", request_id)
 
             # Run the planner agent
             result = await self._run_planner_path(state, request_id, tracer, user_input)
@@ -402,9 +535,15 @@ class AgentOrchestrator:
         tracer.mark("llm_request_sent")
 
         messages = [
-            {"role": "system", "content": RESPONSE_AI_SYSTEM_PROMPT},
-            {"role": "user", "content": state["user_input"]},
+            {
+                "role": "system",
+                "content": RESPONSE_AI_SYSTEM_PROMPT + self._build_runtime_identity_note(),
+            },
         ]
+        for msg in (state.get("conversation_history") or [])[-8:]:
+            if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and msg.get("content"):
+                messages.append({"role": msg["role"], "content": str(msg["content"])})
+        messages.append({"role": "user", "content": state["user_input"]})
 
         first_token = True
         full_content = ""
@@ -541,21 +680,24 @@ class AgentOrchestrator:
         tracer,
         user_input: str,
     ) -> Dict[str, Any]:
-        """Full ReAct loop with planner LLM (Groq LangGraph or local-first ReAct fallback)."""
+        """Full ReAct loop with cloud >27B planner LLM, falling back to offline ReAct only when offline."""
         if self._agent_executor is None:
             return await self._run_local_react_path(state, request_id, tracer, user_input)
+        # If internet went down after startup, route to offline ReAct loop (Ollama)
+        if self._llm_router and hasattr(self._llm_router, "_is_online_fast"):
+            try:
+                if self._llm_router._is_online_fast() is False:
+                    return await self._run_local_react_path(state, request_id, tracer, user_input)
+            except Exception:
+                pass
 
         await emit_ui_state(UIState.THINKING, "Processing...", request_id)
         tracer.mark("llm_request_sent")
 
         try:
-            config = {
-                "configurable": {"thread_id": state["session_id"]},
-                "recursion_limit": 50,
-            }
-
             full_content = ""
             first_token = True
+            llm_calls = 0
 
             async for chunk in self._agent_executor.astream(
                 {"messages": [("user", user_input)]},
@@ -568,11 +710,16 @@ class AgentOrchestrator:
                 messages = chunk.get("messages", [])
                 if messages:
                     last_msg = messages[-1]
+                    msg_type = getattr(last_msg, "type", None)
+                    # Skip user echo, tool outputs, system msgs, and intermediate tool-calling turns
+                    if msg_type in ("human", "tool", "system"):
+                        continue
+                    if getattr(last_msg, "tool_calls", None):
+                        llm_calls += 1
+                        continue
                     if hasattr(last_msg, "content") and last_msg.content:
                         content = last_msg.content
-                        if content and not content.startswith(
-                            "{"
-                        ):  # Not a tool call JSON
+                        if content and not content.startswith("{"):
                             if first_token:
                                 tracer.mark("first_token")
                                 first_token = False
@@ -580,7 +727,12 @@ class AgentOrchestrator:
                             await emit_ui_text_delta(
                                 request_id, content, is_first=first_token
                             )
-                            full_content += content
+                            if msg_type == "ai":
+                                full_content = content
+                                llm_calls += 1
+                            else:
+                                # Compatibility for SimpleNamespace chunks in unit tests
+                                full_content += content
 
             if not full_content:
                 full_content = "Task completed."
@@ -592,10 +744,14 @@ class AgentOrchestrator:
             return {
                 "final_response": full_content,
                 "intent": "general",
-                "llm_calls": 1,
+                "llm_calls": max(1, llm_calls),
             }
-        finally:
-            pass
+        except Exception as e:
+            logger.warning(
+                "LangGraph planner failed (%s) — falling back to local ReAct loop",
+                e,
+            )
+            return await self._run_local_react_path(state, request_id, tracer, user_input)
 
     async def _run_local_react_path(
         self,
@@ -603,7 +759,7 @@ class AgentOrchestrator:
         request_id: str,
         tracer,
         user_input: str,
-        max_steps: int = 8,
+        max_steps: int = 20,
     ) -> Dict[str, Any]:
         """Local-first multi-step ReAct tool-calling loop using LLMRouter + ToolRegistry."""
         from nexus_brain.loop_guard import LoopGuard
@@ -618,7 +774,13 @@ class AgentOrchestrator:
         tools_prompt = registry.format_for_prompt()
 
         sys_prompt = (
-            "You are NEXUS AI, an autonomous local-first desktop omni-agent.\n"
+            "You are NEXUS AI, an autonomous Windows desktop omni-agent.\n"
+            f"{self._build_runtime_identity_note().strip()}\n\n"
+            "Reason independently, adapt to any request, and respond naturally in your own words.\n"
+            "To see the user's screen, call screen_probe with action='see' or action='find_text'.\n"
+            "To automate desktop UI, use window_manager + desktop_automation (click, type, paste, hotkey, wait).\n"
+            "To fill web forms or automate web pages, use browser_ghost (open/navigate -> inspect -> fill_form/type -> click).\n"
+            "If a needed capability or tool is missing, call capability_synthesizer to create and register it, then use it.\n\n"
             "Available tools:\n"
             f"{tools_prompt}\n\n"
             "To invoke a tool, respond ONLY with JSON:\n"
@@ -630,8 +792,11 @@ class AgentOrchestrator:
 
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_input},
         ]
+        for msg in (state.get("conversation_history") or [])[-8:]:
+            if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and msg.get("content"):
+                messages.append({"role": msg["role"], "content": str(msg["content"])})
+        messages.append({"role": "user", "content": user_input})
 
         llm_calls = 0
         final_answer = ""
@@ -642,7 +807,7 @@ class AgentOrchestrator:
                 messages=windowed,
                 role="planner",
                 temperature=0.1,
-                max_tokens=1500,
+                max_tokens=2048,
             )
             llm_calls += 1
 
@@ -691,6 +856,19 @@ class AgentOrchestrator:
             await emit_tool_result(request_id, tool_name, True, tool_out, dur_ms)
 
             obs = str(tool_out)
+            # Auto self-healing hint if a tool failed due to missing capability or module
+            try:
+                parsed_out = json.loads(obs)
+                if (
+                    isinstance(parsed_out, dict)
+                    and parsed_out.get("success") is False
+                    and tool_name != "capability_synthesizer"
+                ):
+                    err_str = str(parsed_out.get("error") or "")
+                    if any(k in err_str for k in ("not found in registry", "ModuleNotFoundError", "ImportError", "No module named")):
+                        obs += "\n[Self-healing available: use capability_synthesizer or python_interpreter to adapt and resolve this gap.]"
+            except Exception:
+                pass
             if verdict.warned:
                 obs = f"[LoopGuard warning: {verdict.reason}]\n{obs}"
 

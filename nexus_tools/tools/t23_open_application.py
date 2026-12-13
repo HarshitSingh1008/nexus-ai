@@ -79,14 +79,16 @@ APP_ALIASES: Dict[str, Dict[str, Any]] = {
         "executables": ["explorer.exe"],
         "uris": [],
         "start_menu_names": ["File Explorer", "This PC"],
-        "verify_window_titles": ["File Explorer", "This PC", "Documents"],
+        "verify_window_titles": ["File Explorer", "Home", "This PC", "Quick access", "Documents"],
+        "verify_window_classes": ["CabinetWClass"],
         "verify_process_names": ["explorer.exe"],
     },
     "file explorer": {
         "executables": ["explorer.exe"],
         "uris": [],
         "start_menu_names": ["File Explorer"],
-        "verify_window_titles": ["File Explorer", "This PC"],
+        "verify_window_titles": ["File Explorer", "Home", "This PC", "Quick access", "Documents"],
+        "verify_window_classes": ["CabinetWClass"],
         "verify_process_names": ["explorer.exe"],
     },
     "cmd": {
@@ -232,6 +234,7 @@ def _enum_windows() -> List[Dict[str, Any]]:
     EnumWindows = ctypes.windll.user32.EnumWindows
     GetWindowTextW = ctypes.windll.user32.GetWindowTextW
     GetWindowTextLengthW = ctypes.windll.user32.GetWindowTextLengthW
+    GetClassNameW = ctypes.windll.user32.GetClassNameW
     IsWindowVisible = ctypes.windll.user32.IsWindowVisible
     GetWindowThreadProcessId = ctypes.windll.user32.GetWindowThreadProcessId
     
@@ -243,19 +246,24 @@ def _enum_windows() -> List[Dict[str, Any]]:
                 buffer = ctypes.create_unicode_buffer(length + 1)
                 GetWindowTextW(hwnd, buffer, length + 1)
                 title = buffer.value
+                cls_buf = ctypes.create_unicode_buffer(256)
+                GetClassNameW(hwnd, cls_buf, 256)
                 pid = wintypes.DWORD()
                 GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                windows.append({"hwnd": hwnd, "title": title, "pid": pid.value})
+                windows.append({"hwnd": hwnd, "title": title, "class_name": cls_buf.value, "pid": pid.value})
         return True
     
     EnumWindows(enum_callback, 0)
     return windows
 
 
-def _find_window_by_title(patterns: List[str]) -> Optional[Dict[str, Any]]:
-    """Find a visible window whose title matches any pattern."""
+def _find_window_by_title(patterns: List[str], class_names: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+    """Find a visible window whose title or Win32 class matches any pattern."""
     windows = _enum_windows()
+    cls_set = {c.lower() for c in (class_names or [])}
     for w in windows:
+        if cls_set and w.get("class_name", "").lower() in cls_set:
+            return w
         for pattern in patterns:
             if pattern.lower() in w["title"].lower():
                 return w
@@ -319,11 +327,10 @@ def _launch_via_popen_detached(cmd: List[str]) -> Optional[int]:
         except Exception:
             return None
     
-    CREATE_NO_WINDOW = 0x08000000
     DETACHED_PROCESS = 0x00000008
     CREATE_NEW_PROCESS_GROUP = 0x00000200
     
-    flags = CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     
     try:
         proc = subprocess.Popen(
@@ -489,6 +496,7 @@ def open_application(name: str) -> str:
     verified = False
     verification_detail = ""
     verify_window_titles = alias.get("verify_window_titles", []) if alias else [name_lower]
+    verify_window_classes = alias.get("verify_window_classes", []) if alias else []
     verify_process_names = alias.get("verify_process_names", [name_lower + ".exe"]) if alias else [name_lower + ".exe"]
     
     if launch_success:
@@ -496,8 +504,8 @@ def open_application(name: str) -> str:
         for i in range(50):  # 50 * 100ms = 5s
             time.sleep(0.1)
             
-            # Check window (case-insensitive partial match)
-            window = _find_window_by_title(verify_window_titles)
+            # Check window (case-insensitive partial match or Win32 class)
+            window = _find_window_by_title(verify_window_titles, class_names=verify_window_classes)
             if window:
                 verified = True
                 verification_detail = f"Window found: '{window['title']}' (PID {window['pid']})"
@@ -553,7 +561,7 @@ def open_application(name: str) -> str:
 
 # ─── Startup Assertion Helper ────────────────────────────────────────────────
 
-def validate_tool_schema(dummy: str) -> Tuple[bool, str]:
+def validate_tool_schema() -> Tuple[bool, str]:
     """Validate this tool has proper schema and description."""
     import inspect
     

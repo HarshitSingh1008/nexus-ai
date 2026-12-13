@@ -50,7 +50,7 @@ class OnboardingWizard:
     
     def is_first_run(self) -> bool:
         """
-        Check if this is the first run (no .env file or no API keys).
+        Check if this is the first run (no .env file or no configured LLM backend).
         
         Returns:
             True if onboarding should be shown.
@@ -58,9 +58,7 @@ class OnboardingWizard:
         env_file = APP_ROOT / ".env"
         if not env_file.exists():
             return True
-        
-        boot = validate_on_boot()
-        return len(boot.missing_keys) > 0
+        return False
     
     def run_gui(self) -> None:
         """

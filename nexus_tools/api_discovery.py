@@ -478,7 +478,6 @@ class APIDiscoverer:
                 ],
                 temperature=0.2,
                 max_tokens=2048,
-                prefer_provider="ollama",
             )
 
             if not response.success:

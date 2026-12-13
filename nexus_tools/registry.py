@@ -689,9 +689,10 @@ class ToolRegistry(ServiceBase):
                 
                 # Find @tool-decorated functions
                 tools_found = 0
+                _non_tool_helpers = {"tool", "validate_tool_schema", "check_ssrf"}
                 for attr_name in dir(module):
-                    # Skip the @tool decorator itself — it's the registration mechanism, not a tool
-                    if attr_name == "tool":
+                    # Skip the @tool decorator and internal module helper functions
+                    if attr_name in _non_tool_helpers:
                         continue
                     
                     attr = getattr(module, attr_name)
@@ -701,8 +702,10 @@ class ToolRegistry(ServiceBase):
                         continue
                     
                     # Skip imported helpers (e.g. dataclass, field, check_ssrf) — only register
-                    # tools actually defined in this module.
-                    attr_mod = getattr(attr, "__module__", None)
+                    # tools actually defined in this module. For @tool StructuredTool objects,
+                    # check the wrapped .func.__module__ rather than StructuredTool.__module__.
+                    origin_obj = getattr(attr, "func", attr)
+                    attr_mod = getattr(origin_obj, "__module__", None)
                     if attr_mod and attr_mod != module_name:
                         continue
 
@@ -742,10 +745,14 @@ class ToolRegistry(ServiceBase):
                     if len(desc) > 200:
                         validation_errors.append(f"{attr_name}: description too long ({len(desc)} chars)")
                     
-                    logger.debug("Tool '%s' description: '%s' (type=%s)", attr_name, desc, type(attr).__name__)
+                    reg_name = attr_name
+                    if reg_name == "document_builder" and reg_name in self._tools and file_path.stem == "t25_document_builder":
+                        reg_name = "presentation_builder"
+
+                    logger.debug("Tool '%s' description: '%s' (type=%s)", reg_name, desc, type(attr).__name__)
                     
                     self.register(attr, source="builtin", metadata=PluginMetadata(
-                        name=attr_name,  # Force use of module-level variable name
+                        name=reg_name,  # Force use of module-level variable name
                         description=desc,
                         source="builtin"
                     ))

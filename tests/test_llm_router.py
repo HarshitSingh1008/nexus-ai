@@ -74,34 +74,28 @@ class TestRouterInit:
 
 
 class TestModelOrder:
-    """Tests for model selection order (Ollama primary, Groq fallback)."""
+    """Tests for cloud-first (>27B) routing when online and Ollama-only fallback when offline."""
 
-    def test_model_order_planner(self, mock_settings):
-        """Test planner role uses Ollama primary model."""
+    def test_model_order_online_uses_cloud_only_no_local(self, mock_settings):
+        """When connected to the net with Groq key, only >27B+ cloud models are used (no local Ollama)."""
         from nexus_brain.llm_router import get_llm_router
 
         router = get_llm_router()
-        order = router._get_model_order("planner")
-        # Primary should be Ollama model
-        assert order[0] == "llama3.2:3b-instruct-q4_K_M"
-        # Groq models should be in fallback
-        assert "qwen/qwen3.8-27b" in order
+        with patch.object(router, "_is_online_fast", return_value=True):
+            order = router._get_model_order("planner")
+            assert order[0] == mock_settings.PLANNER_MODEL
+            assert all(router._is_groq_model(m) for m in order)
+            assert mock_settings.OLLAMA_MODEL not in order
 
-    def test_model_order_automation(self, mock_settings):
-        """Test automation role uses Ollama primary model."""
+    def test_model_order_offline_falls_back_to_ollama(self, mock_settings):
+        """When offline, router falls back to local Ollama models."""
         from nexus_brain.llm_router import get_llm_router
 
         router = get_llm_router()
-        order = router._get_model_order("automation")
-        assert order[0] == "llama3.2:3b-instruct-q4_K_M"
-
-    def test_model_order_voice(self, mock_settings):
-        """Test voice role uses ultra-fast intent model."""
-        from nexus_brain.llm_router import get_llm_router
-
-        router = get_llm_router()
-        order = router._get_model_order("voice")
-        assert order[0] == "tinyllama:1.1b-chat-v1-q4_K_M"
+        with patch.object(router, "_is_online_fast", return_value=False):
+            assert router._get_model_order("planner")[0] == "llama3.2:3b-instruct-q4_K_M"
+            assert router._get_model_order("automation")[0] == "llama3.2:3b-instruct-q4_K_M"
+            assert router._get_model_order("voice")[0] == "tinyllama:1.1b-chat-v1-q4_K_M"
 
     def test_explicit_model_override(self, mock_settings):
         """Test that explicit model parameter overrides role."""
@@ -112,12 +106,11 @@ class TestModelOrder:
         assert model == "custom-model"
 
     def test_prefer_ollama_filters_groq(self, mock_settings):
-        """Test that prefer_provider='ollama' filters out Groq models."""
+        """Test _is_groq_model helper distinguishes cloud vs local models."""
         from nexus_brain.llm_router import get_llm_router
 
         router = get_llm_router()
-        # We can't easily test _get_model_order with prefer_provider since it's in generate()
-        # But we can test _is_groq_model helper
+        assert router._is_groq_model("openai/gpt-oss-120b") is True
         assert router._is_groq_model("qwen/qwen3.8-27b") is True
         assert router._is_groq_model("llama3.2:3b-instruct-q4_K_M") is False
         assert router._is_groq_model("tinyllama:1.1b-chat-v1-q4_K_M") is False

@@ -243,32 +243,29 @@ class TestRouting:
 
 
 class TestChatOnlyPath:
-    """Tests for the streamed chat-only fast path."""
+    """Tests for AI-first handling of greetings and direct chat-path helper."""
 
     @pytest.mark.asyncio
-    async def test_chat_path_streams_response(self):
-        """A greeting streams tokens, speaks, and fills in the final state."""
+    async def test_greeting_runs_through_ai_planner(self):
+        """Greetings go through the AI planner rather than hardcoded response templates."""
         orch = make_orchestrator()
-        orch._llm_router.stream = chat_tokens("Hello", "! How can I help?")
+        orch._agent_executor.astream = planner_chunks("Hello", "! How can I help?")
 
         with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
             state = await orch.run("Hello there", session_context={})
 
         assert state["user_input"] == "Hello there"
-        assert state["route_tier"] == "chat_only"
-        assert state["intent"] == "chat"
+        assert state["route_tier"] == "planner"
         assert state["final_response"] == "Hello! How can I help?"
-        assert state["llm_calls"] == 1
         assert state["session_id"]
         assert state["total_duration_ms"] >= 0
 
         orch._tts_engine.say.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_chat_path_sends_voice_role_messages(self):
-        """The chat path streams through the 'voice' role with a chat system prompt."""
+    async def test_chat_only_helper_sends_voice_role_messages(self):
+        """Direct _run_chat_only_path helper still streams through the 'voice' role."""
         orch = make_orchestrator()
-        orch._llm_router.stream = chat_tokens("Hi")
 
         captured = {}
 
@@ -280,8 +277,8 @@ class TestChatOnlyPath:
 
         orch._llm_router.stream = capture_stream
 
-        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
-            await orch.run("Hello there")
+        state = make_initial_state(user_input="Hello there", session_id="s1")
+        await orch._run_chat_only_path(state, "req-1", FakeTracer())
 
         assert captured["kwargs"].get("role") == "voice"
         assert captured["messages"][0]["role"] == "system"
@@ -291,7 +288,7 @@ class TestChatOnlyPath:
     async def test_run_with_session_context(self):
         """Session context is captured into the initial state."""
         orch = make_orchestrator()
-        orch._llm_router.stream = chat_tokens("Hi")
+        orch._agent_executor.astream = planner_chunks("Hi")
 
         session = {
             "working_memory": [{"key": "test", "value": "value"}],
@@ -307,10 +304,10 @@ class TestChatOnlyPath:
         ]
 
     @pytest.mark.asyncio
-    async def test_tts_failure_does_not_break_chat_path(self):
+    async def test_tts_failure_does_not_break_run(self):
         """A TTS error is swallowed; the response is still returned."""
         orch = make_orchestrator()
-        orch._llm_router.stream = chat_tokens("Hello")
+        orch._agent_executor.astream = planner_chunks("Hello")
         orch._tts_engine.say = AsyncMock(side_effect=RuntimeError("no audio device"))
 
         with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
@@ -320,38 +317,39 @@ class TestChatOnlyPath:
 
 
 class TestDeterministicPath:
-    """Tests for the verified direct-tool-call fast path."""
+    """Tests for AI-first command execution (no hardcoded command bypass) and verified helper."""
 
     @pytest.mark.asyncio
-    async def test_open_notepad_success(self, mock_tool_executor):
-        """A verified open_application call produces a templated success response."""
-        orch = make_orchestrator(mock_tool_executor)
+    async def test_open_notepad_uses_ai_planner_not_hardcoded_template(self):
+        """Commands go through the AI planner brain rather than hardcoded templates."""
+        orch = make_orchestrator()
+        orch._agent_executor.astream = planner_chunks("I've launched Notepad for you.")
 
         with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
             state = await orch.run("open notepad")
 
-        assert state["route_tier"] == "deterministic"
-        assert state["intent"] == "simple_command"
-        assert state["llm_calls"] == 0
-        assert state["final_response"] == "Opened notepad."
+        assert state["route_tier"] == "planner"
+        assert state["final_response"] == "I've launched Notepad for you."
         orch._tts_engine.say.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_deterministic_failure_uses_failure_template(
+    async def test_deterministic_helper_failure_uses_failure_template(
         self, mock_tool_executor_failing
     ):
-        """A failed tool call produces a templated failure response."""
+        """Direct _run_deterministic_path helper still handles tool failure templates."""
         orch = make_orchestrator(mock_tool_executor_failing)
+        state = make_initial_state(user_input="open notepad", session_id="s1")
 
-        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
-            state = await orch.run("open notepad")
+        await orch._run_deterministic_path(
+            state, "req-1", FakeTracer(), "open_application", {"name": "notepad"}
+        )
 
         assert state["final_response"].startswith("Couldn't open notepad.")
         assert "ModuleNotFoundError" in state["final_response"]
 
     @pytest.mark.asyncio
-    async def test_deterministic_path_reports_tool_call(self, mock_tool_executor):
-        """The tool executor receives the routed name and args."""
+    async def test_deterministic_helper_reports_tool_call(self, mock_tool_executor):
+        """Direct _run_deterministic_path helper forwards tool name and args."""
         calls = []
 
         async def recording_executor(tool_name, tool_input, is_ui):
@@ -359,9 +357,11 @@ class TestDeterministicPath:
             return json.dumps({"success": True, "result": "ok", "verified": True})
 
         orch = make_orchestrator(recording_executor)
+        state = make_initial_state(user_input="open calculator", session_id="s1")
 
-        with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
-            await orch.run("open calculator")
+        await orch._run_deterministic_path(
+            state, "req-1", FakeTracer(), "open_application", {"name": "calculator"}
+        )
 
         assert calls == [("open_application", {"name": "calculator"}, False)]
 
@@ -490,11 +490,10 @@ class TestConcurrency:
         """_active_runs is decremented when the underlying path raises."""
         orch = make_orchestrator()
 
-        async def failing_stream(*args, **kwargs):
+        async def failing_planner(*args, **kwargs):
             raise RuntimeError("llm down")
-            yield  # pragma: no cover
 
-        orch._llm_router.stream = failing_stream
+        orch._run_planner_path = failing_planner
 
         with patch("nexus_brain.orchestrator.get_tracer", return_value=FakeTracer()):
             with pytest.raises(RuntimeError):
