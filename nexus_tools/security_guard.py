@@ -21,7 +21,7 @@ _CREDENTIAL_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
     ("groq_key", re.compile(r"gsk_[a-zA-Z0-9]{20,}")),
     ("api_key", re.compile(r"sk-[a-zA-Z0-9_-]{20,}")),
     ("aws_key", re.compile(r"AKIA[0-9A-Z]{16}")),
-    ("github_token", re.compile(r"gh[po]_[a-zA-Z0-9]{30,}")),
+    ("github_token", re.compile(r"gh[pousr]_[a-zA-Z0-9]{20,}")),
     ("slack_token", re.compile(r"xox[bp]-[0-9A-Za-z\-]{10,}")),
     ("bearer_token", re.compile(r"Bearer\s+[a-zA-Z0-9_\-.]{20,}")),
 ]

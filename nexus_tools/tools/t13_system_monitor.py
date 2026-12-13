@@ -14,7 +14,7 @@ logger = logging.getLogger("nexus.tool.system_monitor")
 
 
 def system_monitor(
-    metric: str,
+    metric: str = "summary",
 ) -> str:
     """
     Get real-time system performance metrics.
@@ -48,9 +48,12 @@ def system_monitor(
     try:
         import psutil
         
+        metric_norm = (metric or "summary").strip().lower()
+        if metric_norm in ("memory", "mem"):
+            metric_norm = "ram"
         result = {}
         
-        if metric in ("all", "cpu", "summary"):
+        if metric_norm in ("all", "cpu", "summary"):
             cpu_percent = psutil.cpu_percent(interval=0.1, percpu=True)
             cpu_freq = psutil.cpu_freq()
             result["cpu"] = {
@@ -62,7 +65,7 @@ def system_monitor(
                 "load_avg_1min": psutil.getloadavg()[0] if hasattr(psutil, "getloadavg") else None,
             }
         
-        if metric in ("all", "ram", "summary"):
+        if metric_norm in ("all", "ram", "summary"):
             mem = psutil.virtual_memory()
             swap = psutil.swap_memory()
             result["ram"] = {
@@ -75,7 +78,7 @@ def system_monitor(
                 "swap_percent": swap.percent,
             }
         
-        if metric in ("all", "disk", "summary"):
+        if metric_norm in ("all", "disk", "summary"):
             partitions = []
             for part in psutil.disk_partitions():
                 try:
@@ -99,7 +102,7 @@ def system_monitor(
                 } if psutil.disk_io_counters() else None,
             }
         
-        if metric in ("all", "network"):
+        if metric_norm in ("all", "network"):
             net = psutil.net_io_counters()
             connections = []
             for conn in psutil.net_connections(kind="inet")[:20]:
