@@ -772,7 +772,13 @@ class AgentOrchestrator:
         registry = get_tool_registry()
         guard = LoopGuard()
         summarizer = get_conversation_summarizer()
-        tools_prompt = registry.format_for_prompt()
+        try:
+            from nexus_config.runtime_spec import load_runtime_spec
+
+            top_k = load_runtime_spec().tools_and_memory.tools.retrieval_top_k
+        except Exception:
+            top_k = 6
+        tools_prompt = registry.format_for_prompt(query=user_input, top_k=top_k)
 
         sys_prompt = (
             "You are NEXUS AI, an autonomous Windows desktop omni-agent.\n"

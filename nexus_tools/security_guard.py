@@ -61,7 +61,7 @@ _LABELLED_SECRET_RE = re.compile(
     r"(\s*(?:is|:|=|-)\s*)(\S+)"
 )
 _OTP_RE = re.compile(
-    r"(?i)\b(otp|one[- ]time|verification|security|login|sign[- ]?in|auth\w*|confirmation)\b"
+    r"(?i)\b(otp|2fa|mfa|one[- ]time|verification|security|login|sign[- ]?in|auth\w*|confirmation)\b"
     r"([^.\n\d]{0,40}?)\b(\d{4,8})\b"
 )
 _CARD_RE = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
@@ -426,6 +426,181 @@ def redact_pii(text: str) -> str:
     out = _TAINT_SSN_RE.sub("[REDACTED:ssn]", out)
     out = _LONG_DIGITS_RE.sub("[REDACTED:number]", out)
     return out
+
+
+# ─── Non-Local Engine Privacy & Vision Privacy Gate ──────────────────────────
+
+_LOCAL_PROVIDER_NAMES = {"ollama", "llamacpp", "llama.cpp", "local", "vllm_local"}
+
+
+def is_local_engine_target(provider: str = "", base_url: str = "") -> bool:
+    """Return True if *provider* / *base_url* stays strictly on localhost."""
+    prov = (provider or "").strip().lower()
+    if prov in _LOCAL_PROVIDER_NAMES:
+        return True
+    url = (base_url or "").strip().lower()
+    if url:
+        return any(host in url for host in ("://127.0.0.1", "://localhost", "://[::1]"))
+    return False
+
+
+def _message_has_images(msg: Dict[str, Any]) -> bool:
+    imgs = msg.get("images")
+    if isinstance(imgs, (list, tuple)) and len(imgs) > 0:
+        return True
+    content = msg.get("content")
+    if isinstance(content, list):
+        return any(
+            isinstance(part, dict) and part.get("type") in ("image", "image_url", "input_image")
+            for part in content
+        )
+    return False
+
+
+def sanitize_messages_for_engine(
+    messages: List[Dict[str, Any]],
+    *,
+    is_local: bool,
+) -> List[Dict[str, Any]]:
+    """
+    Scrub secrets/OTPs/cards from text payloads before hitting non-local engines,
+    while always preserving attached image payloads (`images` and `image_url` blocks).
+    """
+    scrub = not is_local
+    if scrub:
+        try:
+            from nexus_config.runtime_spec import load_runtime_spec
+
+            scrub = load_runtime_spec().privacy.scrub_secrets_before_cloud
+        except Exception:
+            scrub = True
+
+    sanitized: List[Dict[str, Any]] = []
+    for msg in messages:
+        copy = dict(msg)
+        if scrub:
+            content = copy.get("content")
+            if isinstance(content, str):
+                copy["content"] = redact_secrets(content)
+            elif isinstance(content, list):
+                new_parts = []
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        p_copy = dict(part)
+                        p_copy["text"] = redact_secrets(str(p_copy.get("text", "")))
+                        new_parts.append(p_copy)
+                    else:
+                        new_parts.append(part)
+                copy["content"] = new_parts
+        sanitized.append(copy)
+    return sanitized
+
+
+@dataclass(slots=True)
+class VisionPrivacyDecision:
+    """Outcome from evaluating whether screenshot/image egress is allowed."""
+
+    allowed: bool
+    action: str  # "allow_local" | "warn" | "reroute_local" | "blocked"
+    has_images: bool
+    is_local_target: bool
+    target_provider: str
+    local_vision_model: Optional[str] = None
+    warning: Optional[str] = None
+    reason: Optional[str] = None
+
+
+def evaluate_vision_privacy(
+    messages_or_flag: Any,
+    *,
+    target_provider: str = "",
+    target_url: str = "",
+    policy: Optional[str] = None,
+    local_vision_model: Optional[str] = None,
+) -> VisionPrivacyDecision:
+    """
+    Vision Privacy Gate: inspect outbound vision payloads before any screenshot
+    leaves localhost for a cloud VLM.
+    """
+    if isinstance(messages_or_flag, bool):
+        has_images = messages_or_flag
+    elif isinstance(messages_or_flag, list):
+        has_images = any(_message_has_images(m) for m in messages_or_flag if isinstance(m, dict))
+    else:
+        has_images = bool(messages_or_flag)
+
+    is_local = is_local_engine_target(target_provider, target_url)
+    if policy is None or local_vision_model is None:
+        try:
+            from nexus_config.runtime_spec import load_runtime_spec
+
+            spec = load_runtime_spec()
+            if policy is None:
+                policy = spec.privacy.vision_privacy_gate
+            if local_vision_model is None:
+                local_vision_model = spec.intelligence.vision_model
+        except Exception:
+            policy = policy or "block_cloud"
+            local_vision_model = local_vision_model or "qwen2.5vl:3b"
+
+    if not has_images or is_local:
+        return VisionPrivacyDecision(
+            allowed=True,
+            action="allow_local" if is_local else "allow_text_only",
+            has_images=has_images,
+            is_local_target=is_local,
+            target_provider=target_provider,
+            local_vision_model=local_vision_model,
+        )
+
+    pol = (policy or "block_cloud").strip().lower()
+    if pol == "warn":
+        msg = (
+            f"Vision Privacy Gate warning: image payload bound for non-local engine "
+            f"'{target_provider or 'cloud'}'."
+        )
+        logger.warning(msg)
+        return VisionPrivacyDecision(
+            allowed=True,
+            action="warn",
+            has_images=True,
+            is_local_target=False,
+            target_provider=target_provider,
+            local_vision_model=local_vision_model,
+            warning=msg,
+        )
+
+    if pol == "allow_local_only" and local_vision_model:
+        msg = (
+            f"Vision Privacy Gate rerouted cloud image request ('{target_provider}') "
+            f"to local vision model '{local_vision_model}'."
+        )
+        logger.info(msg)
+        return VisionPrivacyDecision(
+            allowed=False,
+            action="reroute_local",
+            has_images=True,
+            is_local_target=False,
+            target_provider=target_provider,
+            local_vision_model=local_vision_model,
+            warning=msg,
+            reason=msg,
+        )
+
+    reason = (
+        f"Vision Privacy Gate blocked screenshot egress to non-local engine "
+        f"'{target_provider or 'cloud'}' (policy={pol})."
+    )
+    logger.warning(reason)
+    return VisionPrivacyDecision(
+        allowed=False,
+        action="blocked",
+        has_images=True,
+        is_local_target=False,
+        target_provider=target_provider,
+        local_vision_model=local_vision_model,
+        reason=reason,
+    )
 
 
 # ─── Redacted Action Audit DB (OpenUltron ultron_safety.py) ───────────────────

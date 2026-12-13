@@ -150,6 +150,7 @@ class ToolRegistry(ServiceBase):
         self._active_executions: Dict[str, ToolExecutionContext] = {}
         self._execution_history: List[ToolExecutionResult] = []
         self._max_history = 100
+        self._retriever = None
     
     # ── Tool Registration ─────────────────────────────────────────────────
     
@@ -198,6 +199,7 @@ class ToolRegistry(ServiceBase):
             
             self._tools[name] = tool_func
             self._tool_sources[name] = source
+            self._retriever = None
             
             if metadata:
                 self._metadata[name] = metadata
@@ -484,12 +486,47 @@ class ToolRegistry(ServiceBase):
                 normalized[dst] = normalized.pop(src)
         return normalized
 
-    # ── Prompt Formatting ────────────────────────────────────────────────
-    
-    def format_for_prompt(self) -> str:
+    # ── Prompt Formatting & Top-K Retrieval ─────────────────────────────
+
+    def get_retriever(self):
+        """Return lazy hybrid BM25+semantic ToolRetriever bound to this registry."""
+        if self._retriever is None:
+            from nexus_tools.tool_retriever import ToolRetriever
+
+            self._retriever = ToolRetriever(self)
+        return self._retriever
+
+    def retrieve_tools(
+        self,
+        query: str,
+        *,
+        top_k: int = 6,
+        include_core: bool = True,
+        max_tokens: int = 1600,
+    ):
+        """Retrieve only the top-K relevant tool schemas for *query* within token budget."""
+        return self.get_retriever().retrieve(
+            query,
+            top_k=top_k,
+            include_core=include_core,
+            max_tokens=max_tokens,
+        )
+
+    def format_for_prompt(
+        self,
+        query: Optional[str] = None,
+        *,
+        top_k: int = 6,
+        max_tokens: int = 1600,
+    ) -> str:
         """
-        Format all registered tools with compact parameter signatures for the LLM system prompt.
+        Format registered tools for the LLM system prompt.
+        When *query* is given, performs dynamic Top-K hybrid retrieval instead
+        of injecting all 40+ tool schemas into every LLM call.
         """
+        if query:
+            return self.retrieve_tools(query, top_k=top_k, max_tokens=max_tokens).prompt_text
+
         with self._lock:
             lines = []
             for name in sorted(self._tools.keys()):

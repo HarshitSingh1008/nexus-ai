@@ -402,6 +402,78 @@ class LLMRouter(TestableSingleton):
             return "openrouter"
         return None
 
+    @staticmethod
+    def resolve_lane(role: Optional[str] = None, query: Optional[str] = None) -> str:
+        """
+        Map high-level dual-lane names ("fast"/"live" vs "deep"/"reasoning") or "auto"
+        into router roles while preserving legacy ("planner"|"automation"|"voice").
+        """
+        r = (role or "").strip().lower()
+        if r in ("fast", "live", "voice", "intent"):
+            return "voice"
+        if r in ("deep", "reasoning", "coding", "planner"):
+            return "planner"
+        if r == "automation":
+            return "automation"
+        if r in ("auto", ""):
+            if query:
+                from nexus_brain.complexity import score_complexity
+
+                comp = score_complexity(query)
+                return "planner" if comp.tier in ("moderate", "complex", "very_complex") else "voice"
+            return "planner"
+        return "planner"
+
+    def _get_lane_local_models(self, role: str) -> List[str]:
+        """Return ordered local models (fast vs deep lane + configured OLLAMA_MODEL)."""
+        models: List[str] = []
+        try:
+            from nexus_config.runtime_spec import load_runtime_spec
+
+            spec = load_runtime_spec()
+            if role == "voice":
+                models.extend([spec.intelligence.fast_model, self._settings.OLLAMA_INTENT_MODEL, self._settings.OLLAMA_MODEL])
+            else:
+                models.extend([self._settings.OLLAMA_MODEL, spec.intelligence.deep_model, spec.intelligence.fast_model])
+        except Exception:
+            if role == "voice":
+                models.extend([self._settings.OLLAMA_INTENT_MODEL, self._settings.OLLAMA_MODEL])
+            else:
+                models.append(self._settings.OLLAMA_MODEL)
+        dedup: List[str] = []
+        for m in models:
+            if m and m not in dedup:
+                dedup.append(m)
+        return dedup
+
+    def _check_and_prepare_cloud_payload(
+        self,
+        provider: str,
+        messages: List[Dict[str, Any]],
+        *,
+        base_url: str = "",
+    ) -> List[Dict[str, Any]]:
+        """
+        Enforce secret/OTP/card scrubbing and the Vision Privacy Gate before any
+        payload leaves localhost. Preserves attached images when only text is redacted.
+        """
+        from nexus_tools.security_guard import (
+            evaluate_vision_privacy,
+            is_local_engine_target,
+            sanitize_messages_for_engine,
+        )
+
+        is_local = is_local_engine_target(provider, base_url)
+        if not is_local:
+            gate = evaluate_vision_privacy(
+                messages,
+                target_provider=provider,
+                target_url=base_url,
+            )
+            if not gate.allowed:
+                raise PermissionError(gate.reason or "Blocked by Vision Privacy Gate")
+        return sanitize_messages_for_engine(messages, is_local=is_local)
+
     async def _call_extra_cloud_httpx(
         self,
         provider: str,
@@ -516,7 +588,7 @@ class LLMRouter(TestableSingleton):
 
         payload: Dict[str, Any] = {
             "model": target_model,
-            "messages": messages,
+            "messages": self._check_and_prepare_cloud_payload(provider, messages, base_url=url),
             "temperature": temperature,
             "max_tokens": min(max_tokens, 4096),
         }
@@ -549,7 +621,7 @@ class LLMRouter(TestableSingleton):
         keys = self._load_extra_cloud_keys()
         candidates: List[tuple[str, str]] = []
         if keys.get("OPENROUTER_API_KEY"):
-            candidates.append(("openrouter", "openrouter/auto"))
+            candidates.append(("openrouter", "meta-llama/llama-3.3-70b-instruct:free"))
         if keys.get("NVIDIA_API_KEY"):
             candidates.append(("nvidia", "nvidia/llama-3.3-nemotron-super-49b-v1"))
         if keys.get("OPENAI_API_KEY"):
@@ -579,51 +651,60 @@ class LLMRouter(TestableSingleton):
         prefer_provider: Optional[str] = None,
     ) -> LLMResponse:
         """
-        Send messages to the LLM with automatic model fallback (Ollama → Groq).
-
-        Args:
-            messages: Chat messages.
-            temperature: Overrides default LLM_TEMPERATURE.
-            max_tokens: Overrides default LLM_MAX_TOKENS.
-            response_format: {"type": "json_object"} for structured output.
-            role: "planner" | "automation" | "voice" — selects model automatically.
-            model: Force a specific model name (overrides role).
-            prefer_provider: "ollama" | "groq" — prefers local or cloud.
-
-        Returns:
-            LLMResponse with content and metadata.
+        Send messages to the LLM across dual lanes (fast/live vs deep/reasoning)
+        with secret scrubbing, Vision Privacy Gate, and resilient failover:
+        Groq -> NVIDIA NIM / OpenRouter :free -> Local Ollama -> Local llama.cpp.
         """
+        last_user = next(
+            (str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"),
+            "",
+        )
+        resolved_role = self.resolve_lane(role, query=last_user)
         temp = temperature if temperature is not None else self._settings.LLM_TEMPERATURE
         if max_tokens is not None:
             max_tok = max_tokens
         else:
             from nexus_brain.complexity import adjust_tokens_for_model, score_complexity
 
-            last_user = next(
-                (str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"),
-                "",
-            )
             comp = score_complexity(last_user)
-            target_m = model or self._resolve_model(role)
+            target_m = model or self._resolve_model(resolved_role)
             max_tok = min(self._settings.LLM_MAX_TOKENS, adjust_tokens_for_model(comp.suggested_max_tokens, target_m))
         start = time.perf_counter()
 
+        # Respect local_only routing_policy from nexus.toml when prefer_provider not overridden
+        try:
+            from nexus_config.runtime_spec import load_runtime_spec
+
+            if prefer_provider is None and load_runtime_spec().intelligence.routing_policy == "local_only":
+                prefer_provider = "ollama"
+        except Exception:
+            pass
+
         # If caller explicitly named a non-Groq cloud model (OpenRouter/OpenAI/Anthropic/Gemini/NVIDIA/OmniRoute)
         if model and self._detect_extra_cloud_provider(model):
-            extra_res = await self._try_extra_cloud_fallback(messages, temp, max_tok, explicit_model=model)
-            if extra_res and extra_res.content.strip():
-                extra_res.duration_ms = (time.perf_counter() - start) * 1000
-                return extra_res
-        
+            try:
+                extra_res = await self._try_extra_cloud_fallback(messages, temp, max_tok, explicit_model=model)
+                if extra_res and extra_res.content.strip():
+                    extra_res.duration_ms = (time.perf_counter() - start) * 1000
+                    return extra_res
+            except PermissionError as priv_err:
+                return LLMResponse(
+                    content="",
+                    provider="privacy_gate",
+                    model=model,
+                    role=resolved_role,
+                    success=False,
+                    error=str(priv_err),
+                    duration_ms=(time.perf_counter() - start) * 1000,
+                )
+
         # Telemetry
         metrics = get_metrics_collector()
-        request_tags = {"role": role or "planner", "prefer_provider": prefer_provider or "auto"}
-        
-        model_order = self._get_model_order(role)
+        request_tags = {"role": resolved_role, "prefer_provider": prefer_provider or "auto"}
 
-        # Filter by preferred provider if specified
+        model_order = self._get_model_order(resolved_role)
         if prefer_provider == "ollama":
-            model_order = [self._role_models.get(role or "planner", self._settings.OLLAMA_MODEL)]
+            model_order = self._get_lane_local_models(resolved_role)
         elif prefer_provider == "groq":
             model_order = [m for m in self._fallback_order if self._is_groq_model(m)]
 
@@ -640,7 +721,6 @@ class LLMRouter(TestableSingleton):
                 logger.debug("Skipping %s — circuit is OPEN", model_name)
                 continue
 
-            # Apply rate limiting only for Groq models
             if self._is_groq_model(model_name):
                 acquired = await self._groq_rate_limiter.acquire()
                 if not acquired:
@@ -649,9 +729,10 @@ class LLMRouter(TestableSingleton):
 
             try:
                 if self._is_groq_model(model_name):
+                    safe_msgs = self._check_and_prepare_cloud_payload("groq", messages)
                     response = await self._call_groq(
                         model=model_name,
-                        messages=messages,
+                        messages=safe_msgs,
                         temperature=temp,
                         max_tokens=max_tok,
                         response_format=response_format,
@@ -666,8 +747,6 @@ class LLMRouter(TestableSingleton):
                     )
 
                 await self._record_success(model_name)
-
-                # If content is empty, try next model
                 if not response.content.strip() and len(model_order) > 1:
                     logger.debug("Empty response from %s, trying next model", model_name)
                     continue
@@ -675,16 +754,26 @@ class LLMRouter(TestableSingleton):
                 duration = (time.perf_counter() - start) * 1000
                 response.duration_ms = duration
                 response.cost_usd = 0.0
-                
-                # Telemetry
                 metrics.increment("llm.calls", 1, {**request_tags, "model": model_name, "provider": response.provider, "success": "true"})
                 metrics.observe("llm.latency_ms", duration, {**request_tags, "model": model_name, "provider": response.provider})
-                if response.input_tokens:
-                    metrics.observe("llm.input_tokens", response.input_tokens, {**request_tags, "model": model_name})
-                if response.output_tokens:
-                    metrics.observe("llm.output_tokens", response.output_tokens, {**request_tags, "model": model_name})
-                
                 return response
+            except PermissionError as priv_err:
+                last_error = str(priv_err)
+                # Reroute to local vision if policy requests allow_local_only, otherwise stop cloud leak
+                from nexus_tools.security_guard import evaluate_vision_privacy
+
+                gate = evaluate_vision_privacy(messages, target_provider="groq")
+                if gate.action != "reroute_local":
+                    return LLMResponse(
+                        content="",
+                        provider="privacy_gate",
+                        model=model_name,
+                        role=resolved_role,
+                        success=False,
+                        error=last_error,
+                        duration_ms=(time.perf_counter() - start) * 1000,
+                    )
+                break
             except Exception as e:
                 last_error = str(e)
                 await self._record_failure(model_name)
@@ -694,25 +783,60 @@ class LLMRouter(TestableSingleton):
                     self._ollama_down_until = time.monotonic() + self._settings.CIRCUIT_BREAKER_RESET_SECONDS
                     self._ollama_check_cache = (time.monotonic(), False)
                 logger.warning("%s failed: %s. Trying next model.", model_name, e)
-                
-                # Telemetry
                 metrics.increment("llm.calls", 1, {**request_tags, "model": model_name, "success": "false", "error": type(e).__name__})
 
-        extra_backup = await self._try_extra_cloud_fallback(messages, temp, max_tok)
-        if extra_backup and extra_backup.content.strip():
-            extra_backup.duration_ms = (time.perf_counter() - start) * 1000
-            extra_backup.role = role or "planner"
-            return extra_backup
+        if prefer_provider != "ollama":
+            try:
+                extra_backup = await self._try_extra_cloud_fallback(messages, temp, max_tok)
+                if extra_backup and extra_backup.content.strip():
+                    extra_backup.duration_ms = (time.perf_counter() - start) * 1000
+                    extra_backup.role = resolved_role
+                    return extra_backup
+            except PermissionError as priv_err:
+                last_error = str(priv_err)
+
+        # Resilient local failover chain (Ollama -> llama.cpp) if cloud failed (e.g. 429 / offline)
+        if prefer_provider != "groq":
+            for local_model in self._get_lane_local_models(resolved_role):
+                if local_model in model_order:
+                    continue
+                models_tried += 1
+                try:
+                    response = await self._call_ollama(
+                        model=local_model,
+                        messages=messages,
+                        temperature=temp,
+                        max_tokens=max_tok,
+                        response_format=response_format,
+                    )
+                    if response and response.content.strip():
+                        await self._record_success(local_model)
+                        response.duration_ms = (time.perf_counter() - start) * 1000
+                        response.role = resolved_role
+                        return response
+                except Exception as exc:
+                    last_error = str(exc)
+                    await self._record_failure(local_model)
+
+            # Final local fallback: llama.cpp OpenAI-compatible endpoint
+            try:
+                llama_res = await self._call_llamacpp(messages, temp, max_tok)
+                if llama_res and llama_res.content.strip():
+                    llama_res.duration_ms = (time.perf_counter() - start) * 1000
+                    llama_res.role = resolved_role
+                    return llama_res
+            except Exception as exc:
+                last_error = str(exc)
 
         duration = (time.perf_counter() - start) * 1000
         metrics.increment("llm.calls", 1, {**request_tags, "success": "false", "models_tried": str(models_tried)})
         metrics.observe("llm.latency_ms", duration, {**request_tags, "success": "false"})
-        
+
         return LLMResponse(
             content="",
             provider="none",
             model="none",
-            role=role or "planner",
+            role=resolved_role,
             success=False,
             error=last_error or "All models exhausted",
             duration_ms=duration,
@@ -735,10 +859,15 @@ class LLMRouter(TestableSingleton):
         Yields:
             Token strings as they arrive.
         """
+        last_user = next(
+            (str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"),
+            "",
+        )
+        resolved_role = self.resolve_lane(role, query=last_user)
         temp = temperature if temperature is not None else self._settings.LLM_TEMPERATURE
         max_tok = max_tokens if max_tokens is not None else self._settings.LLM_MAX_TOKENS
 
-        model_order = self._get_model_order(role)
+        model_order = self._get_model_order(resolved_role)
         last_error = "No models available"
 
         for model_name in model_order:
@@ -754,8 +883,9 @@ class LLMRouter(TestableSingleton):
 
             try:
                 if self._is_groq_model(model_name):
+                    safe_msgs = self._check_and_prepare_cloud_payload("groq", messages)
                     async for token in self._stream_groq(
-                        model=model_name, messages=messages,
+                        model=model_name, messages=safe_msgs,
                         temperature=temp, max_tokens=max_tok,
                     ):
                         yield token
@@ -778,9 +908,59 @@ class LLMRouter(TestableSingleton):
                     self._ollama_check_cache = (time.monotonic(), False)
                 logger.warning("Streaming %s failed: %s", model_name, e)
 
+        # Fallback to local Ollama if cloud stream exhausted
+        for local_model in self._get_lane_local_models(resolved_role):
+            if local_model in model_order:
+                continue
+            try:
+                async for token in self._stream_ollama(
+                    model=local_model, messages=messages, temperature=temp, max_tokens=max_tok
+                ):
+                    yield token
+                return
+            except Exception as exc:
+                last_error = str(exc)
+
         yield f"\n[NEXUS WARNING: All models unavailable — {last_error}]"
 
     # ── Ollama Implementation (Primary) ──────────────────────────────────────
+
+    async def _call_llamacpp(
+        self,
+        messages: List[Dict[str, Any]],
+        temperature: float,
+        max_tokens: int,
+    ) -> Optional[LLMResponse]:
+        """Call a local llama.cpp OpenAI-compatible server on localhost."""
+        import httpx
+
+        base_url = "http://127.0.0.1:8080"
+        model_id = "local-gguf"
+        try:
+            from nexus_config.runtime_spec import load_runtime_spec
+
+            spec = load_runtime_spec()
+            base_url = spec.engine.llamacpp_url.rstrip("/")
+            model_id = spec.intelligence.fast_model
+        except Exception:
+            pass
+
+        payload = {
+            "model": model_id,
+            "messages": [{"role": m["role"], "content": m.get("content", "")} for m in messages],
+            "temperature": temperature,
+            "max_tokens": min(max_tokens, 4096),
+        }
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.post(f"{base_url}/v1/chat/completions", json=payload)
+            r.raise_for_status()
+            data = r.json()
+            msg = (data.get("choices") or [{}])[0].get("message") or {}
+            return LLMResponse(
+                content=(msg.get("content") or ""),
+                provider="llamacpp",
+                model=model_id,
+            )
 
     async def _get_ollama_client(self):
         if self._ollama_client is None:
@@ -800,11 +980,13 @@ class LLMRouter(TestableSingleton):
         call_start = time.perf_counter()
         client = await self._get_ollama_client()
 
-        # Convert messages to Ollama format
-        ollama_messages = [
-            {"role": m["role"], "content": m["content"]}
-            for m in messages
-        ]
+        # Convert messages to Ollama format, preserving attached image payloads for local VLMs
+        ollama_messages = []
+        for m in messages:
+            entry: Dict[str, Any] = {"role": m["role"], "content": m.get("content", "")}
+            if m.get("images"):
+                entry["images"] = list(m["images"])
+            ollama_messages.append(entry)
 
         options = {
             "temperature": temperature,
@@ -828,7 +1010,7 @@ class LLMRouter(TestableSingleton):
 
         # Ollama doesn't provide token counts in non-streaming response
         # Estimate based on character count (rough approximation: 1 token ≈ 4 chars)
-        input_chars = sum(len(m["content"]) for m in messages)
+        input_chars = sum(len(str(m.get("content", ""))) for m in messages)
         output_chars = len(content)
         input_tokens = max(1, input_chars // 4)
         output_tokens = max(1, output_chars // 4)
@@ -917,9 +1099,10 @@ class LLMRouter(TestableSingleton):
         if safe_max_tokens != max_tokens:
             logger.info("Capping max_tokens for %s: %d -> %d", model, max_tokens, safe_max_tokens)
         
+        safe_messages = self._check_and_prepare_cloud_payload("groq", messages)
         kwargs: Dict[str, Any] = dict(
             model=model,
-            messages=messages,
+            messages=safe_messages,
             temperature=temperature,
             max_tokens=safe_max_tokens,
         )

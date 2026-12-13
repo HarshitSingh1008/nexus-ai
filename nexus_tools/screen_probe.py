@@ -323,20 +323,69 @@ def find_text_on_screen(query: str, image_path: str = "") -> Dict[str, Any]:
     }
 
 
+def check_vision_egress(
+    target_provider: str = "ollama",
+    target_url: str = "",
+    policy: Optional[str] = None,
+    has_image_payload: bool = True,
+) -> Dict[str, Any]:
+    """Enforce the Vision Privacy Gate before any screenshot leaves localhost."""
+    from nexus_tools.security_guard import evaluate_vision_privacy
+
+    decision = evaluate_vision_privacy(
+        has_image_payload,
+        target_provider=target_provider,
+        target_url=target_url,
+        policy=policy,
+    )
+    return {
+        "allowed": decision.allowed,
+        "action": decision.action,
+        "is_local_target": decision.is_local_target,
+        "target_provider": decision.target_provider,
+        "local_vision_model": decision.local_vision_model,
+        "warning": decision.warning,
+        "reason": decision.reason,
+    }
+
+
 def see_screen(
     max_items: int = 50,
     include_ocr: bool = True,
     with_words: bool = False,
     include_text: bool = True,
+    target_provider: str = "ollama",
+    target_url: str = "",
+    privacy_policy: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Capture a complete structured snapshot of what is currently on the user's screen."""
+    """Capture a structured screen snapshot after enforcing the Vision Privacy Gate."""
+    from nexus_tools.security_guard import redact_secrets
+
+    gate = check_vision_egress(
+        target_provider=target_provider,
+        target_url=target_url,
+        policy=privacy_policy,
+        has_image_payload=True,
+    )
+    if not gate["allowed"]:
+        return {
+            "blocked": True,
+            "error": gate["reason"],
+            "vision_privacy": gate,
+        }
+
     fg = get_foreground_window()
+    if isinstance(fg, dict) and fg.get("title"):
+        fg["title"] = redact_secrets(str(fg["title"]))
     ctrls = list_foreground_controls(max_items=max_items, include_text=include_text)
     snapshot: Dict[str, Any] = {
         "foreground": fg,
         "controls": ctrls.get("controls", []),
         "controls_count": ctrls.get("count", 0),
+        "vision_privacy": gate,
     }
+    if gate.get("warning"):
+        snapshot["vision_privacy_warning"] = gate["warning"]
     if ctrls.get("error"):
         snapshot["controls_error"] = ctrls["error"]
 
