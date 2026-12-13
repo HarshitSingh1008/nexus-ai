@@ -41,30 +41,79 @@ class VoiceProfile(str, Enum):
     NEXUS_CASUAL:   Friendly — warm tone for greetings and casual chat
     NEXUS_TECHNICAL: Precise — slower, clear enunciation for code and technical content
     NEXUS_FEMALE:   Alternative — a different voice option
+    NEXUS_CYBER:    Synthetic metallic Ultron/Jarvis resonator voice with pitch + DSP FX
     """
     NEXUS_PRIME = "en-US-AriaNeural"
     NEXUS_ALERT = "en-US-GuyNeural"
     NEXUS_CASUAL = "en-US-JennyNeural"
     NEXUS_TECHNICAL = "en-US-EricNeural"
     NEXUS_FEMALE = "en-GB-SoniaNeural"
+    NEXUS_CYBER = "en-US-ChristopherNeural"
     
     @classmethod
     def from_name(cls, name: str) -> "VoiceProfile":
-        """Get VoiceProfile from profile name (e.g., 'NEXUS_PRIME')."""
+        """Get VoiceProfile from profile name (e.g., 'NEXUS_PRIME' or 'ULTRON')."""
+        norm = (name or "").strip().upper()
+        if norm in {"ULTRON", "CYBER", "NEXUS_ULTRON"}:
+            return cls.NEXUS_CYBER
         try:
-            return cls[name]
+            return cls[norm]
         except KeyError:
             return cls.NEXUS_PRIME
 
 
 # Profile → style override map
-VOICE_STYLES: Dict[VoiceProfile, Dict[str, str]] = {
+VOICE_STYLES: Dict[VoiceProfile, Dict[str, Any]] = {
     VoiceProfile.NEXUS_PRIME: {"style": "newscast-formal", "rate": "+10%"},
     VoiceProfile.NEXUS_ALERT: {"style": "angry", "rate": "+20%"},
     VoiceProfile.NEXUS_CASUAL: {"style": "cheerful", "rate": "+5%"},
     VoiceProfile.NEXUS_TECHNICAL: {"style": "narration-professional", "rate": "-10%"},
     VoiceProfile.NEXUS_FEMALE: {"style": "gentle", "rate": "+0%"},
+    VoiceProfile.NEXUS_CYBER: {"style": "newscast-formal", "rate": "+4%", "pitch": "-12Hz", "cyber_fx": True},
 }
+
+
+def clean_text_for_speech(text: str) -> str:
+    """Strip markdown, <think> blocks, code backticks, and URLs so TTS sounds natural."""
+    import re
+    if not text:
+        return ""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"<think>.*", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"https?://\S+", "", cleaned)
+    cleaned = re.sub(r"```[\s\S]*?```", " code snippet ", cleaned)
+    cleaned = re.sub(r"[*_`#>~|]", "", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
+def apply_cyber_fx(samples, sample_rate: int = 24000):
+    """Apply subtle metallic Ultron/cyber resonator DSP using pure NumPy (no scipy required)."""
+    import numpy as np
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size < 64:
+        return arr
+
+    # Comb resonator (11.6 ms delay) + tight room echo (28 ms) via vectorized slice shifts
+    d1 = max(1, int(sample_rate * 0.0116))
+    d2 = max(1, int(sample_rate * 0.028))
+    comb = arr.copy()
+    if comb.shape[0] > d1:
+        comb[d1:] += 0.30 * arr[:-d1]
+    echo = comb.copy()
+    if echo.shape[0] > d2:
+        echo[d2:] += 0.16 * comb[:-d2]
+
+    # Subtle 115 Hz ring modulation for synthetic vocoder edge
+    t = np.arange(echo.shape[0], dtype=np.float32) / float(sample_rate)
+    carrier = np.sin(2.0 * np.pi * 115.0 * t)
+    mod = echo * (0.94 + 0.06 * carrier)
+
+    # Smooth high-end harshness (0.85 * x[n] + 0.15 * x[n-1]) + soft tanh saturation
+    warm = mod.copy()
+    warm[1:] = 0.84 * mod[1:] + 0.16 * mod[:-1]
+    return np.tanh(warm * 1.12).astype(np.float32)
 
 
 # ─── TTS Engine ──────────────────────────────────────────────────────────────
@@ -237,8 +286,10 @@ class TTSEngine(ServiceBase):
         if not self._settings.ENABLE_TTS or not self._pygame_initialized:
             return False
         
-        if not text or not text.strip():
+        cleaned = clean_text_for_speech(text)
+        if not cleaned:
             return False
+        text = cleaned
         
         # Truncate long text
         if len(text) > MAX_TTS_TEXT_LENGTH:
@@ -283,9 +334,13 @@ class TTSEngine(ServiceBase):
             
             voice = profile.value
             style = VOICE_STYLES.get(profile, {})
-            rate = style.get("rate", self._settings.TTS_SPEAKING_RATE)
+            rate = str(style.get("rate", self._settings.TTS_SPEAKING_RATE))
+            pitch = style.get("pitch")
+            comm_kwargs = {"voice": voice, "rate": rate}
+            if pitch:
+                comm_kwargs["pitch"] = str(pitch)
             
-            communicate = edge_tts.Communicate(text, voice=voice, rate=rate)
+            communicate = edge_tts.Communicate(text, **comm_kwargs)
             
             # Write to temp file
             tmp = tempfile.NamedTemporaryFile(
@@ -313,25 +368,61 @@ class TTSEngine(ServiceBase):
             with self._lock:
                 self._temp_files.append(temp_path)
             
-            # Decode MP3 to PCM for audio tap (non-blocking)
+            # Decode MP3 to PCM for audio tap & optional cyber FX
             pcm_data = _decode_mp3_to_pcm(temp_path)
             if pcm_data and _tts_audio_tap_callback:
                 try:
                     _tts_audio_tap_callback(pcm_data)
                 except Exception as e:
                     logger.debug("TTS audio tap callback error: %s", e)
+
+            use_cyber = bool(style.get("cyber_fx")) or os.getenv("NEXUS_CYBER_FX", "") == "1"
+            if use_cyber and pcm_data:
+                try:
+                    import numpy as np
+                    import sounddevice as sd
+                    arr = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
+                    fx = apply_cyber_fx(arr, sample_rate=16000)
+                    sd.play(fx, samplerate=16000)
+                    sd.wait()
+                    return
+                except Exception as fx_err:
+                    logger.debug("Cyber FX sounddevice playback skipped (%s); using pygame", fx_err)
             
             # Play via pygame
             self._play_mp3(temp_path)
             
         except ImportError:
-            logger.error("edge-tts not installed. Install with: pip install edge-tts")
+            logger.warning("edge-tts not installed; falling back to offline Windows SAPI")
+            self._speak_sapi_offline(text)
         except Exception as e:
-            logger.error("TTS synthesis failed: %s", e)
+            logger.warning("TTS synthesis failed (%s); falling back to offline Windows SAPI", e)
+            self._speak_sapi_offline(text)
         finally:
             if temp_path:
                 # Schedule cleanup after 30 seconds
                 threading.Timer(MAX_TEMP_AGE, self._cleanup_file, args=[temp_path]).start()
+
+    def _speak_sapi_offline(self, text: str) -> None:
+        """Offline Windows System.Speech SAPI fallback when edge-tts or network is unavailable."""
+        if self._stop_event.is_set() or sys.platform != "win32":
+            return
+        try:
+            import subprocess
+            safe_text = text.replace("'", "''").replace("\n", " ")[:600]
+            ps_cmd = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                f"$s.Speak('{safe_text}')"
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+                timeout=30,
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as sapi_err:
+            logger.debug("Offline SAPI TTS fallback unavailable: %s", sapi_err)
     
     def _play_mp3(self, file_path: str) -> None:
         """

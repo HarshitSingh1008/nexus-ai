@@ -351,6 +351,7 @@ class OverlayIntegration:
             try:
                 import urllib.request, json as _json
                 from nexus_config.settings import get_settings
+                from nexus_brain.complexity import is_embed_only_model
 
                 s = get_settings()
                 try:
@@ -358,14 +359,20 @@ class OverlayIntegration:
                         data = _json.loads(resp.read().decode("utf-8"))
                         for m in data.get("models", []):
                             name = m.get("name")
-                            if name:
+                            if name and not is_embed_only_model(name):
                                 models.append({"id": name, "provider": "ollama"})
                 except Exception:
                     pass
-                for fallback in (s.OLLAMA_MODEL, s.OLLAMA_INTENT_MODEL, s.PLANNER_MODEL):
-                    if fallback and not any(m["id"] == fallback for m in models):
-                        models.append({"id": fallback, "provider": "configured"})
-                return {"type": "models", "models": models, "current": s.OLLAMA_MODEL}
+                for fallback, prov in (
+                    (getattr(s, "GROQ_MODEL", ""), "groq"),
+                    (s.OLLAMA_MODEL, "configured"),
+                    (s.OLLAMA_INTENT_MODEL, "configured"),
+                    (s.PLANNER_MODEL, "configured"),
+                ):
+                    if fallback and not is_embed_only_model(fallback) and not any(m["id"] == fallback for m in models):
+                        models.append({"id": fallback, "provider": prov})
+                current_active = getattr(s, "GROQ_MODEL", "") if getattr(s, "GROQ_API_KEY", "") else s.OLLAMA_MODEL
+                return {"type": "models", "models": models, "current": current_active}
             except Exception:
                 return {"type": "models", "models": [], "current": ""}
 
@@ -384,6 +391,22 @@ class OverlayIntegration:
                 except Exception as e:
                     logger.debug("Model switch failed: %s", e)
             return None
+
+        if action == "get_actions":
+            try:
+                from nexus_tools.security_guard import recent_actions
+                actions = recent_actions(limit=30)
+                return {"type": "actions_log", "actions": actions}
+            except Exception:
+                return {"type": "actions_log", "actions": []}
+
+        if action == "get_app_usage":
+            try:
+                from nexus_brain.app_tracker import get_app_tracker
+                summary = get_app_tracker().summary(days=1)
+                return {"type": "app_usage", "summary": summary}
+            except Exception:
+                return {"type": "app_usage", "summary": []}
 
     async def _handle_mic_toggle(self, action: str) -> None:
         """Handle mic toggle/start/stop from overlay UI."""
@@ -489,6 +512,7 @@ class OverlayIntegration:
                 wav_path = tmp_wav
 
             from nexus_config.settings import get_settings
+            from nexus_audio.wake_word import is_whisper_hallucination, normalize_wake_transcript
 
             settings = get_settings()
             if settings.GROQ_API_KEY:
@@ -505,7 +529,8 @@ class OverlayIntegration:
                             temperature=0.0,
                         )
                     if resp and str(resp).strip():
-                        return str(resp).strip()
+                        clean_text = normalize_wake_transcript(str(resp).strip())
+                        return "" if is_whisper_hallucination(clean_text) else clean_text
                 except Exception as e:
                     logger.debug("Groq transcription failed, falling back: %s", e)
 
@@ -518,7 +543,8 @@ class OverlayIntegration:
                 cpu_threads=2,
             )
             segments, _ = model.transcribe(wav_path, beam_size=1, language="en")
-            return " ".join(s.text for s in segments).strip()
+            clean_text = normalize_wake_transcript(" ".join(s.text for s in segments).strip())
+            return "" if is_whisper_hallucination(clean_text) else clean_text
         finally:
             for p in (tmp_in, tmp_wav):
                 if p and os.path.exists(p):

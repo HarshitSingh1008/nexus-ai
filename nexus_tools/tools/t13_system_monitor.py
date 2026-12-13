@@ -7,41 +7,125 @@ Provides real-time system metrics: CPU, RAM, disk, network, and process info.
 
 import json
 import logging
+import os
+import sys
 import time
+from pathlib import Path
 from typing import Optional, List, Dict, Any
 
 logger = logging.getLogger("nexus.tool.system_monitor")
+
+
+def _get_startup_apps() -> List[Dict[str, Any]]:
+    """Read Windows Run registry keys and Task Manager enabled state (OpenUltron pc_control)."""
+    if sys.platform != "win32":
+        return []
+    import winreg
+
+    out: List[Dict[str, Any]] = []
+    run_keys = [
+        ("HKCU", r"Software\Microsoft\Windows\CurrentVersion\Run"),
+        ("HKLM", r"Software\Microsoft\Windows\CurrentVersion\Run"),
+    ]
+    approved_key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+    for scope, key in run_keys:
+        hive = winreg.HKEY_CURRENT_USER if scope == "HKCU" else winreg.HKEY_LOCAL_MACHINE
+        try:
+            with winreg.OpenKey(hive, key) as k:
+                idx = 0
+                while True:
+                    try:
+                        name, _cmd, _ = winreg.EnumValue(k, idx)
+                    except OSError:
+                        break
+                    idx += 1
+                    enabled = True
+                    try:
+                        with winreg.OpenKey(hive, approved_key) as ak:
+                            raw_val = winreg.QueryValueEx(ak, name)[0]
+                            if isinstance(raw_val, (bytes, bytearray)) and raw_val:
+                                enabled = raw_val[0] != 3
+                    except OSError:
+                        pass
+                    out.append({"name": name, "enabled": enabled, "scope": scope})
+        except OSError:
+            pass
+    return out
+
+
+def _scan_dir_size_fast(path: Path, max_files: int = 25000) -> int:
+    total = 0
+    seen = 0
+    try:
+        for root, _dirs, files in os.walk(path):
+            for f in files:
+                seen += 1
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+                if seen >= max_files:
+                    return total
+    except OSError:
+        pass
+    return total
+
+
+def _get_disk_hogs() -> List[Dict[str, Any]]:
+    """Return user & temp folders ranked by descending cleanable/large size."""
+    home = Path.home()
+    candidates = [
+        ("Downloads", home / "Downloads"),
+        ("User Temp (%TEMP%)", Path(os.environ.get("TEMP", ""))),
+        ("Desktop", home / "Desktop"),
+        ("Videos", home / "Videos"),
+        ("Pictures", home / "Pictures"),
+        ("Documents", home / "Documents"),
+        ("Local App Cache", home / "AppData" / "Local" / "Temp"),
+        ("npm/pip/uv Cache", home / "AppData" / "Local" / "pip" / "cache"),
+        ("Windows Temp", Path(r"C:\Windows\Temp")),
+    ]
+    rows: List[Dict[str, Any]] = []
+    for label, p in candidates:
+        if not str(p) or not p.exists():
+            continue
+        b = _scan_dir_size_fast(p)
+        rows.append(
+            {
+                "location": label,
+                "path": str(p),
+                "size_mb": round(b / (1024**2), 1),
+                "size_gb": round(b / (1024**3), 2),
+            }
+        )
+    rows.sort(key=lambda r: -r["size_mb"])
+    return rows
 
 
 def system_monitor(
     metric: str = "summary",
 ) -> str:
     """
-    Get real-time system performance metrics.
+    Get real-time system performance, startup apps, app usage, and disk storage hogs.
     
-    Use this tool when: The user asks about CPU usage, RAM usage, disk space,
-    network activity, or any system performance information.
+    Use this tool when: The user asks about CPU/RAM/disk usage, what takes the most storage,
+    startup apps, temp file size, network connections, or today's app usage.
     
     Args:
-        metric: Which metric to return. Options:
-                "all" - All metrics (default)
-                "cpu" - CPU usage per core
-                "ram" - RAM usage details
-                "disk" - Disk usage for all partitions
-                "network" - Network I/O counters
-                "temperature" - Hardware temperatures (if available)
-                "summary" - Quick overview of key metrics
+        metric: Options:
+                "summary" - Quick overview of key metrics (default)
+                "all" - CPU, RAM, disk, network metrics
+                "cpu" | "ram" | "disk" | "network" | "temperature"
+                "app_usage" - Per-app usage minutes on Windows (privacy-safe, no titles)
+                "startup_apps" - Apps starting automatically with Windows
+                "temp_files" - Count and MB of temp files older than 24h
+                "disk_hogs" - Cleanable folders ranked largest-first in descending order
     
     Returns:
         JSON string with keys:
           - success (bool): Whether metrics were collected.
           - result (dict): The requested metrics.
           - error (str or null): Error message if failed.
-    
-    Examples:
-        >>> system_monitor("all")
-        >>> system_monitor("cpu")
-        >>> system_monitor("summary")
     """
     start = time.perf_counter()
     
@@ -126,7 +210,38 @@ def system_monitor(
                 "connections": connections[:10],
             }
         
-        if metric == "temperature":
+        if metric_norm in ("app_usage", "apps", "usage"):
+            from nexus_brain.app_tracker import usage
+
+            return json.dumps({"success": True, "result": usage("today", 15), "error": None})
+
+        if metric_norm in ("startup_apps", "startup"):
+            return json.dumps({"success": True, "result": {"startup_apps": _get_startup_apps()}, "error": None})
+
+        if metric_norm in ("temp_files", "temp"):
+            cutoff = time.time() - 86400
+            total = count = 0
+            for td in (Path(os.environ.get("TEMP", "")), Path(r"C:\Windows\Temp")):
+                if str(td) and td.exists():
+                    for root, _dirs, files in os.walk(td):
+                        for f in files:
+                            try:
+                                st = os.stat(os.path.join(root, f))
+                                if st.st_mtime < cutoff:
+                                    total += st.st_size
+                                    count += 1
+                            except OSError:
+                                pass
+            return json.dumps({
+                "success": True,
+                "result": {"old_temp_files": count, "reclaimable_mb": round(total / (1024**2), 1)},
+                "error": None,
+            })
+
+        if metric_norm in ("disk_hogs", "storage_hogs", "cleanup_scan"):
+            return json.dumps({"success": True, "result": {"top_folders_descending": _get_disk_hogs()}, "error": None})
+
+        if metric_norm == "temperature":
             temps = {}
             try:
                 for name, entries in psutil.sensors_temperatures().items():

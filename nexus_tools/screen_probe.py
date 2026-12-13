@@ -351,3 +351,192 @@ def see_screen(
                 snapshot["words"] = (ocr.get("words") or [])[:120]
 
     return snapshot
+
+
+# ─── Win32 Focus, App Window Lookup & Real Input (from OpenUltron desktop_control) ─
+
+_HWND_CACHE: Dict[str, int] = {}
+_APP_EXE_ALIASES: Dict[str, str] = {
+    "edge": "msedge",
+    "microsoft edge": "msedge",
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "file explorer": "explorer",
+    "explorer": "explorer",
+    "files": "explorer",
+    "settings": "systemsettings",
+    "vs code": "code",
+    "vscode": "code",
+    "visual studio code": "code",
+    "calculator": "calculatorapp",
+    "calc": "calculatorapp",
+    "notepad": "notepad",
+    "terminal": "windowsterminal",
+}
+
+
+def focus_window_handle(hwnd: int) -> bool:
+    """
+    Reliably bring a window to foreground on Windows using AttachThreadInput
+    (bypasses Windows foreground-lock restriction cleanly), with Alt-tap fallback.
+    """
+    if sys.platform != "win32" or not hwnd:
+        return False
+    import ctypes
+    import time
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    fg = user32.GetForegroundWindow()
+    if fg == hwnd:
+        return True
+
+    me = kernel32.GetCurrentThreadId()
+    fg_thread = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    target_thread = user32.GetWindowThreadProcessId(hwnd, None)
+    attached = [t for t in {fg_thread, target_thread} if t and t != me]
+    for t in attached:
+        user32.AttachThreadInput(me, t, True)
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        user32.SetFocus(hwnd)
+    finally:
+        for t in attached:
+            user32.AttachThreadInput(me, t, False)
+
+    time.sleep(0.12)
+    if user32.GetForegroundWindow() != hwnd:
+        user32.keybd_event(0x12, 0, 0, 0)
+        user32.keybd_event(0x12, 0, 2, 0)
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.12)
+    return user32.GetForegroundWindow() == hwnd
+
+
+def find_window_by_app(app: str) -> Optional[int]:
+    """Find top-level visible HWND matching app process name or window title."""
+    if sys.platform != "win32":
+        return None
+    want = (app or "").lower().strip().removesuffix(".exe")
+    if not want or want in {"active", "current", "this"}:
+        import ctypes
+        return ctypes.windll.user32.GetForegroundWindow() or None
+
+    import ctypes
+    import ctypes.wintypes as w
+    import psutil
+
+    user32 = ctypes.windll.user32
+    cached = _HWND_CACHE.get(want)
+    if cached and user32.IsWindow(cached) and user32.IsWindowVisible(cached):
+        return cached
+
+    alias = _APP_EXE_ALIASES.get(want, want)
+    fg = user32.GetForegroundWindow()
+    exes: Dict[int, str] = {}
+    best: List[int] = []
+
+    @ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+    def _each(hwnd: int, _lp: int) -> bool:
+        n = user32.GetWindowTextLengthW(hwnd)
+        if not n or not user32.IsWindowVisible(hwnd):
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, buf, n + 1)
+        pid = w.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value not in exes:
+            try:
+                exes[pid.value] = psutil.Process(pid.value).name().lower().removesuffix(".exe")
+            except psutil.Error:
+                exes[pid.value] = ""
+        exe = exes[pid.value]
+        if exe == alias or (alias and alias in exe) or want in buf.value.lower():
+            if not best or hwnd == fg:
+                best[:] = [hwnd]
+        return True
+
+    user32.EnumWindows(_each, 0)
+    if best:
+        _HWND_CACHE[want] = best[0]
+        return best[0]
+    return None
+
+
+def find_control_by_name(name: str, app: str = "", max_items: int = 120) -> Optional[Dict[str, Any]]:
+    """Focus optional *app* window and find the best matching UIA control by visible name."""
+    target = (name or "").strip().lower()
+    if not target:
+        return None
+    if app:
+        hwnd = find_window_by_app(app)
+        if hwnd:
+            focus_window_handle(hwnd)
+    ctrls = list_foreground_controls(max_items=max_items, include_text=True).get("controls", [])
+    exact = None
+    partial = None
+    for el in ctrls:
+        label = str(el.get("name") or "").strip().lower()
+        if not label:
+            continue
+        if label == target:
+            exact = el
+            break
+        if partial is None and target in label:
+            partial = el
+    return exact or partial
+
+
+def win32_click_at(x: int, y: int, *, double: bool = False, right: bool = False) -> None:
+    """Move cursor to (x, y) and synthesize real mouse click(s) via Win32."""
+    if sys.platform != "win32":
+        raise RuntimeError("win32_click_at is Windows-only")
+    import ctypes
+    import time
+
+    user32 = ctypes.windll.user32
+    down, up = (0x0008, 0x0010) if right else (0x0002, 0x0004)
+    user32.SetCursorPos(int(x), int(y))
+    time.sleep(0.05)
+    for _ in range(2 if double else 1):
+        user32.mouse_event(down, 0, 0, 0, 0)
+        user32.mouse_event(up, 0, 0, 0, 0)
+        time.sleep(0.05)
+
+
+def win32_type_unicode(text: str) -> None:
+    """Type Unicode text using Win32 SendInput KEYEVENTF_UNICODE (never touches clipboard)."""
+    if sys.platform != "win32":
+        raise RuntimeError("win32_type_unicode is Windows-only")
+    import ctypes
+    import ctypes.wintypes as w
+    import time
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", w.WORD),
+            ("wScan", w.WORD),
+            ("dwFlags", w.DWORD),
+            ("time", w.DWORD),
+            ("dwExtraInfo", ctypes.POINTER(w.ULONG)),
+        ]
+
+    class _U(ctypes.Union):
+        _fields_ = [("ki", KEYBDINPUT), ("pad", ctypes.c_byte * 32)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", w.DWORD), ("u", _U)]
+
+    user32 = ctypes.windll.user32
+    for ch in text:
+        if ch == "\n":
+            user32.keybd_event(0x0D, 0, 0, 0)
+            user32.keybd_event(0x0D, 0, 2, 0)
+            continue
+        for flags in (0x0004, 0x0004 | 0x0002):
+            inp = INPUT(type=1, u=_U(ki=KEYBDINPUT(0, ord(ch), flags, 0, None)))
+            user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+        time.sleep(0.004)

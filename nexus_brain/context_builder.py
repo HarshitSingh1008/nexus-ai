@@ -126,6 +126,24 @@ class ContextBuilder:
                 self._truncate(summary, CONTEXT_TOKEN_BUDGETS["summary"])
             ])
 
+        # 5. Add remembered profile facts & adaptive playbook lessons (OpenUltron merge)
+        try:
+            from nexus_memory.user_profile import get_user_profile
+
+            facts = get_user_profile().recall(limit=12)
+            if facts:
+                prompt_parts.append("\n--- USER FACTS ---\n" + "\n".join(f"- {f}" for f in facts))
+        except Exception:
+            pass
+        try:
+            from nexus_brain.skill_discovery import AdaptivePlaybook
+
+            lessons = AdaptivePlaybook().top_lessons(limit=4)
+            if lessons:
+                prompt_parts.append("\n--- LEARNED PLAYBOOK HINTS ---\n" + "\n".join(f"- {l}" for l in lessons))
+        except Exception:
+            pass
+
         # Join and ensure total fits in context window
         full_prompt = "\n".join(prompt_parts)
         return self._truncate(full_prompt, self.total_context_budget - 1000)  # Reserve 1000 for user input + response

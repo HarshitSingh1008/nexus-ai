@@ -49,6 +49,67 @@ def _find_fallback_browser_exe(headless: bool) -> Optional[str]:
     return None
 
 
+def _format_axtree(node: Dict[str, Any], depth: int = 0, max_depth: int = 10) -> str:
+    """Format Playwright accessibility tree node into compact indented text (OpenUltron browser_axtree)."""
+    if not node or depth >= max_depth:
+        return ""
+    indent = "  " * depth
+    role = node.get("role", "unknown")
+    name = node.get("name", "")
+    value = node.get("value", "")
+    parts = [f"{indent}[{role}]"]
+    if name:
+        parts.append(f' "{name}"')
+    if value:
+        parts.append(f" value={value}")
+    lines = ["".join(parts)]
+    for child in node.get("children", []) or []:
+        ct = _format_axtree(child, depth + 1, max_depth)
+        if ct:
+            lines.append(ct)
+    return "\n".join(lines)
+
+
+def _locate_semantic(page, selector_or_text: str):
+    """Locate a clickable button/link/menuitem/tab/text semantically (OpenUltron browser_control)."""
+    import re as _re
+
+    pat = _re.compile(_re.escape(selector_or_text), _re.I)
+    for loc in (
+        page.get_by_role("button", name=pat),
+        page.get_by_role("link", name=pat),
+        page.get_by_role("menuitem", name=pat),
+        page.get_by_role("tab", name=pat),
+        page.get_by_text(pat),
+    ):
+        try:
+            if loc.count():
+                return loc.first
+        except Exception:
+            pass
+    return None
+
+
+def _locate_input_semantic(page, field: str):
+    """Locate an input field semantically by label/placeholder/role (OpenUltron browser_control)."""
+    import re as _re
+
+    pat = _re.compile(_re.escape(field), _re.I)
+    for loc in (
+        page.get_by_label(pat),
+        page.get_by_placeholder(pat),
+        page.get_by_role("textbox", name=pat),
+        page.get_by_role("searchbox", name=pat),
+        page.get_by_role("combobox", name=pat),
+    ):
+        try:
+            if loc.count():
+                return loc.first
+        except Exception:
+            pass
+    return None
+
+
 class _BrowserSession:
     """Persistent Playwright browser session pinned to a single dedicated worker thread."""
 
@@ -61,14 +122,16 @@ class _BrowserSession:
         self._page = None
         self._headless: Optional[bool] = None
         self._use_opera_gx: Optional[bool] = None
+        self._persistent: Optional[bool] = None
 
     def run(self, fn):
         """Execute fn on the dedicated Playwright thread."""
         with self._lock:
             return self._executor.submit(fn).result()
 
-    def ensure_page(self, headless: bool = True, use_opera_gx: bool = False):
+    def ensure_page(self, headless: bool = True, use_opera_gx: bool = False, persistent: bool = False):
         from playwright.sync_api import sync_playwright
+        from nexus_config.settings import APP_ROOT
 
         # Relaunch if browser mode changed or page/browser was closed
         if self._page is not None:
@@ -77,6 +140,7 @@ class _BrowserSession:
                     not self._page.is_closed()
                     and self._headless == headless
                     and self._use_opera_gx == use_opera_gx
+                    and self._persistent == persistent
                 ):
                     return self._page
             except Exception:
@@ -97,35 +161,69 @@ class _BrowserSession:
                 "--disable-blink-features=AutomationControlled",
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
+                "--hide-crash-restore-bubble",
             ]
-            try:
-                self._browser = self._pw.chromium.launch(
-                    headless=headless,
-                    executable_path=executable_path,
-                    args=launch_args,
-                )
-            except Exception as launch_err:
-                if executable_path is None:
+            if persistent:
+                profile_dir = APP_ROOT / "browser_profile"
+                profile_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    self._context = self._pw.chromium.launch_persistent_context(
+                        str(profile_dir),
+                        headless=headless,
+                        executable_path=executable_path,
+                        args=launch_args,
+                        viewport={"width": 1280, "height": 720},
+                    )
+                except Exception as launch_err:
                     fallback_exe = _find_fallback_browser_exe(headless=headless)
                     if fallback_exe:
-                        logger.info("Using fallback browser executable: %s", fallback_exe)
-                        self._browser = self._pw.chromium.launch(
+                        self._context = self._pw.chromium.launch_persistent_context(
+                            str(profile_dir),
                             headless=headless,
                             executable_path=fallback_exe,
                             args=launch_args,
+                            viewport={"width": 1280, "height": 720},
                         )
                     else:
                         raise launch_err
-                else:
-                    raise launch_err
+                for extra in self._context.pages[1:]:
+                    try:
+                        extra.close()
+                    except Exception:
+                        pass
+                self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+            else:
+                try:
+                    self._browser = self._pw.chromium.launch(
+                        headless=headless,
+                        executable_path=executable_path,
+                        args=launch_args,
+                    )
+                except Exception as launch_err:
+                    if executable_path is None:
+                        fallback_exe = _find_fallback_browser_exe(headless=headless)
+                        if fallback_exe:
+                            logger.info("Using fallback browser executable: %s", fallback_exe)
+                            self._browser = self._pw.chromium.launch(
+                                headless=headless,
+                                executable_path=fallback_exe,
+                                args=launch_args,
+                            )
+                        else:
+                            raise launch_err
+                    else:
+                        raise launch_err
 
-            self._context = self._browser.new_context(
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                viewport={"width": 1280, "height": 720},
-            )
-            self._page = self._context.new_page()
+                self._context = self._browser.new_context(
+                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    viewport={"width": 1280, "height": 720},
+                )
+                self._page = self._context.new_page()
+
+            self._context.on("page", lambda p: setattr(self, "_page", p))
             self._headless = headless
             self._use_opera_gx = use_opera_gx
+            self._persistent = persistent
             return self._page
         except Exception:
             self.close()
@@ -149,6 +247,7 @@ class _BrowserSession:
         self._page = None
         self._headless = None
         self._use_opera_gx = None
+        self._persistent = None
 
 
 _SESSION = _BrowserSession()
@@ -215,26 +314,31 @@ def browser_ghost(
     headless: bool = True,
     wait_seconds: float = 1.0,
     use_opera_gx: bool = False,
+    persistent: Optional[bool] = None,
+    files: Optional[List[str]] = None,
+    max_depth: int = 10,
 ) -> str:
     """
-    Control a persistent browser session to navigate, inspect forms, fill forms, click, and extract web content.
+    Control a persistent browser session to navigate, inspect forms/AXTree, upload files, fill forms, click, and extract web content.
     
     Use this tool when: The user needs to interact with a web page, fill out web forms,
-    click buttons, run JavaScript, or extract content across multiple steps.
-    The session stays open across calls until action="close".
+    upload files, click buttons, inspect the Accessibility Tree, run JavaScript, or reuse saved logins.
     
     Args:
-        action: One of: "open", "navigate", "inspect", "fill_form", "click", "type",
-                "select", "check", "press_key", "extract", "screenshot", "execute_js",
-                "get_html", "wait", "close"
+        action: One of: "open", "navigate", "inspect", "axtree", "fill_form", "click",
+                "type", "select", "check", "press_key", "upload_files", "extract",
+                "screenshot", "execute_js", "get_html", "wait", "close"
         url: Target URL (required for "open" / "navigate" actions).
-        selector: CSS selector for element targeting.
+        selector: CSS selector OR visible text/label fallback for element targeting.
         text: Text to type, option value for "select", key name for "press_key", or JSON dict for "fill_form".
         javascript: JavaScript code to execute (for "execute_js" action).
-        fields: Dict mapping CSS selectors to values for "fill_form" action.
+        fields: Dict mapping CSS selectors or field labels to values for "fill_form" action.
         headless: Run browser in headless mode (defaults to False for "open").
         wait_seconds: Seconds to wait after action before returning.
         use_opera_gx: If True, launches Opera GX browser (requires headed mode).
+        persistent: Keep persistent browser profile across sessions (defaults True for "open").
+        files: List of file paths for "upload_files".
+        max_depth: Max depth for "axtree" snapshot (default 10).
     
     Returns:
         JSON string with keys:
@@ -257,13 +361,18 @@ def browser_ghost(
             _SESSION.run(lambda: _SESSION.close())
             return json.dumps({"success": True, "result": "Browser closed", "error": None})
 
-        # "open" defaults to visible browser unless caller explicitly passed headless
+        # "open" defaults to visible persistent browser unless caller explicitly passed headless/persistent
         effective_headless = False if (act == "open" and headless is True and not use_opera_gx) else headless
         if use_opera_gx:
             effective_headless = False
+        effective_persistent = (act == "open") if persistent is None else bool(persistent)
 
         def _exec_on_browser_thread():
-            page = _SESSION.ensure_page(headless=effective_headless, use_opera_gx=use_opera_gx)
+            page = _SESSION.ensure_page(
+                headless=effective_headless,
+                use_opera_gx=use_opera_gx,
+                persistent=effective_persistent,
+            )
             result: Any = None
 
             if act in ("navigate", "open"):
@@ -274,6 +383,11 @@ def browser_ghost(
                     page.wait_for_load_state("networkidle", timeout=1500)
                 except Exception:
                     pass
+                if act == "open":
+                    try:
+                        page.bring_to_front()
+                    except Exception:
+                        pass
                 if wait_seconds:
                     page.wait_for_timeout(int(wait_seconds * 1000))
                 result = {"title": page.title(), "url": page.url}
@@ -281,7 +395,35 @@ def browser_ghost(
             elif act == "inspect":
                 result = page.evaluate(_INSPECT_JS)
 
+            elif act == "axtree":
+                snapshot = None
+                try:
+                    if hasattr(page, "accessibility"):
+                        snapshot = page.accessibility.snapshot()
+                except Exception:
+                    snapshot = None
+                if snapshot:
+                    result = _format_axtree(snapshot, max_depth=max(1, min(int(max_depth or 10), 20)))
+                else:
+                    # Fallback to Playwright AriaSnapshot or DOM role summary
+                    try:
+                        result = page.locator("body").aria_snapshot()
+                    except Exception:
+                        result = page.evaluate(_INSPECT_JS)
+
+            elif act == "upload_files":
+                paths = list(files or ([] if not text else [text]))
+                if not paths:
+                    return json.dumps({"success": False, "result": None, "error": "files list or file path required"})
+                existing = [p for p in paths if os.path.exists(p)]
+                if not existing:
+                    return json.dumps({"success": False, "result": None, "error": "None of the specified upload files exist on disk"})
+                loc = page.locator(selector or 'input[type="file"]').first
+                loc.set_input_files(existing, timeout=BROWSER_TIMEOUT)
+                result = {"uploaded": len(existing), "files": existing[:10]}
+
             elif act == "fill_form":
+                import re as _re
                 field_map = fields
                 if field_map is None and text:
                     field_map = json.loads(text)
@@ -289,9 +431,18 @@ def browser_ghost(
                     return json.dumps({"success": False, "result": None, "error": "fields dict required for fill_form action"})
                 filled = []
                 for sel, val in field_map.items():
+                    if _re.search(r"pass(word|code)|\bpin\b|otp|cvv|card", str(sel), _re.I):
+                        continue
                     el = page.locator(sel).first
+                    try:
+                        if el.count() == 0:
+                            el = _locate_input_semantic(page, sel) or el
+                    except Exception:
+                        el = _locate_input_semantic(page, sel) or el
                     tag = el.evaluate("e => e.tagName.toLowerCase()")
                     etype = (el.get_attribute("type") or "").lower()
+                    if etype == "password":
+                        continue
                     if tag == "select":
                         el.select_option(str(val), timeout=BROWSER_TIMEOUT)
                     elif etype in ("checkbox", "radio"):
@@ -307,21 +458,49 @@ def browser_ghost(
                 result = {"filled": filled, "url": page.url}
 
             elif act == "click":
-                if not selector:
-                    return json.dumps({"success": False, "result": None, "error": "Selector required for click action"})
-                page.locator(selector).first.click(timeout=BROWSER_TIMEOUT, no_wait_after=True)
+                target_sel = selector or text
+                if not target_sel:
+                    return json.dumps({"success": False, "result": None, "error": "Selector or visible text required for click action"})
+                loc = None
+                try:
+                    css_loc = page.locator(target_sel)
+                    if css_loc.count() > 0:
+                        loc = css_loc.first
+                except Exception:
+                    loc = None
+                if loc is None:
+                    loc = _locate_semantic(page, target_sel)
+                if loc is None:
+                    return json.dumps({"success": False, "result": None, "error": f"Could not find element '{target_sel}' on page"})
+                loc.click(timeout=BROWSER_TIMEOUT, no_wait_after=True)
                 try:
                     page.wait_for_load_state("domcontentloaded", timeout=2000)
                 except Exception:
                     pass
                 if wait_seconds:
                     page.wait_for_timeout(int(wait_seconds * 1000))
-                result = {"clicked": selector, "url": page.url, "title": page.title()}
+                result = {"clicked": target_sel, "url": page.url, "title": page.title()}
 
             elif act == "type":
+                import re as _re
                 if not selector or text is None:
                     return json.dumps({"success": False, "result": None, "error": "Both selector and text required for type action"})
-                page.fill(selector, text, timeout=BROWSER_TIMEOUT)
+                if _re.search(r"pass(word|code)|\bpin\b|otp|cvv|card", selector, _re.I):
+                    return json.dumps({"success": False, "result": None, "error": "Refused: cannot auto-fill password/PIN/OTP/card fields."})
+                loc = None
+                try:
+                    css_loc = page.locator(selector)
+                    if css_loc.count() > 0:
+                        loc = css_loc.first
+                except Exception:
+                    loc = None
+                if loc is None:
+                    loc = _locate_input_semantic(page, selector)
+                if loc is None:
+                    return json.dumps({"success": False, "result": None, "error": f"Could not find field '{selector}'"})
+                if (loc.get_attribute("type") or "").lower() == "password":
+                    return json.dumps({"success": False, "result": None, "error": "Refused: password input detected."})
+                loc.fill(text, timeout=BROWSER_TIMEOUT)
                 if wait_seconds:
                     page.wait_for_timeout(int(wait_seconds * 1000))
                 result = {"typed": text, "into": selector}
@@ -391,7 +570,7 @@ def browser_ghost(
             else:
                 return json.dumps({
                     "success": False, "result": None,
-                    "error": f"Unknown action: '{action}'. Valid: open, navigate, inspect, fill_form, click, type, select, check, press_key, extract, screenshot, execute_js, get_html, wait, close"
+                    "error": f"Unknown action: '{action}'. Valid: open, navigate, inspect, axtree, fill_form, click, type, select, check, press_key, upload_files, extract, screenshot, execute_js, get_html, wait, close"
                 })
 
             return json.dumps({

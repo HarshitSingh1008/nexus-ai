@@ -385,6 +385,17 @@ def main():
     except Exception as e:
         logger.warning("Task scheduler initialization failed: %s", e)
 
+    # ─── Step 11d: Start Privacy-Safe Foreground App Tracker ────────────────
+    app_tracker = None
+    if not getattr(args, "health_only", False) and not getattr(args, "selftest", False):
+        try:
+            from nexus_brain.app_tracker import get_app_tracker
+
+            app_tracker = get_app_tracker()
+            app_tracker.start()
+        except Exception as e:
+            logger.debug("App tracker skipped: %s", e)
+
     # ─── Shutdown handler ───
     def _shutdown() -> None:
         """Clean up overlay and background services on exit."""
@@ -394,6 +405,8 @@ def main():
             from nexus_overlay.websocket_server import get_ws_server
             from nexus_overlay.audio_tap import get_audio_tap_manager
 
+            if app_tracker is not None:
+                app_tracker.stop()
             get_task_scheduler().stop()
             get_mcp_manager().close_all()
             ws = get_ws_server()

@@ -24,14 +24,14 @@ def window_manager(
     height: Optional[int] = None,
 ) -> str:
     """
-    Manage desktop application windows: list, focus, resize, minimize, close.
+    Manage desktop application windows: list, focus, resize, minimize, close, snap.
     
     Use this tool when: The user needs to find a window, switch to an application,
-    resize or move a window, minimize or restore windows.
+    resize or move a window, minimize, snap left/right, or restore windows.
     
     Args:
         action: One of: "list", "focus", "move", "resize", "minimize",
-                "restore", "maximize", "close", "exists"
+                "restore", "maximize", "snap_left", "snap_right", "close", "exists"
         window_title: Title (or substring) of the target window.
         x: X position for window (for "move" action).
         y: Y position for window (for "move" action).
@@ -129,20 +129,63 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                 "metadata": {"count": len(windows), "platform": "Windows"}
             })
         
-        elif action in ("focus", "move", "resize", "minimize", "restore", "maximize", "close", "exists"):
+        elif action in ("focus", "move", "resize", "minimize", "restore", "maximize", "snap_left", "snap_right", "close", "exists"):
+            if action in ("snap_left", "snap_right") and not window_title:
+                import ctypes
+                user32 = ctypes.windll.user32
+                vk_dir = 0x25 if action == "snap_left" else 0x27
+                user32.keybd_event(0x5B, 0, 0, 0)
+                user32.keybd_event(vk_dir, 0, 0, 0)
+                user32.keybd_event(vk_dir, 0, 2, 0)
+                user32.keybd_event(0x5B, 0, 2, 0)
+                return json.dumps({"success": True, "result": f"Snapped active window ({action})", "error": None})
             if not window_title:
                 return json.dumps({"success": False, "result": None, "error": "window_title required for this action"})
             
             win = _find_window(window_title)
+            hwnd_direct = None
             if not win:
+                try:
+                    from nexus_tools.screen_probe import find_window_by_app
+                    hwnd_direct = find_window_by_app(window_title)
+                except Exception:
+                    hwnd_direct = None
+            if not win and not hwnd_direct:
                 return json.dumps({"success": False, "result": None, "error": f"No window found matching: '{window_title}'"})
             
             if action == "exists":
                 return json.dumps({"success": True, "result": True, "error": None})
             
             elif action == "focus":
-                win.activate()
-                return json.dumps({"success": True, "result": f"Focused: {win.title}", "error": None})
+                hwnd = getattr(win, "_hWnd", None) or hwnd_direct
+                focused = False
+                if hwnd:
+                    try:
+                        from nexus_tools.screen_probe import focus_window_handle
+                        focused = focus_window_handle(int(hwnd))
+                    except Exception:
+                        focused = False
+                if not focused and win is not None:
+                    win.activate()
+                title = getattr(win, "title", None) or window_title
+                return json.dumps({"success": True, "result": f"Focused: {title}", "error": None})
+
+            elif action in ("snap_left", "snap_right"):
+                hwnd = getattr(win, "_hWnd", None) or hwnd_direct
+                if hwnd:
+                    try:
+                        from nexus_tools.screen_probe import focus_window_handle
+                        focus_window_handle(int(hwnd))
+                    except Exception:
+                        pass
+                import ctypes
+                user32 = ctypes.windll.user32
+                vk_dir = 0x25 if action == "snap_left" else 0x27
+                user32.keybd_event(0x5B, 0, 0, 0)
+                user32.keybd_event(vk_dir, 0, 0, 0)
+                user32.keybd_event(vk_dir, 0, 2, 0)
+                user32.keybd_event(0x5B, 0, 2, 0)
+                return json.dumps({"success": True, "result": f"Snapped {getattr(win, 'title', window_title)} ({action})", "error": None})
             
             elif action == "move":
                 if x is None or y is None:

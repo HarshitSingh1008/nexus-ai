@@ -15,6 +15,37 @@ from typing import Optional, List, Dict, Any
 
 logger = logging.getLogger("nexus.tool.process_manager")
 
+# Protected OS and NEXUS runtime processes (from OpenUltron pc_control.py)
+_PROTECTED_PROCESSES = frozenset({
+    "system",
+    "registry",
+    "smss",
+    "csrss",
+    "wininit",
+    "winlogon",
+    "services",
+    "lsass",
+    "svchost",
+    "dwm",
+    "explorer",
+    "fontdrvhost",
+    "sihost",
+    "ctfmon",
+    "conhost",
+    "audiodg",
+    "memory compression",
+    "python",
+    "pythonw",
+    "node",
+    "uv",
+    "ollama",
+    "ollama app",
+    "llama-server",
+    "nexus",
+    "nexusai",
+    "msmpeng",
+})
+
 
 def process_manager(
     action: str,
@@ -135,13 +166,28 @@ def process_manager(
         
         elif action == "kill":
             target_pids = []
-            
+            try:
+                from nexus_brain.app_tracker import FRIENDLY_APP_NAMES
+            except Exception:
+                FRIENDLY_APP_NAMES = {}
+
             if pid is not None:
                 target_pids = [pid]
             elif name:
+                want = name.lower().strip().removesuffix(".exe")
+                exe_aliases = {k for k, v in FRIENDLY_APP_NAMES.items() if want in v.lower() or want == k}
+                exe_aliases.add(want)
+                if any(a in _PROTECTED_PROCESSES for a in exe_aliases):
+                    return json.dumps({
+                        "success": False, "result": None,
+                        "error": f"Refused: '{name}' is a protected Windows or runtime process.",
+                    })
                 for proc in psutil.process_iter(["pid", "name"]):
                     try:
-                        if name.lower() in (proc.info.get("name") or "").lower():
+                        pname = (proc.info.get("name") or "").lower().removesuffix(".exe")
+                        if pname in _PROTECTED_PROCESSES:
+                            continue
+                        if pname in exe_aliases or (len(want) >= 4 and want in pname):
                             target_pids.append(proc.info["pid"])
                     except (psutil.NoSuchProcess, psutil.AccessDenied):
                         continue
@@ -149,12 +195,16 @@ def process_manager(
                 return json.dumps({"success": False, "result": None, "error": "Either pid or name required"})
             
             if not target_pids:
-                return json.dumps({"success": False, "result": None, "error": "No matching processes found"})
+                return json.dumps({"success": False, "result": None, "error": "No matching non-protected processes found"})
             
             results = []
             for target_pid in target_pids:
                 try:
                     proc = psutil.Process(target_pid)
+                    pname = proc.name().lower().removesuffix(".exe")
+                    if pname in _PROTECTED_PROCESSES or target_pid == os.getpid():
+                        results.append({"pid": target_pid, "success": False, "error": f"Protected process '{pname}'"})
+                        continue
                     if signal_type == "kill":
                         proc.kill()
                     elif signal_type == "interrupt":

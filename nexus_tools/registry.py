@@ -343,11 +343,15 @@ class ToolRegistry(ServiceBase):
             
             duration_ms = (time.perf_counter() - start) * 1000
             
-            # Redact leaked API keys / tokens from tool output before returning
+            # Redact leaked API keys / tokens / OTPs / cards from tool output before returning
             if isinstance(result, str):
-                from nexus_tools.security_guard import redact_secrets
+                from nexus_tools.security_guard import log_action, redact_secrets
 
                 result = redact_secrets(result)
+                try:
+                    log_action("registry", tool_name, tool_input, result)
+                except Exception:
+                    pass
 
             # Audit success
             self._audit_logger.log(
@@ -734,7 +738,7 @@ class ToolRegistry(ServiceBase):
                 
                 # Find @tool-decorated functions
                 tools_found = 0
-                _non_tool_helpers = {"tool", "validate_tool_schema", "check_ssrf"}
+                _non_tool_helpers = {"tool", "validate_tool_schema", "check_ssrf", "is_host_in_scope"}
                 for attr_name in dir(module):
                     # Skip the @tool decorator and internal module helper functions
                     if attr_name in _non_tool_helpers:

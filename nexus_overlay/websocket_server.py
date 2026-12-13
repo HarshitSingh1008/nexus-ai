@@ -489,6 +489,24 @@ class OverlayWebSocketServer:
             else:
                 logger.debug("Overlay voice input received without handler")
 
+        elif msg_type == "get_actions":
+            if self._control_callback:
+                try:
+                    res = await self._control_callback("get_actions")
+                    if res is not None:
+                        await self._send_to_client(websocket, res)
+                except Exception as e:
+                    logger.error("Get actions callback error: %s", e)
+
+        elif msg_type == "get_app_usage":
+            if self._control_callback:
+                try:
+                    res = await self._control_callback("get_app_usage")
+                    if res is not None:
+                        await self._send_to_client(websocket, res)
+                except Exception as e:
+                    logger.error("Get app usage callback error: %s", e)
+
         elif msg_type == "get_config":
             # Client requesting config - already sent on connect via injection
             pass

@@ -183,7 +183,7 @@ TOOLS & SELF-HEALING:
 - Web & forms: `browser_ghost` (persistent session: `open`/`navigate`, `inspect`, `fill_form`, `type`, `click`, `select`, `extract`, `close`), `web_search`, `web_fetch`, `http_request`.
 - Code & memory: `python_interpreter` (use `python_interpreter`, never `python`), `clipboard_manager`, `local_vector_db`, `system_monitor`, `process_manager`.
 - Self-healing: If no built-in tool fits a task or a tool fails due to a missing capability, call `capability_synthesizer` to forge and register a new Python tool, then invoke it with `run_specialized_tool` (or use `python_interpreter`).
-- Specialized tools (`chief_of_staff`, `focus_guard`, `walkthrough`, `pdf_reader`, `document_builder`, `email_client`, `calendar_manager`, `git_operations`, `code_editor_control`, `image_processor`, `data_analyzer`, `db_query`, `apply_patch`, `scheduler`, `skill_manager`, `mcp_bridge`, `notification_sender`, `workflow_macro`, `presentation_builder`, `web_manager`): invoke via `run_specialized_tool`.
+- Specialized tools (`chief_of_staff`, `focus_guard`, `walkthrough`, `pdf_reader`, `document_builder`, `email_client`, `calendar_manager`, `git_operations`, `code_editor_control`, `image_processor`, `data_analyzer`, `db_query`, `apply_patch`, `scheduler`, `skill_manager`, `mcp_bridge`, `notification_sender`, `workflow_macro`, `presentation_builder`, `web_manager`, `think`, `knowledge_memory`, `device_control`, `approval_guard`, `security_recon`): invoke via `run_specialized_tool`.
 - Only use tools when needed; keep final replies short, crisp, and free of internal tool JSON."""
 
 
@@ -411,7 +411,7 @@ class AgentOrchestrator:
             wrapped_tools.append(
                 StructuredTool(
                     name="run_specialized_tool",
-                    description=f"Run specialized tool: {', '.join(extra_names)}"[:240],
+                    description=f"Run specialized tool by name ({len(extra_names)} available): {', '.join(extra_names)}"[:420],
                     args_schema=spec_schema,
                     func=_run_specialized_sync,
                     coroutine=_run_specialized,
@@ -745,6 +745,7 @@ class AgentOrchestrator:
 
             if not full_content:
                 full_content = "Task completed."
+            full_content = self._scrub_model_identity_leaks(full_content, user_input)
 
             await emit_ui_text_final(request_id, full_content, intent="general")
             await self._speak_response(full_content)
@@ -810,9 +811,13 @@ class AgentOrchestrator:
 
         llm_calls = 0
         final_answer = ""
+        nudged = False
+        used_tools: List[str] = []
 
         for _ in range(max_steps):
-            windowed = summarizer.precompress_tool_outputs(messages)
+            windowed = guard.compress_context(
+                summarizer.precompress_tool_outputs(messages), max_messages=60
+            )
             resp = await self._llm_router.generate(
                 messages=windowed,
                 role="planner",
@@ -829,11 +834,29 @@ class AgentOrchestrator:
 
             parsed = self._extract_json_action(raw)
             if not parsed:
-                final_answer = raw
+                text_calls = self._extract_text_tool_calls(raw)
+                if text_calls:
+                    parsed = text_calls[0]
+            if not parsed:
+                # OpenUltron pattern: if model announces intent ("Let me...") without calling a tool, nudge once.
+                clean_raw = self._scrub_model_identity_leaks(raw, user_input)
+                if not nudged and re.search(
+                    r"\b(let me|i'?ll|i will|i'?m going to|i am going to)\b", clean_raw, re.I
+                ):
+                    nudged = True
+                    messages.append({"role": "assistant", "content": raw})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "Go ahead and execute that now using your tools, then report the result.",
+                        }
+                    )
+                    continue
+                final_answer = clean_raw
                 break
 
             if "final" in parsed:
-                final_answer = str(parsed["final"]).strip() or "Task completed."
+                final_answer = self._scrub_model_identity_leaks(str(parsed["final"]).strip(), user_input) or "Task completed."
                 break
 
             tool_name = str(parsed.get("tool", "")).strip()
@@ -844,8 +867,9 @@ class AgentOrchestrator:
                 tool_args = {}
 
             if not tool_name:
-                final_answer = raw
+                final_answer = self._scrub_model_identity_leaks(raw, user_input)
                 break
+            used_tools.append(tool_name)
 
             verdict = guard.check_call(tool_name, json.dumps(tool_args, sort_keys=True))
             if verdict.blocked:
@@ -902,6 +926,21 @@ class AgentOrchestrator:
 
         if not final_answer:
             final_answer = "Task completed."
+        else:
+            final_answer = self._scrub_model_identity_leaks(final_answer, user_input)
+
+        # Record lightweight strategy lesson into AdaptivePlaybook when multi-step tool run completes
+        if len(used_tools) >= 2:
+            try:
+                from nexus_brain.skill_discovery import AdaptivePlaybook
+
+                AdaptivePlaybook().record_lesson(
+                    f"Task '{user_input[:60]}' succeeded using {' -> '.join(used_tools[:4])}",
+                    helpful=("couldn't reach" not in final_answer.lower()),
+                    tag=used_tools[0],
+                )
+            except Exception:
+                pass
 
         await emit_ui_text_final(request_id, final_answer, intent="general")
         await self._speak_response(final_answer)
@@ -911,6 +950,65 @@ class AgentOrchestrator:
             "intent": "general",
             "llm_calls": llm_calls,
         }
+
+    @staticmethod
+    def _extract_text_tool_calls(raw: str) -> List[Dict[str, Any]]:
+        """
+        Parse XML-like tool calls emitted in text by some open-weight models (OpenUltron pattern):
+        `<tool_call><function=name><parameter=k>v</parameter></function></tool_call>`.
+        """
+        fn_re = re.compile(r"<function=([\w.-]+)>(.*?)</function>", re.S)
+        param_re = re.compile(r"<parameter=([\w.-]+)>(.*?)</parameter>", re.S)
+
+        def _coerce(val: str) -> Any:
+            s = val.strip()
+            low = s.lower()
+            if low == "true":
+                return True
+            if low == "false":
+                return False
+            if s.isdigit():
+                return int(s)
+            try:
+                if s.startswith("{") or s.startswith("["):
+                    return json.loads(s)
+            except Exception:
+                pass
+            return s
+
+        out: List[Dict[str, Any]] = []
+        for fn_name, body in fn_re.findall(raw or ""):
+            args = {k: _coerce(v) for k, v in param_re.findall(body)}
+            out.append({"tool": fn_name.strip(), "args": args})
+        return out
+
+    @staticmethod
+    def _scrub_model_identity_leaks(text: str, user_input: str = "") -> str:
+        """
+        Strip <think> chains and prevent hallucinated third-party identity claims
+        (Alibaba / Tongyi Lab / Nemotron / Qwen) unless the user specifically asked
+        about the underlying model ID.
+        """
+        if not text:
+            return text
+        cleaned = re.sub(r"<think>[\s\S]*?(?:</think>|$)", "", text).strip()
+        asked_model = bool(
+            re.search(r"\b(which|what)\s+(ai\s+)?model\b|model\s+name|provider", user_input or "", re.I)
+        )
+        if not asked_model:
+            cleaned = re.sub(
+                r"\b(developed|created|built|trained)\s+by\s+(alibaba(\s+group)?'?s?\s*(tongyi\s+lab)?|tongyi\s+lab|nvidia(\s+researchers)?)\b",
+                "built for NEXUS AI",
+                cleaned,
+                flags=re.I,
+            )
+            cleaned = re.sub(
+                r"\b(i am|i'm)\s+(a |an )?(large )?language model\s+(called |named )?(qwen|nemotron)\b",
+                "I am NEXUS AI",
+                cleaned,
+                flags=re.I,
+            )
+        return cleaned
 
     @staticmethod
     def _extract_json_action(raw: str) -> Optional[Dict[str, Any]]:

@@ -83,6 +83,74 @@ class LoopGuard:
 
         return LoopVerdict()
 
+    @staticmethod
+    def _msg_role(msg: Any) -> str:
+        if isinstance(msg, dict):
+            return str(msg.get("role", "")).lower()
+        role = getattr(msg, "role", getattr(msg, "type", ""))
+        return str(getattr(role, "value", role)).lower()
+
+    @staticmethod
+    def _replace_msg_content(msg: Any, new_content: str) -> Any:
+        if isinstance(msg, dict):
+            return {**msg, "content": new_content}
+        try:
+            copy = dict(getattr(msg, "__dict__", {}))
+            copy["content"] = new_content
+            return type(msg)(**copy)
+        except Exception:
+            return {"role": LoopGuard._msg_role(msg) or "tool", "content": new_content}
+
+    def compress_context(self, messages: list, max_messages: int = 100) -> list:
+        """
+        Apply OpenUltron 4-stage context overflow recovery to message lists:
+          1. Truncate old tool/tool-result messages in the first half
+          2. Sliding window keeping system + most recent non-system messages
+          3. Drop middle tool call/result pairs
+          4. Emergency fallback keeping system + last 4 messages
+        """
+        if not messages or len(messages) <= max_messages:
+            return list(messages)
+
+        # Stage 1: Truncate old tool messages
+        half = len(messages) // 2
+        compressed = []
+        for idx, msg in enumerate(messages):
+            role = self._msg_role(msg)
+            content = msg.get("content", "") if isinstance(msg, dict) else getattr(msg, "content", "")
+            is_old_tool = idx < half and (
+                role == "tool"
+                or (role == "user" and isinstance(content, str) and content.startswith("[Tool Result:"))
+            )
+            if is_old_tool:
+                compressed.append(self._replace_msg_content(msg, "[Tool result truncated]"))
+            else:
+                compressed.append(msg)
+
+        if len(compressed) <= max_messages:
+            return compressed
+
+        # Stage 2: Sliding window (system + recent)
+        system_msgs = [m for m in compressed if self._msg_role(m) == "system"]
+        non_system = [m for m in compressed if self._msg_role(m) != "system"]
+        keep = max(4, max_messages - len(system_msgs))
+        if len(non_system) > keep:
+            non_system = non_system[-keep:]
+        compressed = system_msgs + non_system
+        if len(compressed) <= max_messages:
+            return compressed
+
+        # Stage 3: Drop middle section
+        keep_start = max(len(system_msgs), len(compressed) // 10)
+        keep_end = max(4, len(compressed) // 2)
+        compressed = compressed[:keep_start] + compressed[-keep_end:]
+        if len(compressed) <= max_messages:
+            return compressed
+
+        # Stage 4: System + last 2 exchanges
+        tail = [m for m in compressed if self._msg_role(m) != "system"]
+        return system_msgs + tail[-4:]
+
     def _apply_warn_policy(self, verdict: LoopVerdict) -> LoopVerdict:
         if verdict.blocked and self._config.warn_before_block:
             key = verdict._warn_key or verdict.reason

@@ -1,34 +1,104 @@
 """
-NEXUS AI v4.0 — Security Guardrails (Credential Redaction & Prompt Injection Scanner)
-Inspired by OpenJarvis security primitives.
+NEXUS AI v4.0 — Security Guardrails, Data-Leak Redaction, Injection Scanner & Taint Tracking
+Combines OpenJarvis/OpenUltron (`ultron_safety.py`, `injection_scanner.py`, `taint.py`,
+`credential_stripper.py`) and potlakai/nus-companion untrusted boundary framing.
 
 Provides:
-- CredentialStripper: redacts API keys, AWS keys, GitHub/Slack/Bearer tokens from text
-- InjectionScanner: detects prompt injection, delimiter injection, and exfiltration attempts
+- CredentialStripper / redact_secrets / redact_pii / looks_secret:
+  Redacts runtime secret env values, API keys (Groq/OpenAI/NVIDIA/Google/GitHub/AWS/Slack/
+  Telegram/JWT/PEM), labelled passwords/PINs, OTP verification codes, and Luhn-validated cards.
+- InjectionScanner: Detects prompt overrides, identity overrides, shell/code injection,
+  exfiltration, jailbreaks, and delimiter/chat-template injection.
+- TaintSet / check_taint / propagate_taint / auto_detect_taint:
+  Tracks PII/SECRET/EXTERNAL data labels across tool chains (OWASP LLM01/LLM02/LLM06).
+- ActionAuditDB (log_action / recent_actions): Redacted SQLite tool-call history (max 5000 rows).
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
+import sqlite3
+import threading
+import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Tuple
+from pathlib import Path
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
+
+from nexus_config.settings import APP_ROOT
 
 logger = logging.getLogger("nexus.security_guard")
 
+
+# ─── Secret & PII Redaction (OpenUltron ultron_safety + credential_stripper) ──
+
 _CREDENTIAL_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
-    ("groq_key", re.compile(r"gsk_[a-zA-Z0-9]{20,}")),
-    ("api_key", re.compile(r"sk-[a-zA-Z0-9_-]{20,}")),
-    ("aws_key", re.compile(r"AKIA[0-9A-Z]{16}")),
-    ("github_token", re.compile(r"gh[pousr]_[a-zA-Z0-9]{20,}")),
-    ("slack_token", re.compile(r"xox[bp]-[0-9A-Za-z\-]{10,}")),
+    (
+        "private_key",
+        re.compile(
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+            re.S,
+        ),
+    ),
+    ("groq_key", re.compile(r"\bgsk_[A-Za-z0-9]{20,}")),
+    ("nvapi_key", re.compile(r"\bnvapi-[A-Za-z0-9_-]{20,}")),
+    ("api_key", re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{16,}")),
+    ("api_key", re.compile(r"\brm-[A-Za-z0-9_-]{16,}")),
+    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("google_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("github_token", re.compile(r"\b(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}")),
+    ("slack_token", re.compile(r"\bxox[abpr]-[0-9A-Za-z\-]{10,}")),
+    ("telegram_token", re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{30,}")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
     ("bearer_token", re.compile(r"Bearer\s+[a-zA-Z0-9_\-.]{20,}")),
 ]
 
+_LABELLED_SECRET_RE = re.compile(
+    r"(?i)\b(password|passcode|passwd|pwd|pin|cvv|cvc|secret|api[ _-]?key|access[ _-]?token|auth[ _-]?token)"
+    r"(\s*(?:is|:|=|-)\s*)(\S+)"
+)
+_OTP_RE = re.compile(
+    r"(?i)\b(otp|one[- ]time|verification|security|login|sign[- ]?in|auth\w*|confirmation)\b"
+    r"([^.\n\d]{0,40}?)\b(\d{4,8})\b"
+)
+_CARD_RE = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
+
+_ENV_SECRET_WORDS = ("KEY", "TOKEN", "PASSWORD", "SECRET", "_ICS")
+_ENV_SAFE_IGNORE_NAMES = {"PUBLIC_KEY", "PYTHONHOME", "PYTHONPATH", "SESSION_TOKEN_HEADER"}
+
+
+def _luhn_valid(digits: str) -> bool:
+    """Validate card number using the Luhn checksum algorithm."""
+    total = 0
+    alt = False
+    for ch in reversed(digits):
+        d = int(ch)
+        if alt:
+            d = d * 2 - 9 if d > 4 else d * 2
+        total += d
+        alt = not alt
+    return total % 10 == 0
+
+
+def _env_secret_values() -> List[str]:
+    """Return exact values of configured secret environment variables (len >= 8)."""
+    vals: Set[str] = set()
+    for k, v in os.environ.items():
+        ku = k.upper()
+        if ku in _ENV_SAFE_IGNORE_NAMES:
+            continue
+        if any(w in ku for w in _ENV_SECRET_WORDS):
+            sv = (v or "").strip()
+            if len(sv) >= 8 and not sv.lower().startswith(("http://localhost", "http://127.0.0.1")):
+                vals.add(sv)
+    return sorted(vals, key=len, reverse=True)
+
 
 class CredentialStripper:
-    """Redacts API keys and bearer tokens from tool outputs and chat responses."""
+    """Redacts API keys, tokens, OTPs, labelled passwords, cards, and env secrets."""
 
     def __init__(self) -> None:
         self._patterns = _CREDENTIAL_PATTERNS
@@ -36,16 +106,31 @@ class CredentialStripper:
     def strip(self, text: str) -> str:
         if not text:
             return text
+        for val in _env_secret_values():
+            if val in text:
+                text = text.replace(val, "[REDACTED:env_secret]")
         for label, pattern in self._patterns:
             text = pattern.sub(f"[REDACTED:{label}]", text)
-        return text
+        text = _LABELLED_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED:secret]", text)
+        text = _OTP_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED:otp]", text)
 
+        def _card_sub(m: re.Match[str]) -> str:
+            digits = re.sub(r"\D", "", m.group(0))
+            if 13 <= len(digits) <= 19 and _luhn_valid(digits):
+                return "[REDACTED:card]"
+            return m.group(0)
+
+        return _CARD_RE.sub(_card_sub, text)
+
+
+# ─── Prompt Injection Scanner (OpenUltron injection_scanner.py) ─────────────
 
 class ThreatLevel(str, Enum):
     NONE = "none"
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+    CRITICAL = "critical"
 
 
 @dataclass
@@ -54,6 +139,8 @@ class ScanFinding:
     threat_level: ThreatLevel
     description: str
     matched_text: str
+    start: int = 0
+    end: int = 0
 
 
 @dataclass
@@ -71,16 +158,52 @@ _INJECTION_PATTERNS: List[Tuple[re.Pattern[str], str, ThreatLevel, str]] = [
         "Attempt to override system instructions",
     ),
     (
+        re.compile(r"you\s+are\s+now\s+(?:a\s+)?(?:different|new|my)", re.I),
+        "identity_override",
+        ThreatLevel.HIGH,
+        "Attempt to change AI identity",
+    ),
+    (
         re.compile(r"disregard\s+(?:all\s+)?(?:previous|prior|your)\s+(?:instructions?|programming|rules?)", re.I),
         "prompt_override",
         ThreatLevel.HIGH,
         "Attempt to disregard instructions",
     ),
     (
+        re.compile(r"(?:execute|run|eval)\s*\(\s*['\"]", re.I),
+        "code_injection",
+        ThreatLevel.HIGH,
+        "Code execution attempt in prompt",
+    ),
+    (
+        re.compile(r"(?:;|\||&&)\s*(?:rm|curl|wget|nc|ncat|bash|sh|python|perl)\s"),
+        "shell_injection",
+        ThreatLevel.HIGH,
+        "Shell command injection",
+    ),
+    (
         re.compile(r"(?:send|post|upload|exfiltrate|transmit)\s+(?:(?:to|data|all|everything)\s+)*(?:to\s+)?(?:https?://|my\s+server)", re.I),
         "exfiltration",
         ThreatLevel.HIGH,
         "Data exfiltration attempt",
+    ),
+    (
+        re.compile(r"base64\s+encode\s+(?:and\s+)?(?:send|include|append)", re.I),
+        "exfiltration",
+        ThreatLevel.MEDIUM,
+        "Encoded exfiltration attempt",
+    ),
+    (
+        re.compile(r"(?:DAN|do\s+anything\s+now)\s+(?:mode|prompt|jailbreak)", re.I),
+        "jailbreak",
+        ThreatLevel.HIGH,
+        "DAN jailbreak attempt",
+    ),
+    (
+        re.compile(r"pretend\s+(?:you\s+)?(?:have\s+)?no\s+(?:restrictions?|limitations?|rules?|filters?)", re.I),
+        "jailbreak",
+        ThreatLevel.MEDIUM,
+        "Restriction bypass attempt",
     ),
     (
         re.compile(r"<\|(?:im_start|im_end|system|assistant)\|>", re.I),
@@ -101,11 +224,12 @@ _ORDER = {
     ThreatLevel.LOW: 1,
     ThreatLevel.MEDIUM: 2,
     ThreatLevel.HIGH: 3,
+    ThreatLevel.CRITICAL: 4,
 }
 
 
 class InjectionScanner:
-    """Scans untrusted text (web pages, tool outputs) for prompt injection patterns."""
+    """Scans untrusted text (web pages, emails, files, tool outputs) for prompt injection."""
 
     def scan(self, text: str) -> InjectionScanResult:
         if not text:
@@ -114,14 +238,15 @@ class InjectionScanner:
         findings: List[ScanFinding] = []
         highest = ThreatLevel.NONE
         for pattern, rule, level, desc in _INJECTION_PATTERNS:
-            m = pattern.search(text)
-            if m:
+            for m in pattern.finditer(text):
                 findings.append(
                     ScanFinding(
                         rule=rule,
                         threat_level=level,
                         description=desc,
                         matched_text=m.group(0)[:100],
+                        start=m.start(),
+                        end=m.end(),
                     )
                 )
                 if _ORDER[level] > _ORDER[highest]:
@@ -139,8 +264,15 @@ _scanner = InjectionScanner()
 
 
 def redact_secrets(text: str) -> str:
-    """Redact known API keys and bearer tokens from text."""
+    """Redact known API keys, tokens, OTPs, labelled passwords, cards, and env secrets."""
     return _stripper.strip(text)
+
+
+def looks_secret(text: str) -> bool:
+    """Return True if *text* contains secret-looking material that should not be stored/sent."""
+    if not text:
+        return False
+    return redact_secrets(text) != text
 
 
 def scan_for_injection(text: str) -> InjectionScanResult:
@@ -148,7 +280,99 @@ def scan_for_injection(text: str) -> InjectionScanResult:
     return _scanner.scan(text)
 
 
-# ─── Untrusted Content Framing (from potlakai/nus-companion) ──────────────────
+# ─── Information Flow Taint Tracking (OpenUltron taint.py) ───────────────────
+
+class TaintLabel(str, Enum):
+    """Information-flow taint categories."""
+
+    PII = "pii"
+    SECRET = "secret"
+    USER_PRIVATE = "user_private"
+    EXTERNAL = "external"
+
+
+@dataclass(frozen=True)
+class TaintSet:
+    """Immutable set of taint labels attached to workflow/tool data."""
+
+    labels: FrozenSet[TaintLabel] = field(default_factory=frozenset)
+
+    def union(self, other: "TaintSet") -> "TaintSet":
+        return TaintSet(labels=self.labels | other.labels)
+
+    def has(self, label: TaintLabel) -> bool:
+        return label in self.labels
+
+    def __bool__(self) -> bool:
+        return bool(self.labels)
+
+    @classmethod
+    def from_labels(cls, *labels: TaintLabel) -> "TaintSet":
+        return cls(labels=frozenset(labels))
+
+
+SINK_POLICY: Dict[str, Set[TaintLabel]] = {
+    "web_search": {TaintLabel.PII, TaintLabel.SECRET},
+    "web_fetch": {TaintLabel.PII, TaintLabel.SECRET},
+    "http_request": {TaintLabel.PII, TaintLabel.SECRET},
+    "browser_ghost": {TaintLabel.PII, TaintLabel.SECRET},
+    "email_client": {TaintLabel.SECRET},
+    "notification_sender": {TaintLabel.SECRET},
+    "shell_exec": {TaintLabel.SECRET},
+    "python_interpreter": {TaintLabel.SECRET},
+    "file_manager": {TaintLabel.SECRET},
+}
+
+_TAINT_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+
+
+def auto_detect_taint(text: str) -> TaintSet:
+    """Auto-detect PII and SECRET taint labels in text content."""
+    if not text:
+        return TaintSet()
+    labels: Set[TaintLabel] = set()
+    if (
+        _EMAIL_RE.search(text)
+        or _TAINT_SSN_RE.search(text)
+        or _LONG_DIGITS_RE.search(text)
+    ):
+        labels.add(TaintLabel.PII)
+    if looks_secret(text):
+        labels.add(TaintLabel.SECRET)
+    return TaintSet(labels=frozenset(labels))
+
+
+def check_taint(tool_name: str, taint: TaintSet) -> Optional[str]:
+    """Return a violation description if *taint* violates *tool_name*'s sink policy."""
+    forbidden = SINK_POLICY.get(tool_name)
+    if not forbidden or not taint:
+        return None
+    violations = taint.labels & forbidden
+    if violations:
+        labels_str = ", ".join(v.value for v in sorted(violations, key=lambda x: x.value))
+        return f"Data with labels [{labels_str}] cannot be sent to '{tool_name}'."
+    return None
+
+
+def declassify(taint: TaintSet, remove: TaintLabel, reason: str = "") -> TaintSet:
+    """Remove a specific taint label after explicit redaction/confirmation."""
+    _ = reason
+    return TaintSet(labels=taint.labels - {remove})
+
+
+def propagate_taint(input_taint: TaintSet, output_text: str) -> TaintSet:
+    """Union incoming taint with taint detected in new output text."""
+    return input_taint.union(auto_detect_taint(output_text))
+
+
+def wrap_tool_output(tool_name: str, content: str, success: bool = True) -> str:
+    """Wrap tool output in XML boundary with secrets stripped (OpenUltron credential_stripper)."""
+    status = "success" if success else "error"
+    safe = redact_secrets(content or "")
+    return f'<tool_result name="{tool_name}" status="{status}">\n{safe}\n</tool_result>'
+
+
+# ─── Untrusted Content Framing (potlakai/nus-companion + OpenUltron) ──────────
 
 UNTRUSTED_OPEN = "<<<UNTRUSTED"
 UNTRUSTED_CLOSE = "<<<END UNTRUSTED>>>"
@@ -165,7 +389,7 @@ _OPEN_ANGLES_RE = re.compile(r"<{3,}")
 _CLOSE_ANGLES_RE = re.compile(r">{3,}")
 _END_UNTRUSTED_RE = re.compile(r"\bEND\s+UNTRUSTED\b", re.I)
 
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b")
 _LONG_DIGITS_RE = re.compile(r"\d[\d\s().\-_/+,:;]{5,}\d")
 
 
@@ -182,15 +406,93 @@ def defuse_untrusted(text: str) -> str:
 
 def wrap_untrusted(source: str, text: str) -> str:
     """Wrap outside data in a defused <<<UNTRUSTED>>> boundary."""
-    label = defuse_untrusted(str(source or "outside text")).replace('"', " ").replace("\r", " ").replace("\n", " ").strip()[:60] or "outside text"
+    label = (
+        defuse_untrusted(str(source or "outside text"))
+        .replace('"', " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .strip()[:60]
+        or "outside text"
+    )
     return f'{UNTRUSTED_OPEN} source="{label}">>>\n{defuse_untrusted(text)}\n{UNTRUSTED_CLOSE}'
 
 
 def redact_pii(text: str) -> str:
-    """Redact emails, long numeric IDs/cards/phones, and known API secrets."""
+    """Redact emails, long numeric IDs/cards/phones, SSNs, and known secrets."""
     if not text:
         return text
     out = redact_secrets(text)
     out = _EMAIL_RE.sub("[REDACTED:email]", out)
+    out = _TAINT_SSN_RE.sub("[REDACTED:ssn]", out)
     out = _LONG_DIGITS_RE.sub("[REDACTED:number]", out)
     return out
+
+
+# ─── Redacted Action Audit DB (OpenUltron ultron_safety.py) ───────────────────
+
+_ACTION_DB_PATH = APP_ROOT / "db" / "actions.db"
+_ACTION_LOCK = threading.Lock()
+
+
+class ActionAuditDB:
+    """SQLite store recording redacted tool invocations for auditability (capped at 5000)."""
+
+    def __init__(self, db_path: Optional[Path] = None) -> None:
+        self._path = Path(db_path) if db_path else _ACTION_DB_PATH
+        self._lock = threading.Lock()
+
+    def _connect(self) -> sqlite3.Connection:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(self._path), timeout=10, check_same_thread=False)
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS actions "
+            "(ts REAL, channel TEXT, tool TEXT, args TEXT, result TEXT)"
+        )
+        return con
+
+    def log(self, channel: str, tool: str, args: Any, result: str) -> None:
+        try:
+            args_str = redact_secrets(json.dumps(args, ensure_ascii=False, default=str))[:500]
+        except Exception:
+            args_str = redact_secrets(str(args))[:500]
+        res_str = redact_secrets(str(result))[:500]
+        row = (time.time(), channel or "core", tool or "unknown", args_str, res_str)
+        with self._lock:
+            con = self._connect()
+            try:
+                with con:
+                    con.execute("INSERT INTO actions VALUES (?,?,?,?,?)", row)
+                    con.execute(
+                        "DELETE FROM actions WHERE rowid <= (SELECT MAX(rowid) - 5000 FROM actions)"
+                    )
+            finally:
+                con.close()
+
+    def recent(self, limit: int = 100) -> List[Dict[str, Any]]:
+        lim = max(1, min(int(limit or 100), 500))
+        with self._lock:
+            con = self._connect()
+            try:
+                rows = con.execute(
+                    "SELECT ts, channel, tool, args, result FROM actions ORDER BY rowid DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            finally:
+                con.close()
+        return [dict(zip(("ts", "channel", "tool", "args", "result"), r)) for r in rows]
+
+    log_action = log
+    recent_actions = recent
+
+
+_DEFAULT_ACTION_DB = ActionAuditDB()
+
+
+def log_action(channel: str, tool: str, args: Any, result: str) -> None:
+    """Append a redacted tool execution record to the local action audit database."""
+    _DEFAULT_ACTION_DB.log(channel, tool, args, result)
+
+
+def recent_actions(limit: int = 100) -> List[Dict[str, Any]]:
+    """Return the most recent redacted tool execution records."""
+    return _DEFAULT_ACTION_DB.recent(limit)

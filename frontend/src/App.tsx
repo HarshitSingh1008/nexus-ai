@@ -29,8 +29,11 @@ export default function App() {
   const [messages, setMessages] = useState<Message[]>([])
   const [toolEvents, setToolEvents] = useState<ToolActivity[]>([])
   const [paletteOpen, setPaletteOpen] = useState(false)
+  const [paletteTab, setPaletteTab] = useState<'models' | 'actions' | 'usage'>('models')
   const [models, setModels] = useState<ModelInfo[]>([])
   const [currentModel, setCurrentModel] = useState('')
+  const [actionsLog, setActionsLog] = useState<Array<{ id?: number; action?: string; target?: string; status?: string; created_at?: string }>>([])
+  const [appUsage, setAppUsage] = useState<Array<{ app?: string; seconds?: number }>>([])
   const [input, setInput] = useState('')
 
   const wsRef = useRef<WsClient | null>(null)
@@ -59,7 +62,11 @@ export default function App() {
         e.preventDefault()
         setPaletteOpen((open) => {
           const next = !open
-          if (next) wsRef.current?.sendGetModels()
+          if (next) {
+            wsRef.current?.sendGetModels()
+            wsRef.current?.sendGetActions()
+            wsRef.current?.sendGetAppUsage()
+          }
           return next
         })
       } else if (e.key === 'Escape') {
@@ -103,6 +110,10 @@ export default function App() {
         } else if (data.type === 'models') {
           if (Array.isArray(data.models)) setModels(data.models)
           if (typeof data.current === 'string') setCurrentModel(data.current)
+        } else if (data.type === 'actions_log') {
+          if (Array.isArray(data.actions)) setActionsLog(data.actions)
+        } else if (data.type === 'app_usage') {
+          if (Array.isArray(data.summary)) setAppUsage(data.summary)
         } else if (data.type === 'model_changed' && data.model) {
           setCurrentModel(data.model)
         } else if (data.type === 'message') {
@@ -635,40 +646,119 @@ export default function App() {
               </button>
             </div>
 
-            <div style={{ fontSize: '10px', color: 'rgba(139,233,255,0.65)', marginBottom: '6px' }}>
-              LOCAL / CONFIGURED MODELS
+            <div style={{ display: 'flex', gap: '4px', marginBottom: '8px' }}>
+              {(['models', 'actions', 'usage'] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => {
+                    setPaletteTab(tab)
+                    if (tab === 'models') wsRef.current?.sendGetModels()
+                    if (tab === 'actions') wsRef.current?.sendGetActions()
+                    if (tab === 'usage') wsRef.current?.sendGetAppUsage()
+                  }}
+                  style={{
+                    flex: 1,
+                    padding: '4px 6px',
+                    borderRadius: '6px',
+                    border: paletteTab === tab ? '1px solid #3fd3ff' : '1px solid rgba(63,211,255,0.18)',
+                    background: paletteTab === tab ? 'rgba(63,211,255,0.16)' : '#0a182b',
+                    color: paletteTab === tab ? '#8be9ff' : 'rgba(224,247,255,0.65)',
+                    cursor: 'pointer',
+                    fontSize: '10px',
+                    textTransform: 'uppercase',
+                  }}
+                >
+                  {tab === 'models' ? 'Models' : tab === 'actions' ? 'Audit Log' : 'App Usage'}
+                </button>
+              ))}
             </div>
-            <div className="nexus-scroll" style={{ maxHeight: '140px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-              {models.length === 0 ? (
-                <div style={{ fontSize: '11px', color: 'rgba(224,247,255,0.5)' }}>No models reported.</div>
-              ) : (
-                models.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => {
-                      wsRef.current?.sendSetModel(m.id)
-                      setPaletteOpen(false)
-                    }}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      padding: '6px 8px',
-                      borderRadius: '8px',
-                      border: m.id === currentModel ? '1px solid #3fffb0' : '1px solid rgba(63,211,255,0.15)',
-                      background: m.id === currentModel ? 'rgba(63,255,176,0.12)' : '#0a182b',
-                      color: '#e0f7ff',
-                      cursor: 'pointer',
-                      fontSize: '11px',
-                    }}
-                  >
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.id}</span>
-                    <span style={{ fontSize: '9px', color: '#8be9ff', marginLeft: '6px' }}>{m.provider}</span>
-                  </button>
-                ))
-              )}
-            </div>
+
+            {paletteTab === 'models' && (
+              <div className="nexus-scroll" style={{ maxHeight: '140px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                {models.length === 0 ? (
+                  <div style={{ fontSize: '11px', color: 'rgba(224,247,255,0.5)' }}>No models reported.</div>
+                ) : (
+                  models.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => {
+                        wsRef.current?.sendSetModel(m.id)
+                        setPaletteOpen(false)
+                      }}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '6px 8px',
+                        borderRadius: '8px',
+                        border: m.id === currentModel ? '1px solid #3fffb0' : '1px solid rgba(63,211,255,0.15)',
+                        background: m.id === currentModel ? 'rgba(63,255,176,0.12)' : '#0a182b',
+                        color: '#e0f7ff',
+                        cursor: 'pointer',
+                        fontSize: '11px',
+                      }}
+                    >
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.id}</span>
+                      <span style={{ fontSize: '9px', color: '#8be9ff', marginLeft: '6px' }}>{m.provider}</span>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+
+            {paletteTab === 'actions' && (
+              <div className="nexus-scroll" style={{ maxHeight: '140px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                {actionsLog.length === 0 ? (
+                  <div style={{ fontSize: '11px', color: 'rgba(224,247,255,0.5)' }}>No audited tool actions yet.</div>
+                ) : (
+                  actionsLog.slice(0, 15).map((a, idx) => (
+                    <div
+                      key={a.id ?? idx}
+                      style={{
+                        padding: '5px 8px',
+                        borderRadius: '8px',
+                        background: '#0a182b',
+                        border: '1px solid rgba(63,211,255,0.12)',
+                        fontSize: '10px',
+                        color: '#d6f4ff',
+                      }}
+                    >
+                      <span style={{ color: '#3fffb0', fontWeight: 600 }}>{a.action}</span>
+                      {a.target ? ` · ${a.target.slice(0, 42)}` : ''}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {paletteTab === 'usage' && (
+              <div className="nexus-scroll" style={{ maxHeight: '140px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                {appUsage.length === 0 ? (
+                  <div style={{ fontSize: '11px', color: 'rgba(224,247,255,0.5)' }}>No foreground app activity recorded today.</div>
+                ) : (
+                  appUsage.slice(0, 12).map((u, idx) => (
+                    <div
+                      key={u.app ?? idx}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        padding: '5px 8px',
+                        borderRadius: '8px',
+                        background: '#0a182b',
+                        border: '1px solid rgba(63,211,255,0.12)',
+                        fontSize: '10px',
+                        color: '#d6f4ff',
+                      }}
+                    >
+                      <span>{u.app}</span>
+                      <span style={{ color: '#8be9ff' }}>{Math.round((u.seconds ?? 0) / 60)}m</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}

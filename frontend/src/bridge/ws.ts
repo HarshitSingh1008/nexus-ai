@@ -132,6 +132,14 @@ export class WsClient {
     return this.send({ type: 'set_model', model })
   }
 
+  sendGetActions(): boolean {
+    return this.send({ type: 'get_actions' })
+  }
+
+  sendGetAppUsage(): boolean {
+    return this.send({ type: 'get_app_usage' })
+  }
+
   close(): void {
     this.closedByUser = true
     if (this.reconnectTimer !== null) {

@@ -31,6 +31,42 @@ from nexus_brain.service_lifecycle import ServiceBase
 
 logger = logging.getLogger("nexus.wake_word")
 
+# Common Whisper hallucinations on low-energy / noisy mic windows (OpenUltron parity)
+WHISPER_HALLUCINATIONS = {
+    "", ".", "...", "…", "you", "thank you", "thank you.", "thanks.",
+    "thanks for watching", "thanks for watching.", "subscribe", "bye",
+    "bye.", "music", "[music]", "(music)", "thank you for watching.",
+}
+
+_PHONETIC_FIXES = (
+    ("altron", "ultron"),
+    ("ultran", "ultron"),
+    ("old tron", "ultron"),
+    ("all tron", "ultron"),
+    ("nexis", "nexus"),
+    ("nexas", "nexus"),
+    ("nexes", "nexus"),
+)
+
+
+def is_whisper_hallucination(text: str) -> bool:
+    """Return True if a short Whisper transcript looks like silence/hallucination noise."""
+    norm = (text or "").strip().lower()
+    if len(norm) < 2:
+        return True
+    return norm in WHISPER_HALLUCINATIONS
+
+
+def normalize_wake_transcript(text: str) -> str:
+    """Normalize common phonetic ASR slips (e.g., Nexis->nexus, Altron->ultron)."""
+    if not text:
+        return ""
+    import re
+    out = text.strip()
+    for wrong, right in _PHONETIC_FIXES:
+        out = re.sub(rf"\b{re.escape(wrong)}\b", right, out, flags=re.IGNORECASE)
+    return out
+
 
 # ─── Wake Word State ─────────────────────────────────────────────────────────
 
@@ -109,13 +145,14 @@ class WakeWordDaemon(ServiceBase):
         
         # Result event
         self._wake_detected_event = threading.Event()
+        self._keyless_mode = False
         
-        # Check if Porcupine key is available
-        if not self._settings.PORCUPINE_ACCESS_KEY:
-            logger.warning("No Porcupine access key. Wake word disabled. Set PORCUPINE_ACCESS_KEY in .env")
+        if not self._settings.ENABLE_WAKE_WORD:
             self._state = WakeWordState.DISABLED
-        elif not self._settings.ENABLE_WAKE_WORD:
-            self._state = WakeWordState.DISABLED
+        elif not self._settings.PORCUPINE_ACCESS_KEY:
+            logger.info("No PORCUPINE_ACCESS_KEY set; enabling keyless faster-whisper wake-word mode.")
+            self._keyless_mode = True
+            self._state = WakeWordState.IDLE
         else:
             self._state = WakeWordState.IDLE
     
@@ -132,11 +169,22 @@ class WakeWordDaemon(ServiceBase):
     # ── Service Lifecycle ───────────────────────────────────────────────────
     
     async def _start(self) -> None:
-        """Start wake word daemon."""
+        """Start wake word daemon (Porcupine or keyless faster-whisper fallback)."""
         if self._state == WakeWordState.DISABLED:
             return
         
         if self._running:
+            return
+
+        if self._keyless_mode:
+            self._running = True
+            self._thread = threading.Thread(
+                target=self._keyless_detection_loop,
+                daemon=True,
+                name="nexus-keyless-wake-word",
+            )
+            self._thread.start()
+            logger.info("Keyless faster-whisper wake-word listener started (words: %s)", self._settings.WAKE_WORDS)
             return
         
         try:
@@ -167,6 +215,48 @@ class WakeWordDaemon(ServiceBase):
         ).start()
         
         logger.info("Wake word daemon started (words: %s)", self._settings.WAKE_WORDS)
+
+    def _keyless_detection_loop(self) -> None:
+        """Keyless faster-whisper background wake-word loop (requires no Porcupine API key)."""
+        try:
+            import numpy as np
+            import sounddevice as sd
+            from faster_whisper import WhisperModel
+        except Exception as e:
+            logger.info("Keyless wake-word dependencies/audio unavailable (%s); idling cleanly.", e)
+            return
+
+        try:
+            model = WhisperModel(
+                model_size_or_path=self._settings.WHISPER_MODEL_SIZE,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=2,
+            )
+        except Exception as e:
+            logger.info("Keyless wake-word Whisper load skipped: %s", e)
+            return
+
+        wake_words = [w.lower() for w in (self._settings.WAKE_WORDS or ["nexus", "hey nexus", "ultron"])]
+        self._set_state(WakeWordState.IDLE)
+        while self._running:
+            try:
+                audio = sd.rec(int(2.2 * 16000), samplerate=16000, channels=1, dtype="float32")
+                sd.wait()
+                rms = float(np.sqrt(np.mean(audio ** 2)))
+                if rms < 0.015:
+                    continue
+                segments, _ = model.transcribe(audio.flatten(), beam_size=1, language="en")
+                text = normalize_wake_transcript(" ".join(s.text for s in segments))
+                if is_whisper_hallucination(text):
+                    continue
+                lower = text.lower()
+                if any(w in lower for w in wake_words):
+                    self._emit_event(WakeWordEvent(type="wake", text=text, confidence=0.85, state=WakeWordState.WAKE_DETECTED))
+                    self._emit_event(WakeWordEvent(type="transcription", text=text, state=WakeWordState.IDLE))
+            except Exception as loop_err:
+                logger.debug("Keyless wake loop paused: %s", loop_err)
+                time.sleep(1.0)
     
     async def _stop(self) -> None:
         """Stop wake word daemon."""

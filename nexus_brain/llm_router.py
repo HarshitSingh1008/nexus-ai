@@ -11,13 +11,15 @@ Fallback chain: ollama → groq (circuit-breaker protected).
 import asyncio
 import json
 import logging
+import os
 import time
+from pathlib import Path
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional, AsyncIterator, List, Dict, Any, Literal, Type, TypeVar
 from functools import lru_cache
 
-from nexus_config.settings import get_settings
+from nexus_config.settings import APP_ROOT, get_settings
 from nexus_config.audit_logger import get_audit_logger, audited
 from nexus_brain.telemetry import get_metrics_collector, track_request
 from nexus_brain.testable_singleton import TestableSingleton
@@ -348,6 +350,225 @@ class LLMRouter(TestableSingleton):
 
     # ── Public API ───────────────────────────────────────────────────────────
 
+    def _load_extra_cloud_keys(self) -> Dict[str, str]:
+        """Load extra provider keys (OpenRouter, NVIDIA NIM, Gemini, Anthropic, OpenAI, OmniRoute)."""
+        keys: Dict[str, str] = {}
+        for env_file in (
+            APP_ROOT / "cloud-keys.env",
+            Path.home() / ".openjarvis" / "cloud-keys.env",
+        ):
+            if env_file.exists():
+                try:
+                    for raw in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        line = raw.strip()
+                        if line and not line.startswith("#") and "=" in line:
+                            k, v = line.split("=", 1)
+                            val = v.strip().strip('"').strip("'")
+                            if val:
+                                keys[k.strip()] = val
+                except OSError:
+                    pass
+        for name in (
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENROUTER_API_KEY",
+            "NVIDIA_API_KEY",
+            "MINIMAX_API_KEY",
+            "OMNIROUTE_URL",
+            "OMNIROUTE_MODELS",
+        ):
+            val = os.environ.get(name) or getattr(self._settings, name, None)
+            if val:
+                keys[name] = str(val)
+        return keys
+
+    @staticmethod
+    def _detect_extra_cloud_provider(model_name: str) -> Optional[str]:
+        m = (model_name or "").strip()
+        if not m:
+            return None
+        if m == "ultron-free" or m.startswith("omniroute/"):
+            return "omniroute"
+        if m.startswith(("nvapi-", "nvidia/")):
+            return "nvidia"
+        if m.startswith(("gpt-", "o1-", "o3-", "o4-", "chatgpt-")):
+            return "openai"
+        if m.startswith("claude-"):
+            return "anthropic"
+        if m.startswith("gemini-"):
+            return "google"
+        if m.startswith("openrouter/") or m.endswith(":free"):
+            return "openrouter"
+        return None
+
+    async def _call_extra_cloud_httpx(
+        self,
+        provider: str,
+        model: str,
+        messages: List[Dict[str, str]],
+        temperature: float,
+        max_tokens: int,
+    ) -> Optional[LLMResponse]:
+        """Direct lightweight httpx cloud call inspired by OpenUltron cloud_router.py."""
+        import httpx
+
+        keys = self._load_extra_cloud_keys()
+        if provider == "omniroute":
+            base_url = keys.get("OMNIROUTE_URL", "http://127.0.0.1:20128").rstrip("/")
+            target_model = model.removeprefix("omniroute/") or keys.get("OMNIROUTE_MODELS", "ultron-free")
+            url = f"{base_url}/v1/chat/completions"
+            headers = {"Content-Type": "application/json"}
+        elif provider == "nvidia":
+            api_key = keys.get("NVIDIA_API_KEY", "")
+            if not api_key:
+                return None
+            base_url = "https://integrate.api.nvidia.com/v1"
+            target_model = model.removeprefix("nvidia/")
+            url = f"{base_url}/chat/completions"
+            headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        elif provider == "openrouter":
+            api_key = keys.get("OPENROUTER_API_KEY", "")
+            if not api_key:
+                return None
+            target_model = model.removeprefix("openrouter/") if model.count("/") >= 2 else model
+            url = "https://openrouter.ai/api/v1/chat/completions"
+            headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        elif provider == "openai":
+            api_key = keys.get("OPENAI_API_KEY", "")
+            if not api_key:
+                return None
+            target_model = model
+            url = "https://api.openai.com/v1/chat/completions"
+            headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+        elif provider == "anthropic":
+            api_key = keys.get("ANTHROPIC_API_KEY", "")
+            if not api_key:
+                return None
+            sys_txt = ""
+            chat_msgs = []
+            for m in messages:
+                role = m.get("role", "user")
+                if role == "system":
+                    sys_txt = (sys_txt + "\n" + (m.get("content") or "")).strip()
+                else:
+                    chat_msgs.append(
+                        {"role": "assistant" if role == "assistant" else "user", "content": m.get("content") or ""}
+                    )
+            payload_ant: Dict[str, Any] = {
+                "model": model,
+                "messages": chat_msgs,
+                "max_tokens": min(max_tokens, 4096),
+                "temperature": temperature,
+            }
+            if sys_txt:
+                payload_ant["system"] = sys_txt
+            async with httpx.AsyncClient(timeout=90) as client:
+                r = await client.post(
+                    "https://api.anthropic.com/v1/messages",
+                    json=payload_ant,
+                    headers={
+                        "x-api-key": api_key,
+                        "anthropic-version": "2023-06-01",
+                        "Content-Type": "application/json",
+                    },
+                )
+                r.raise_for_status()
+                data = r.json()
+                text = "".join(
+                    b.get("text", "") for b in (data.get("content") or []) if b.get("type") == "text"
+                )
+                return LLMResponse(content=text, provider="anthropic", model=model)
+        elif provider == "google":
+            api_key = keys.get("GEMINI_API_KEY") or keys.get("GOOGLE_API_KEY", "")
+            if not api_key:
+                return None
+            contents = []
+            for m in messages:
+                role = m.get("role", "user")
+                txt = m.get("content") or ""
+                if role == "system":
+                    contents.append({"role": "user", "parts": [{"text": txt}]})
+                    contents.append({"role": "model", "parts": [{"text": "Understood."}]})
+                elif role == "assistant":
+                    contents.append({"role": "model", "parts": [{"text": txt}]})
+                else:
+                    contents.append({"role": "user", "parts": [{"text": txt}]})
+            g_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            async with httpx.AsyncClient(timeout=90) as client:
+                r = await client.post(
+                    g_url,
+                    json={
+                        "contents": contents,
+                        "generationConfig": {
+                            "temperature": temperature,
+                            "maxOutputTokens": min(max_tokens, 4096),
+                        },
+                    },
+                )
+                r.raise_for_status()
+                data = r.json()
+                parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                text = "".join(p.get("text", "") for p in parts)
+                return LLMResponse(content=text, provider="google", model=model)
+        else:
+            return None
+
+        payload: Dict[str, Any] = {
+            "model": target_model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": min(max_tokens, 4096),
+        }
+        async with httpx.AsyncClient(timeout=90) as client:
+            r = await client.post(url, json=payload, headers=headers)
+            r.raise_for_status()
+            data = r.json()
+            msg = (data.get("choices") or [{}])[0].get("message") or {}
+            return LLMResponse(content=(msg.get("content") or ""), provider=provider, model=target_model)
+
+    async def _try_extra_cloud_fallback(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float,
+        max_tokens: int,
+        explicit_model: Optional[str] = None,
+    ) -> Optional[LLMResponse]:
+        """Try configured secondary cloud providers (OpenRouter, NVIDIA NIM, OmniRoute, etc.)."""
+        if explicit_model:
+            prov = self._detect_extra_cloud_provider(explicit_model)
+            if prov:
+                try:
+                    return await self._call_extra_cloud_httpx(
+                        prov, explicit_model, messages, temperature, max_tokens
+                    )
+                except Exception as exc:
+                    logger.debug("Explicit extra cloud model %s failed: %s", explicit_model, exc)
+            return None
+
+        keys = self._load_extra_cloud_keys()
+        candidates: List[tuple[str, str]] = []
+        if keys.get("OPENROUTER_API_KEY"):
+            candidates.append(("openrouter", "openrouter/auto"))
+        if keys.get("NVIDIA_API_KEY"):
+            candidates.append(("nvidia", "nvidia/llama-3.3-nemotron-super-49b-v1"))
+        if keys.get("OPENAI_API_KEY"):
+            candidates.append(("openai", "gpt-4o-mini"))
+        if keys.get("GEMINI_API_KEY") or keys.get("GOOGLE_API_KEY"):
+            candidates.append(("google", "gemini-2.5-flash"))
+        if keys.get("ANTHROPIC_API_KEY"):
+            candidates.append(("anthropic", "claude-sonnet-4-5"))
+
+        for prov, mdl in candidates:
+            try:
+                res = await self._call_extra_cloud_httpx(prov, mdl, messages, temperature, max_tokens)
+                if res and res.content.strip():
+                    return res
+            except Exception as exc:
+                logger.debug("Backup cloud provider %s failed: %s", prov, exc)
+        return None
+
     async def generate(
         self,
         messages: List[Dict[str, str]],
@@ -374,8 +595,26 @@ class LLMRouter(TestableSingleton):
             LLMResponse with content and metadata.
         """
         temp = temperature if temperature is not None else self._settings.LLM_TEMPERATURE
-        max_tok = max_tokens if max_tokens is not None else self._settings.LLM_MAX_TOKENS
+        if max_tokens is not None:
+            max_tok = max_tokens
+        else:
+            from nexus_brain.complexity import adjust_tokens_for_model, score_complexity
+
+            last_user = next(
+                (str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"),
+                "",
+            )
+            comp = score_complexity(last_user)
+            target_m = model or self._resolve_model(role)
+            max_tok = min(self._settings.LLM_MAX_TOKENS, adjust_tokens_for_model(comp.suggested_max_tokens, target_m))
         start = time.perf_counter()
+
+        # If caller explicitly named a non-Groq cloud model (OpenRouter/OpenAI/Anthropic/Gemini/NVIDIA/OmniRoute)
+        if model and self._detect_extra_cloud_provider(model):
+            extra_res = await self._try_extra_cloud_fallback(messages, temp, max_tok, explicit_model=model)
+            if extra_res and extra_res.content.strip():
+                extra_res.duration_ms = (time.perf_counter() - start) * 1000
+                return extra_res
         
         # Telemetry
         metrics = get_metrics_collector()
@@ -459,6 +698,12 @@ class LLMRouter(TestableSingleton):
                 
                 # Telemetry
                 metrics.increment("llm.calls", 1, {**request_tags, "model": model_name, "success": "false", "error": type(e).__name__})
+
+        extra_backup = await self._try_extra_cloud_fallback(messages, temp, max_tok)
+        if extra_backup and extra_backup.content.strip():
+            extra_backup.duration_ms = (time.perf_counter() - start) * 1000
+            extra_backup.role = role or "planner"
+            return extra_backup
 
         duration = (time.perf_counter() - start) * 1000
         metrics.increment("llm.calls", 1, {**request_tags, "success": "false", "models_tried": str(models_tried)})
@@ -578,7 +823,9 @@ class LLMRouter(TestableSingleton):
         )
 
         duration = (time.perf_counter() - call_start) * 1000
-        content = response.get("message", {}).get("content", "")
+        raw_content = response.get("message", {}).get("content", "")
+        import re as _re
+        content = _re.sub(r"<think>[\s\S]*?(?:</think>|$)", "", raw_content).strip() or raw_content
 
         # Ollama doesn't provide token counts in non-streaming response
         # Estimate based on character count (rough approximation: 1 token ≈ 4 chars)

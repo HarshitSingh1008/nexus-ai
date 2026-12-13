@@ -33,20 +33,26 @@ def desktop_automation(
     scroll_amount: int = -1,
     region: Optional[List[int]] = None,
     return_base64: bool = False,
+    app: Optional[str] = None,
+    target: Optional[str] = None,
 ) -> str:
     """
-    Control mouse and keyboard for desktop GUI automation.
+    Control mouse and keyboard for desktop GUI automation and Windows UIA controls.
     
-    Use this tool when: The user needs to click on screen elements, type or paste text,
-    wait for an app/AI response, take screenshots with OCR, drag items, scroll, or press hotkeys.
+    Use this tool when: The user needs to click on screen elements (by coordinates or visible name),
+    type or paste text, inspect desktop app UI elements, wait for an app/AI response,
+    take screenshots with OCR, drag items, scroll, or press hotkeys.
     
     Args:
-        action: One of: "click", "double_click", "right_click", "type", "paste", "hotkey",
+        action: One of: "click", "double_click", "right_click", "click_element",
+                "type", "type_element", "elements", "paste", "hotkey",
                 "move", "drag", "scroll", "screenshot", "locate", "position",
                 "keypress", "hold", "release", "wait"
         x: X coordinate for mouse actions.
         y: Y coordinate for mouse actions.
-        text: Text to type/paste, key name for "keypress", or combo like "ctrl+c" for "hotkey".
+        text: Text to type/paste, visible element name (for click_element), key name, or hotkey combo.
+        app: Optional app name (e.g. 'Calculator', 'Edge', 'File Explorer') for UIA actions.
+        target: Visible field/element name for click_element or type_element.
         button: Mouse button: "left", "right", "middle".
         clicks: Number of clicks (for "click" action).
         interval: Seconds between keystrokes/clicks.
@@ -80,7 +86,56 @@ def desktop_automation(
         
         result = None
         
-        if action == "click":
+        if action == "elements":
+            from nexus_tools.screen_probe import find_window_by_app, focus_window_handle, list_foreground_controls
+
+            if app:
+                hwnd = find_window_by_app(app)
+                if hwnd:
+                    focus_window_handle(hwnd)
+            ctrls = list_foreground_controls(max_items=80, include_text=True)
+            result = ctrls.get("controls", [])
+
+        elif action == "click_element":
+            from nexus_tools.screen_probe import find_control_by_name, win32_click_at
+
+            elem_name = (target or text or "").strip()
+            if not elem_name:
+                return json.dumps({"success": False, "result": None, "error": "target or text element name required"})
+            ctrl = find_control_by_name(elem_name, app=app or "")
+            if not ctrl or "cx" not in ctrl or "cy" not in ctrl:
+                return json.dumps({
+                    "success": False, "result": None,
+                    "error": f"Control '{elem_name}' not found in {app or 'active window'}. Try desktop_automation('elements') or screen_probe('see').",
+                })
+            win32_click_at(ctrl["cx"], ctrl["cy"], double=(clicks > 1), right=(button == "right"))
+            result = f"Clicked UI element '{ctrl.get('name', elem_name)}' at ({ctrl['cx']}, {ctrl['cy']})"
+
+        elif action == "type_element":
+            from nexus_tools.screen_probe import (
+                find_control_by_name,
+                is_sensitive_element,
+                win32_click_at,
+                win32_type_unicode,
+            )
+
+            if text is None:
+                return json.dumps({"success": False, "result": None, "error": "text required for type_element"})
+            field_name = (target or "").strip()
+            if field_name:
+                import re as _re
+                if _re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", field_name, _re.I):
+                    return json.dumps({"success": False, "result": None, "error": "Refused: cannot type into password/PIN/OTP/card fields."})
+                ctrl = find_control_by_name(field_name, app=app or "")
+                if not ctrl or "cx" not in ctrl or "cy" not in ctrl:
+                    return json.dumps({"success": False, "result": None, "error": f"Field '{field_name}' not found"})
+                if is_sensitive_element(ctrl):
+                    return json.dumps({"success": False, "result": None, "error": "Refused: target UIA element is marked sensitive/password."})
+                win32_click_at(ctrl["cx"], ctrl["cy"])
+            win32_type_unicode(str(text))
+            result = f"Typed {len(str(text))} chars into '{field_name or app or 'focused field'}'"
+
+        elif action == "click":
             if x is not None and y is not None:
                 pyautogui.click(x=x, y=y, button=button, clicks=clicks, interval=interval, duration=duration)
             else:
@@ -240,7 +295,7 @@ def desktop_automation(
         else:
             return json.dumps({
                 "success": False, "result": None,
-                "error": f"Unknown action: '{action}'. Valid: click, double_click, right_click, type, paste, hotkey, move, drag, scroll, screenshot, locate, position, keypress, hold, release, wait"
+                "error": f"Unknown action: '{action}'. Valid: click, double_click, right_click, click_element, type, type_element, elements, paste, hotkey, move, drag, scroll, screenshot, locate, position, keypress, hold, release, wait"
             })
         
         return json.dumps({"success": True, "result": result, "error": None})
