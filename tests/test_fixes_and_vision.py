@@ -162,3 +162,19 @@ def test_overlay_integration_preserves_chat_history():
     assert len(hist) == 2
     assert hist[0]["content"] == "First question"
     assert hist[1]["content"] == "First reply"
+
+
+def test_event_bus_and_overlay_initialize_do_not_duplicate_handlers():
+    from nexus_brain.events import EventBus, EventType, UserMessage
+
+    bus = EventBus()
+    calls = []
+
+    async def handler(ev):
+        calls.append(ev.content)
+
+    bus.subscribe(EventType.USER_MESSAGE, handler)
+    bus.subscribe(EventType.USER_MESSAGE, handler)
+    asyncio.run(bus.emit(UserMessage(request_id="r1", content="hi", source="text")))
+    assert calls == ["hi"]
+

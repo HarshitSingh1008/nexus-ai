@@ -261,10 +261,13 @@ class EventBus:
         self._audit_queue = audit_queue
 
     def subscribe(self, event_type: EventType, handler: EventHandler) -> None:
-        self._subscribers.setdefault(event_type, []).append(handler)
+        handlers = self._subscribers.setdefault(event_type, [])
+        if handler not in handlers:
+            handlers.append(handler)
 
     def subscribe_all(self, handler: EventHandler) -> None:
-        self._wildcard_handlers.append(handler)
+        if handler not in self._wildcard_handlers:
+            self._wildcard_handlers.append(handler)
 
     async def emit(self, event: BaseEvent) -> None:
         """Emit event to all subscribers and appropriate queues."""

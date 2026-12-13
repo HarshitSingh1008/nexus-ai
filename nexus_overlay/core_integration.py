@@ -64,6 +64,7 @@ class OverlayIntegration:
         self._chat_history: list = []
         self._thread_id: str = "overlay-main"
         self._ready_event = threading.Event()
+        self._bus_subscribed = False
 
     def initialize(
         self, orchestrator=None, wake_word_daemon=None, tts_engine=None
@@ -97,15 +98,17 @@ class OverlayIntegration:
         self._ws_server.set_voice_input_callback(self._handle_voice_input)
         self._ws_server.set_control_callback(self._handle_control)
 
-        # Subscribe to EventBus to broadcast clean final messages & tool status to overlay
-        try:
-            bus = get_event_bus()
-            bus.subscribe(EventType.ASSISTANT_TEXT_FINAL, self._on_assistant_final)
-            bus.subscribe(EventType.USER_MESSAGE, self._on_user_message)
-            bus.subscribe(EventType.TOOL_CALL, self._on_tool_call)
-            bus.subscribe(EventType.TOOL_RESULT, self._on_tool_result)
-        except Exception as e:
-            logger.debug("EventBus subscription failed: %s", e)
+        # Subscribe to EventBus once to broadcast clean final messages & tool status to overlay
+        if not getattr(self, "_bus_subscribed", False):
+            try:
+                bus = get_event_bus()
+                bus.subscribe(EventType.ASSISTANT_TEXT_FINAL, self._on_assistant_final)
+                bus.subscribe(EventType.USER_MESSAGE, self._on_user_message)
+                bus.subscribe(EventType.TOOL_CALL, self._on_tool_call)
+                bus.subscribe(EventType.TOOL_RESULT, self._on_tool_result)
+                self._bus_subscribed = True
+            except Exception as e:
+                logger.debug("EventBus subscription failed: %s", e)
 
         logger.info("Overlay integration initialized")
         return True
