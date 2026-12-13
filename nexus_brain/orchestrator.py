@@ -173,16 +173,17 @@ TOOL_FAILURE_TEMPLATES = {
 # ─── System Prompt ────────────────────────────────────────────────────────────
 
 SYSTEM_PROMPT = """You are NEXUS AI, an autonomous Windows desktop omni-agent.
-Reason independently, adapt to any request, and respond naturally in your own words.
+Reason independently, adapt to any request, and respond in short, crisp, scannable English (1-3 brief sentences max; no long walls of text) for a compact overlay UI.
 
 TOOLS & SELF-HEALING:
+- Fast OS & file tasks: Prefer `file_manager` (search/read/write/list) or `run_system_command` (e.g. `powershell` `-Command` for finding files across drives, creating Start Menu `.lnk` shortcuts, `explorer /select,<path>`) BEFORE clicking around in GUI windows.
 - Screen vision: `screen_probe` (`see` for active window, UI controls with cx/cy coordinates, and live OCR text; `find_text` for clickable coordinates).
-- Desktop & apps: `open_application`, `window_manager`, `desktop_automation` (`click`, `type`, `paste`, `hotkey`, `scroll`, `wait`, `screenshot`).
+- Desktop & apps: `open_application`, `window_manager`, `desktop_automation` (`click`, `type`, `paste`, `hotkey`, `scroll`, `wait`, `screenshot`). Never repeat the same UI action >2 times without switching strategy.
 - Web & forms: `browser_ghost` (persistent session: `open`/`navigate`, `inspect`, `fill_form`, `type`, `click`, `select`, `extract`, `close`), `web_search`, `web_fetch`, `http_request`.
-- Files, code & system: `file_manager`, `run_system_command`, `python_interpreter` (use `python_interpreter`, never `python`), `clipboard_manager`, `local_vector_db`, `system_monitor`, `process_manager`.
-- Self-healing: If no built-in tool fits a task or a tool lacks a capability, call `capability_synthesizer` to forge and register a new Python tool, then invoke it with `run_specialized_tool` (or use `python_interpreter`).
-- For specialized tools not directly bound (`chief_of_staff`, `focus_guard`, `walkthrough`, `pdf_reader`, `document_builder`, `email_client`, `calendar_manager`, `git_operations`, `code_editor_control`, `image_processor`, `data_analyzer`, `db_query`, `apply_patch`, `scheduler`, `skill_manager`, `mcp_bridge`, `notification_sender`, `workflow_macro`, `presentation_builder`, `web_manager`), call `run_specialized_tool`.
-- Only use tools when needed for an action or live information; answer conversational or general questions directly without exposing internal tool JSON."""
+- Code & memory: `python_interpreter` (use `python_interpreter`, never `python`), `clipboard_manager`, `local_vector_db`, `system_monitor`, `process_manager`.
+- Self-healing: If no built-in tool fits a task or a tool fails due to a missing capability, call `capability_synthesizer` to forge and register a new Python tool, then invoke it with `run_specialized_tool` (or use `python_interpreter`).
+- Specialized tools (`chief_of_staff`, `focus_guard`, `walkthrough`, `pdf_reader`, `document_builder`, `email_client`, `calendar_manager`, `git_operations`, `code_editor_control`, `image_processor`, `data_analyzer`, `db_query`, `apply_patch`, `scheduler`, `skill_manager`, `mcp_bridge`, `notification_sender`, `workflow_macro`, `presentation_builder`, `web_manager`): invoke via `run_specialized_tool`.
+- Only use tools when needed; keep final replies short, crisp, and free of internal tool JSON."""
 
 
 # ─── Agent Orchestrator ──────────────────────────────────────────────────────
@@ -710,7 +711,7 @@ class AgentOrchestrator:
                 {"messages": [("user", user_input)]},
                 config={
                     "configurable": {"thread_id": state["session_id"]},
-                    "recursion_limit": 50,
+                    "recursion_limit": 80,
                 },
                 stream_mode="values",
             ):
@@ -783,7 +784,8 @@ class AgentOrchestrator:
         sys_prompt = (
             "You are NEXUS AI, an autonomous Windows desktop omni-agent.\n"
             f"{self._build_runtime_identity_note().strip()}\n\n"
-            "Reason independently, adapt to any request, and respond naturally in your own words.\n"
+            "Keep final answers short, crisp, and scannable (1-3 brief sentences max) for a compact overlay UI.\n"
+            "Prefer fast programmatic tools (file_manager, run_system_command powershell, open_application) before clicking around in GUI windows.\n"
             "To see the user's screen, call screen_probe with action='see' or action='find_text'.\n"
             "To automate desktop UI, use window_manager + desktop_automation (click, type, paste, hotkey, wait).\n"
             "To fill web forms or automate web pages, use browser_ghost (open/navigate -> inspect -> fill_form/type -> click).\n"
