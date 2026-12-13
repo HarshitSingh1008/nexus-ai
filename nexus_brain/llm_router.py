@@ -663,10 +663,14 @@ class LLMRouter(TestableSingleton):
         with secret scrubbing, Vision Privacy Gate, and resilient failover:
         Groq -> NVIDIA NIM / OpenRouter :free -> Local Ollama -> Local llama.cpp.
         """
+        if not messages or not any(str(m.get("content") or "").strip() for m in messages if m.get("role") == "user"):
+            raise ValueError("Handoff[orchestrator->llm_router] refused empty user messages in generate()")
+
         last_user = next(
             (str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"),
             "",
         )
+        logger.debug("Handoff[llm_router.generate] role=%s msgs=%d user_chars=%d", role, len(messages), len(last_user))
         resolved_role = self.resolve_lane(role, query=last_user)
         temp = temperature if temperature is not None else self._settings.LLM_TEMPERATURE
         if max_tokens is not None:
@@ -675,7 +679,7 @@ class LLMRouter(TestableSingleton):
             from nexus_brain.complexity import adjust_tokens_for_model, score_complexity
 
             comp = score_complexity(last_user)
-            target_m = model or self._resolve_model(resolved_role)
+            target_m = model or await asyncio.to_thread(self._resolve_model, resolved_role)
             max_tok = min(self._settings.LLM_MAX_TOKENS, adjust_tokens_for_model(comp.suggested_max_tokens, target_m))
         start = time.perf_counter()
 
@@ -710,7 +714,7 @@ class LLMRouter(TestableSingleton):
         metrics = get_metrics_collector()
         request_tags = {"role": resolved_role, "prefer_provider": prefer_provider or "auto"}
 
-        model_order = self._get_model_order(resolved_role)
+        model_order = await asyncio.to_thread(self._get_model_order, resolved_role)
         if prefer_provider == "ollama":
             model_order = self._get_lane_local_models(resolved_role)
         elif prefer_provider == "groq":
@@ -867,15 +871,19 @@ class LLMRouter(TestableSingleton):
         Yields:
             Token strings as they arrive.
         """
+        if not messages or not any(str(m.get("content") or "").strip() for m in messages if m.get("role") == "user"):
+            raise ValueError("Handoff[orchestrator->llm_router] refused empty user messages in stream()")
+
         last_user = next(
             (str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"),
             "",
         )
+        logger.debug("Handoff[llm_router.stream] role=%s msgs=%d user_chars=%d", role, len(messages), len(last_user))
         resolved_role = self.resolve_lane(role, query=last_user)
         temp = temperature if temperature is not None else self._settings.LLM_TEMPERATURE
         max_tok = max_tokens if max_tokens is not None else self._settings.LLM_MAX_TOKENS
 
-        model_order = self._get_model_order(resolved_role)
+        model_order = await asyncio.to_thread(self._get_model_order, resolved_role)
         last_error = "No models available"
 
         for model_name in model_order:

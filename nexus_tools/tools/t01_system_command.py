@@ -13,6 +13,7 @@ Executes whitelisted CLI commands via subprocess with strict security:
 import json
 import logging
 import subprocess
+import sys
 import time
 from typing import Optional, List, Dict, Any
 from langchain_core.tools import tool
@@ -153,7 +154,20 @@ def run_system_command(
     
     try:
         import os
-        cmd_list = [command] + [str(a) for a in args]
+        is_win_echo = sys.platform.startswith("win") and command == "echo"
+        if is_win_echo:
+            for arg in args:
+                arg_s = str(arg)
+                if any(ch in arg_s for ch in ("&", "|", ">", "<", ";", "`", "\n", "\r")):
+                    return json.dumps({
+                        "success": False,
+                        "result": None,
+                        "error": f"Disallowed shell metacharacter in echo argument: {arg_s}",
+                        "returncode": -1,
+                    })
+            cmd_list = ["cmd", "/c", "echo"] + [str(a) for a in args]
+        else:
+            cmd_list = [command] + [str(a) for a in args]
         safe_env = {
             k: os.environ[k]
             for k in (

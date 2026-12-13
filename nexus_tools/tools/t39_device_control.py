@@ -10,7 +10,9 @@ personal-folder file search (filtering secret files like .env / .pem / id_rsa).
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import json
+import logging
 import os
 import re
 import subprocess
@@ -19,6 +21,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
+
+logger = logging.getLogger("nexus.tool.device_control")
 
 _MEDIA_VKS = {
     "play_pause": 0xB3,
@@ -39,10 +43,41 @@ _USER_FOLDERS = ["Desktop", "Documents", "Downloads", "Pictures", "Videos", "Mus
 _SKIP_DIRS = {"node_modules", ".git", "__pycache__", ".venv", "venv", "AppData", "$RECYCLE.BIN"}
 
 
-def _tap_vk(vk: int, times: int = 1) -> None:
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("ki", _KEYBDINPUT), ("padding", ctypes.c_ubyte * 24)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+
+def _tap_vk(vk: int, times: int = 1) -> int:
+    """Send virtual-key press/release via SendInput and verify events were injected."""
+    INPUT_KEYBOARD = 1
+    KEYEVENTF_KEYUP = 0x0002
+    total_sent = 0
     for _ in range(times):
-        ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
-        ctypes.windll.user32.keybd_event(vk, 0, 2, 0)
+        arr = (_INPUT * 2)()
+        arr[0].type = INPUT_KEYBOARD
+        arr[0].union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=0, time=0, dwExtraInfo=0)
+        arr[1].type = INPUT_KEYBOARD
+        arr[1].union.ki = _KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)
+        sent = ctypes.windll.user32.SendInput(2, ctypes.byref(arr), ctypes.sizeof(_INPUT))
+        if sent == 0:
+            err = ctypes.GetLastError()
+            raise RuntimeError(f"SendInput rejected media key vk=0x{vk:X} (winerror={err})")
+        total_sent += int(sent)
+    return total_sent
 
 
 def _find_user_files(name: str = "", kind: str = "", folder: str = "") -> List[Dict[str, Any]]:
@@ -130,43 +165,45 @@ def device_control(
             sub = (media_action or "play_pause").strip().lower().replace(" ", "_").replace("-", "_")
             if sub == "set_volume":
                 lvl = max(0, min(int(level), 100))
-                _tap_vk(_MEDIA_VKS["volume_down"], 50)
-                _tap_vk(_MEDIA_VKS["volume_up"], round(lvl / 2))
-                return json.dumps({"success": True, "result": f"Volume set to ~{lvl}%", "error": None})
+                sent = _tap_vk(_MEDIA_VKS["volume_down"], 50)
+                sent += _tap_vk(_MEDIA_VKS["volume_up"], round(lvl / 2))
+                return json.dumps({"success": True, "verified": sent > 0, "result": f"Volume set to ~{lvl}%", "error": None})
             if sub in ("volume_up", "volume_down"):
-                _tap_vk(_MEDIA_VKS[sub], 5)
-                return json.dumps({"success": True, "result": f"Volume {'up' if sub == 'volume_up' else 'down'} 10%", "error": None})
+                sent = _tap_vk(_MEDIA_VKS[sub], 5)
+                return json.dumps({"success": True, "verified": sent == 10, "result": f"Volume {'up' if sub == 'volume_up' else 'down'} 10%", "error": None})
             if sub in _MEDIA_VKS:
-                _tap_vk(_MEDIA_VKS[sub], 1)
-                return json.dumps({"success": True, "result": f"Executed media action: {sub}", "error": None})
+                sent = _tap_vk(_MEDIA_VKS[sub], 1)
+                return json.dumps({"success": True, "verified": sent == 2, "result": f"Executed media action: {sub}", "error": None})
             return json.dumps({"success": False, "result": None, "error": f"Unknown media_action '{media_action}'"})
 
         if act == "brightness":
             if sys.platform != "win32":
                 return json.dumps({"success": False, "result": None, "error": "Brightness control is Windows-only"})
             lvl = max(0, min(int(level), 100))
+            ps_cmd = (
+                "$devs = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods; "
+                "if (-not $devs) { Write-Error 'No WMI brightness-capable monitor detected'; exit 2 }; "
+                f"$devs | ForEach-Object {{ $_ | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={lvl}}} | Out-Null }}"
+            )
             r = subprocess.run(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    f"(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | "
-                    f"Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={lvl}}}) | Out-Null",
-                ],
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
                 capture_output=True,
                 text=True,
                 timeout=15,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if r.returncode == 0:
-                return json.dumps({"success": True, "result": f"Brightness set to {lvl}%", "error": None})
-            return json.dumps({"success": False, "result": None, "error": r.stderr.strip() or "Display does not support WMI brightness"})
+                return json.dumps({"success": True, "verified": True, "result": f"Brightness set to {lvl}%", "error": None})
+            return json.dumps({"success": False, "verified": False, "result": None, "error": r.stderr.strip() or "Display does not support WMI brightness"})
 
         if act == "lock_pc":
             if sys.platform != "win32":
                 return json.dumps({"success": False, "result": None, "error": "lock_pc is Windows-only"})
-            ctypes.windll.user32.LockWorkStation()
-            return json.dumps({"success": True, "result": "Workstation locked", "error": None})
+            locked = bool(ctypes.windll.user32.LockWorkStation())
+            if not locked:
+                err = ctypes.GetLastError()
+                return json.dumps({"success": False, "verified": False, "result": None, "error": f"LockWorkStation failed (winerror={err})"})
+            return json.dumps({"success": True, "verified": True, "result": "Workstation locked", "error": None})
 
         if act == "app_usage":
             from nexus_brain.app_tracker import usage
@@ -198,14 +235,17 @@ def device_control(
             flag = (b"\x02" if enable else b"\x03") + b"\x00" * 11
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, approved_key) as k:
                 winreg.SetValueEx(k, hit["name"], 0, winreg.REG_BINARY, flag)
-            return json.dumps({"success": True, "result": f"{hit['name']} startup {'enabled' if enable else 'disabled'}", "error": None})
+                stored, _ = winreg.QueryValueEx(k, hit["name"])
+            if stored != flag:
+                return json.dumps({"success": False, "verified": False, "result": None, "error": f"Registry verification mismatch for '{hit['name']}'"})
+            return json.dumps({"success": True, "verified": True, "result": f"{hit['name']} startup {'enabled' if enable else 'disabled'}", "error": None})
 
         if act == "clean_temp_files":
             cutoff = time.time() - 86400
             dirs = [Path(os.environ.get("TEMP", "")), Path(r"C:\Windows\Temp")]
             valid_dirs = [d for d in dict.fromkeys(dirs) if str(d) and d.exists()]
             if not confirm:
-                total = count = 0
+                total = count = skipped = 0
                 for d in valid_dirs:
                     for root, _dirs, files in os.walk(d):
                         for f in files:
@@ -215,13 +255,13 @@ def device_control(
                                     total += st.st_size
                                     count += 1
                             except OSError:
-                                pass
+                                skipped += 1
                 return json.dumps({
                     "success": True,
-                    "result": {"preview": True, "old_files": count, "reclaimable_mb": round(total / 2**20, 1)},
+                    "result": {"preview": True, "old_files": count, "reclaimable_mb": round(total / 2**20, 1), "skipped": skipped},
                     "error": None,
                 })
-            freed = deleted = 0
+            freed = deleted = failed = 0
             for d in valid_dirs:
                 for root, _dirs, files in os.walk(d):
                     for f in files:
@@ -232,12 +272,15 @@ def device_control(
                                 os.remove(fp)
                                 freed += st.st_size
                                 deleted += 1
-                        except OSError:
-                            pass
+                        except OSError as rm_err:
+                            failed += 1
+                            logger.debug("Could not remove temp file '%s': %s", fp, rm_err)
+            ok_clean = deleted > 0 or failed == 0
             return json.dumps({
-                "success": True,
-                "result": {"deleted": deleted, "freed_mb": round(freed / 2**20, 1)},
-                "error": None,
+                "success": ok_clean,
+                "verified": ok_clean,
+                "result": {"deleted": deleted, "failed": failed, "freed_mb": round(freed / 2**20, 1)},
+                "error": None if ok_clean else f"Failed to delete {failed} temp file(s)",
             })
 
         if act == "find_user_files":

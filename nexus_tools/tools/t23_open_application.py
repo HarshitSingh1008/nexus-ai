@@ -257,15 +257,22 @@ def _enum_windows() -> List[Dict[str, Any]]:
     return windows
 
 
-def _find_window_by_title(patterns: List[str], class_names: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+def _find_window_by_title(
+    patterns: List[str],
+    class_names: Optional[List[str]] = None,
+    exclude_hwnds: Optional[set] = None,
+) -> Optional[Dict[str, Any]]:
     """Find a visible window whose title or Win32 class matches any pattern."""
     windows = _enum_windows()
     cls_set = {c.lower() for c in (class_names or [])}
+    excluded = exclude_hwnds or set()
     for w in windows:
+        if w.get("hwnd") in excluded:
+            continue
         if cls_set and w.get("class_name", "").lower() in cls_set:
             return w
         for pattern in patterns:
-            if pattern.lower() in w["title"].lower():
+            if pattern and pattern.lower() in w["title"].lower():
                 return w
     return None
 
@@ -397,6 +404,19 @@ def open_application(name: str) -> str:
     """
     start_time = time.perf_counter()
     name_lower = name.strip().lower()
+    if not name_lower:
+        return json.dumps({
+            "success": False,
+            "result": None,
+            "error": "Application name is empty.",
+            "verified": False,
+            "verification_detail": "",
+            "launch_method": "none",
+            "pid": None,
+            "duration_ms": 0.0,
+        })
+
+    before_hwnds = {w["hwnd"] for w in _enum_windows()}
     
     # Look up alias
     alias = APP_ALIASES.get(name_lower)
@@ -459,7 +479,7 @@ def open_application(name: str) -> str:
                     launch_method = f"startfile:{exe}"
                     break
         
-        # Strategy 5: Shell 'start' command
+        # Strategy 5: Shell 'start' command (only for known aliases)
         if not launch_success:
             for exe in alias.get("executables", []):
                 tried_methods.append(f"shell:start {exe}")
@@ -467,30 +487,20 @@ def open_application(name: str) -> str:
                     launch_success = True
                     launch_method = f"shell:start {exe}"
                     break
-        
-        # Strategy 6: Start Menu .lnk search (last resort)
-        if not launch_success:
-            for start_name in alias.get("start_menu_names", []):
-                tried_methods.append(f"start_menu:{start_name}")
-                # This is complex; skip for now, rely on above methods
     
     else:
-        # No alias — try direct launch
-        tried_methods.append(f"direct:{name_lower}")
-        if _launch_via_os_startfile(name_lower):
+        # No alias — never blindly fire `cmd /c start` on unverified strings (hangs modal error dialog)
+        tried_methods.append(f"which:{name_lower}")
+        path = shutil.which(name_lower) or (name_lower if Path(name_lower).exists() else None)
+        if path:
+            pid = _launch_via_popen_detached([path])
+            if pid:
+                launched_pid = pid
+                launch_success = True
+                launch_method = f"popen:{path}"
+        elif _launch_via_os_startfile(name_lower):
             launch_success = True
             launch_method = f"startfile:{name_lower}"
-        elif sys.platform.startswith("win") and _launch_via_shell_start(name_lower):
-            launch_success = True
-            launch_method = f"shell:start {name_lower}"
-        else:
-            path = shutil.which(name_lower)
-            if path:
-                pid = _launch_via_popen_detached([path])
-                if pid:
-                    launched_pid = pid
-                    launch_success = True
-                    launch_method = f"popen:{path}"
     
     # Verification phase (poll up to 5 seconds)
     verified = False
@@ -500,12 +510,15 @@ def open_application(name: str) -> str:
     verify_process_names = alias.get("verify_process_names", [name_lower + ".exe"]) if alias else [name_lower + ".exe"]
     
     if launch_success:
-        # Poll for window or process
+        # Poll for NEW window, matching process started after launch, or alive child PID
         for _i in range(50):  # 50 * 100ms = 5s
             time.sleep(0.1)
             
-            # Check window (case-insensitive partial match or Win32 class)
-            window = _find_window_by_title(verify_window_titles, class_names=verify_window_classes)
+            window = _find_window_by_title(
+                verify_window_titles,
+                class_names=verify_window_classes,
+                exclude_hwnds=before_hwnds,
+            )
             if window:
                 verified = True
                 verification_detail = f"Window found: '{window['title']}' (PID {window['pid']})"
@@ -513,8 +526,7 @@ def open_application(name: str) -> str:
                     launched_pid = window["pid"]
                 break
             
-            # Check process
-            proc = _find_process_by_name(verify_process_names, start_time - 2.0)  # Allow 2s before start
+            proc = _find_process_by_name(verify_process_names, start_time - 1.0)
             if proc:
                 verified = True
                 verification_detail = f"Process found: {proc['name']} (PID {proc['pid']})"
@@ -522,36 +534,43 @@ def open_application(name: str) -> str:
                     launched_pid = proc["pid"]
                 break
             
-            # If we have a launched PID, check if it's still alive
             if launched_pid and _is_pid_alive(launched_pid):
                 verified = True
                 verification_detail = f"Launched process alive (PID {launched_pid})"
                 break
+
+        # Known alias fallback: app may have opened a tab inside an already-running single-instance window
+        if not verified and alias:
+            existing_win = _find_window_by_title(verify_window_titles, class_names=verify_window_classes)
+            if existing_win:
+                verified = True
+                verification_detail = f"Existing window active: '{existing_win['title']}' (PID {existing_win['pid']})"
+                launched_pid = launched_pid or existing_win["pid"]
     
     duration_ms = (time.perf_counter() - start_time) * 1000
     
-    if not launch_success:
+    if not launch_success or not verified:
+        err_detail = (
+            f"Failed to launch '{name}'. Tried: {', '.join(tried_methods)}"
+            if not launch_success
+            else f"Launch attempted via {launch_method} for '{name}', but no matching window or process appeared."
+        )
         return json.dumps({
             "success": False,
             "result": None,
-            "error": f"Failed to launch '{name}'. Tried: {', '.join(tried_methods)}",
+            "error": err_detail,
             "verified": False,
-            "verification_detail": "",
-            "launch_method": "none",
-            "pid": None,
+            "verification_detail": verification_detail,
+            "launch_method": launch_method,
+            "pid": launched_pid,
             "duration_ms": round(duration_ms, 1),
         })
     
-    if verified:
-        result_msg = f"Launched {name_lower} (verified: {verification_detail})"
-    else:
-        result_msg = f"Launched {name_lower} via {launch_method} (window/process not yet confirmed)"
-    
     return json.dumps({
         "success": True,
-        "result": result_msg,
+        "result": f"Launched {name_lower} (verified: {verification_detail})",
         "error": None,
-        "verified": verified,
+        "verified": True,
         "verification_detail": verification_detail,
         "launch_method": launch_method,
         "pid": launched_pid,
@@ -563,9 +582,8 @@ def open_application(name: str) -> str:
 
 def validate_tool_schema() -> Tuple[bool, str]:
     """Validate this tool has proper schema and description."""
-    
-    # Check docstring exists and is meaningful
-    doc = open_application.__doc__ or ""
+    target = getattr(open_application, "func", open_application)
+    doc = getattr(target, "__doc__", None) or getattr(open_application, "description", "") or ""
     if not doc.strip():
         return False, "open_application: missing docstring"
     

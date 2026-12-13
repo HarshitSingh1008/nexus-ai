@@ -146,8 +146,9 @@ class AudioCapture(ServiceBase):
         self._barge_in_streak: int = 0
         self._barge_in_enabled: bool = True
 
-        # Device info
+        # Device info & last failure diagnostics
         self._device_info: Optional[Dict] = None
+        self.last_error: Optional[str] = None
 
     def set_barge_in_handler(
         self,
@@ -231,15 +232,28 @@ class AudioCapture(ServiceBase):
         if device_idx is None:
             device_idx = sd.default.device[0]  # Default input
         
+        if device_idx is None or (isinstance(device_idx, int) and device_idx < 0):
+            # Fall back to first working input device if default device index is unset (-1)
+            inputs = self.list_devices()
+            if not inputs:
+                self.last_error = "No microphone input devices found on this system."
+                raise RuntimeError(self.last_error)
+            device_idx = inputs[0]["index"]
+
         # Get device info
         try:
             info = sd.query_devices(device_idx, "input")
+            if int(info.get("max_input_channels", 0) or 0) <= 0:
+                self.last_error = f"Selected device '{info.get('name', device_idx)}' has 0 input channels."
+                raise RuntimeError(self.last_error)
             self._device_info = {
                 "index": device_idx,
                 "name": info["name"],
                 "max_input_channels": info["max_input_channels"],
                 "default_samplerate": info["default_samplerate"],
             }
+        except RuntimeError:
+            raise
         except Exception as e:
             logger.warning(f"Could not query device {device_idx}: {e}")
             self._device_info = {"index": device_idx}
@@ -322,13 +336,17 @@ class AudioCapture(ServiceBase):
     
     def ensure_started(self) -> bool:
         """Synchronously ensure the sounddevice input stream is running."""
+        self.last_error = None
         if self._running and self._stream is not None:
             return True
         try:
             self._start_stream()
             return True
         except Exception as e:
-            logger.error("Failed to start audio capture stream: %s", e)
+            self.last_error = f"{type(e).__name__}: {e}"
+            self._running = False
+            self._stream = None
+            logger.error("Failed to start audio capture stream: %s", e, exc_info=True)
             return False
 
     def capture_once(
@@ -338,21 +356,22 @@ class AudioCapture(ServiceBase):
         silence_timeout: float = 0.7,
         min_speech_duration: float = 0.3,
         on_frame: Optional[Callable[[bytes], None]] = None,
-    ) -> None:
+    ) -> bool:
         """
         Capture one utterance with VAD endpointing (push-to-talk).
         
         Runs in background thread, calls callback(transcript) when done.
+        Returns True if capture session started, False otherwise.
         """
         if not self.ensure_started():
             if callback:
                 callback("")
-            return
+            return False
 
         with self._session_lock:
             if self._capture_session and self._capture_session.active:
                 logger.warning("Capture session already active")
-                return
+                return False
             
             session = _CaptureSession(
                 capture=self,
@@ -365,6 +384,7 @@ class AudioCapture(ServiceBase):
             )
             self._capture_session = session
             session.start()
+            return True
     
     def stop_capture(self) -> None:
         """Stop current capture session."""
@@ -471,16 +491,25 @@ class _CaptureSession:
             # Notify UI we're listening
             # (UI state is set by caller before calling capture_once)
             
+            frames_received = 0
             while self.active and not self._stop_event.is_set():
                 # Check max duration
-                if time.time() - self._session_start_time > self.max_duration:
+                elapsed = time.time() - self._session_start_time
+                if elapsed > self.max_duration:
                     logger.info("Max duration reached, finalizing")
                     break
-                
+                if frames_received == 0 and elapsed > 3.0:
+                    self.capture.last_error = (
+                        "Microphone stream opened but no audio frames arrived (check mute/device permissions)."
+                    )
+                    logger.error(self.capture.last_error)
+                    break
+
                 # Get frame
                 frame = self.capture.get_frame(timeout=0.1)
                 if frame is None:
                     continue
+                frames_received += 1
 
                 if self.on_frame:
                     try:

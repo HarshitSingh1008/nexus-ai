@@ -136,10 +136,66 @@ class TaskPlanner:
         result = await planner.execute(plan, tool_executor)
     """
     
+    MAX_NODES: int = 20
+    MAX_DEPTH: int = 3
+
     def __init__(self):
         self._settings = get_settings()
         self._max_parallel = self._settings.PARALLEL_TOOL_WORKERS
         self._semaphore = asyncio.Semaphore(self._max_parallel)
+
+    @staticmethod
+    def _enforce_law_1_1_limits(nodes: List[DAGNode]) -> List[DAGNode]:
+        """
+        Enforce LAW 1.1 hard circuit breakers on DAG decompositions:
+          - Maximum 20 sub-goal nodes (`MAX_NODES = 20`)
+          - Maximum dependency chain depth 3 (`MAX_DEPTH = 3`, i.e. <= 3 dependency levels)
+        """
+        capped = list(nodes[: TaskPlanner.MAX_NODES])
+        if len(nodes) > TaskPlanner.MAX_NODES:
+            logger.warning(
+                "LAW 1.1 circuit breaker: truncated DAG from %d to %d nodes",
+                len(nodes),
+                TaskPlanner.MAX_NODES,
+            )
+
+        valid_ids = {n["id"] for n in capped}
+        node_map = {n["id"]: n for n in capped}
+        depth_memo: Dict[str, int] = {}
+
+        def _depth(nid: str, visiting: Set[str]) -> int:
+            if nid in depth_memo:
+                return depth_memo[nid]
+            if nid in visiting:
+                return TaskPlanner.MAX_DEPTH + 1
+            visiting.add(nid)
+            node = node_map.get(nid)
+            deps = [d for d in (node.get("dependencies", []) if node else []) if d in valid_ids]
+            d_val = 1 + max((_depth(d, visiting) for d in deps), default=0) if deps else 1
+            visiting.discard(nid)
+            depth_memo[nid] = d_val
+            return d_val
+
+        bounded: List[DAGNode] = []
+        for n in capped:
+            nid = n["id"]
+            n_copy = dict(n)
+            n_copy["dependencies"] = [d for d in n.get("dependencies", []) if d in valid_ids]
+            d = _depth(nid, set())
+            if d > TaskPlanner.MAX_DEPTH:
+                logger.warning(
+                    "LAW 1.1 circuit breaker: pruning node '%s' dependencies (depth %d > max %d)",
+                    nid,
+                    d,
+                    TaskPlanner.MAX_DEPTH,
+                )
+                # Keep only dependencies whose own depth < MAX_DEPTH so chain stays <= MAX_DEPTH
+                n_copy["dependencies"] = [
+                    dep for dep in n_copy["dependencies"] if depth_memo.get(dep, 1) < TaskPlanner.MAX_DEPTH
+                ]
+                depth_memo.pop(nid, None)
+            bounded.append(DAGNode(**n_copy))
+        return bounded
     
     async def plan(
         self,
@@ -226,6 +282,8 @@ class TaskPlanner:
                 can_fail_safely=bool(n.get("can_fail_safely", False)),
                 estimated_duration_ms=n.get("estimated_duration_ms", 2000),
             ))
+
+        nodes = self._enforce_law_1_1_limits(nodes)
         
         # Compute critical path and parallelization
         critical_path = self._compute_critical_path(nodes)

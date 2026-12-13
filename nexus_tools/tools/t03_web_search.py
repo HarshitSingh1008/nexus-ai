@@ -47,27 +47,31 @@ def get_weather(location: str) -> Dict[str, Any]:
 
     place_q = str(location or "").strip()[:100]
     if not place_q:
-        return {"error": "No location provided"}
-    geo = httpx.get(
-        "https://geocoding-api.open-meteo.com/v1/search",
-        params={"name": place_q, "count": 1, "language": "en"},
-        timeout=15,
-    ).json()
-    if not geo.get("results"):
-        return {"error": f"Place not found: {place_q}"}
-    place = geo["results"][0]
-    wx = httpx.get(
-        "https://api.open-meteo.com/v1/forecast",
-        params={
-            "latitude": place["latitude"],
-            "longitude": place["longitude"],
-            "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
-            "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
-            "timezone": "auto",
-            "forecast_days": 2,
-        },
-        timeout=15,
-    ).json()
+        return {"success": False, "error": "No location provided"}
+    try:
+        geo = httpx.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": place_q, "count": 1, "language": "en"},
+            timeout=5.0,
+        ).json()
+        if not geo.get("results"):
+            return {"success": False, "error": f"Place not found: {place_q}"}
+        place = geo["results"][0]
+        wx = httpx.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": place["latitude"],
+                "longitude": place["longitude"],
+                "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
+                "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
+                "timezone": "auto",
+                "forecast_days": 2,
+            },
+            timeout=5.0,
+        ).json()
+    except Exception as exc:
+        logger.warning("get_weather failed for '%s': %s", place_q, exc)
+        return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
     cur, day = wx.get("current", {}), wx.get("daily", {})
     place_label = f"{place.get('name')}, {place.get('admin1', '')}, {place.get('country', '')}".replace(", ,", ",")
     return {

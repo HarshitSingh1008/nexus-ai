@@ -77,15 +77,62 @@ def pdf_reader(
         })
 
 
+def _extract_with_pypdf2(pdf_path: Path, page_start: int, page_end: Optional[int]) -> str:
+    """Fallback text extraction using PyPDF2 when PyMuPDF (fitz) is absent."""
+    try:
+        from PyPDF2 import PdfReader
+    except ImportError:
+        return json.dumps({
+            "success": False,
+            "result": None,
+            "error": "Neither PyMuPDF (fitz) nor PyPDF2 is installed.",
+        })
+
+    reader = PdfReader(str(pdf_path))
+    total_pages = len(reader.pages)
+    if total_pages == 0:
+        return json.dumps({
+            "success": True,
+            "result": "(No pages in PDF)",
+            "error": None,
+            "metadata": {"total_pages": 0, "extracted_pages": 0, "method": "pypdf2", "file": str(pdf_path)},
+        })
+    if page_end is None or page_end > total_pages:
+        page_end = total_pages
+    page_start = max(0, min(page_start, total_pages - 1))
+    page_end = min(page_end, total_pages)
+    if page_start >= page_end:
+        return json.dumps({
+            "success": False,
+            "result": None,
+            "error": f"Invalid page range: {page_start} to {page_end}. PDF has {total_pages} pages.",
+        })
+    pages_to_read = min(page_end - page_start, MAX_PAGES)
+    text_parts = []
+    for i in range(page_start, page_start + pages_to_read):
+        txt = (reader.pages[i].extract_text() or "").strip()
+        if txt:
+            text_parts.append(f"--- Page {i + 1} ---\n{txt}")
+    return json.dumps({
+        "success": True,
+        "result": "\n\n".join(text_parts) if text_parts else "(No text content found)",
+        "error": None,
+        "metadata": {
+            "total_pages": total_pages,
+            "extracted_pages": pages_to_read,
+            "page_range": f"{page_start + 1}-{page_start + pages_to_read}",
+            "method": "pypdf2",
+            "file": str(pdf_path),
+        },
+    })
+
+
 def _extract_with_pymupdf(pdf_path: Path, page_start: int, page_end: Optional[int]) -> str:
-    """Extract text using PyMuPDF (fitz)."""
+    """Extract text using PyMuPDF (fitz), falling back to PyPDF2."""
     try:
         import fitz  # PyMuPDF
     except ImportError:
-        return json.dumps({
-            "success": False, "result": None,
-            "error": "PyMuPDF not installed. Install with: pip install PyMuPDF"
-        })
+        return _extract_with_pypdf2(pdf_path, page_start, page_end)
     
     doc = fitz.open(str(pdf_path))
     total_pages = len(doc)

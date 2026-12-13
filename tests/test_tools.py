@@ -155,9 +155,11 @@ class TestToolRegistration:
         reg = get_tool_registry()
 
         def tool1() -> str:
+            """Builtin test tool."""
             return "1"
 
         def tool2() -> str:
+            """Plugin test tool."""
             return "2"
 
         reg.register(tool1, source="builtin")

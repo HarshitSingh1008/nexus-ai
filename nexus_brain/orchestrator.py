@@ -37,10 +37,87 @@ from nexus_brain.events import (
     emit_tool_call,
     emit_tool_result,
 )
-from nexus_tools.registry import get_tool_registry
+from nexus_tools.registry import (
+    extract_tool_description,
+    get_tool_registry,
+    is_tool_output_success,
+)
 from nexus_audio.tts_engine import get_tts_engine
 
 logger = logging.getLogger("nexus.orchestrator")
+
+_TOOL_LEAK_TOKEN_RE = re.compile(
+    r"(<think>|<tool_call>|<function=[\w.\-]+>|```\s*tool\b|\{\s*\"(?:tool|function|tool_input)\"\s*:|^\s*(?:THOUGHT|ACTION|ACTION INPUT|OBSERVATION|TOOL CALL|FUNCTION_CALL)\s*:)",
+    re.I | re.M,
+)
+
+
+def contains_tool_leak(text: str) -> bool:
+    """Return True if *text* contains internal tool JSON, XML tags, or ReAct scaffolding."""
+    if not text:
+        return False
+    return bool(_TOOL_LEAK_TOKEN_RE.search(text))
+
+
+def sanitize_assistant_output(text: str) -> str:
+    """
+    Canonical UI-boundary sanitizer (Rule #3 / P1.7): strip `<think>`, `<tool_call>`,
+    `<function=...>`, fenced tool blocks, ReAct Thought/Action/Observation lines,
+    and standalone raw JSON tool payloads before any text reaches the user surface.
+    """
+    if not text:
+        return ""
+
+    cleaned = text
+    for pat in (
+        re.compile(r"<think>[\s\S]*?(?:</think>|$)", re.I),
+        re.compile(r"<tool_call>[\s\S]*?(?:</tool_call>|$)", re.I),
+        re.compile(r"<function=[\w.\-]+>[\s\S]*?(?:</function>|$)", re.I),
+        re.compile(r"```tool\b[\s\S]*?(?:```|$)", re.I),
+        re.compile(r'```(?:json)?\s*\{[\s\S]*?"(?:tool|function|tool_input|final)"[\s\S]*?```', re.I),
+    ):
+        cleaned = pat.sub("", cleaned)
+
+    cleaned = re.sub(
+        r"^\s*(?:TOOL CALL\s*:?|FUNCTION_CALL\s*:?|THOUGHT\s*:|ACTION\s*:|ACTION INPUT\s*:|OBSERVATION\s*:|PLAN\s*:).*$",
+        "",
+        cleaned,
+        flags=re.I | re.M,
+    )
+
+    kept_lines: List[str] = []
+    for line in cleaned.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict) and any(
+                    k in parsed for k in ("tool", "args", "function", "tool_input", "final")
+                ):
+                    if "final" in parsed and isinstance(parsed["final"], str):
+                        kept_lines.append(parsed["final"].strip())
+                    continue
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+            if '"tool"' in stripped or '"function"' in stripped:
+                continue
+        kept_lines.append(" ".join(line.split()))
+
+    cleaned = "\n".join(kept_lines).strip()
+    if cleaned.startswith("{") or cleaned.startswith("["):
+        try:
+            parsed_all = json.loads(cleaned)
+            if isinstance(parsed_all, dict) and "final" in parsed_all:
+                cleaned = str(parsed_all["final"]).strip()
+            else:
+                return ""
+        except (json.JSONDecodeError, TypeError, ValueError):
+            if any(tok in cleaned for tok in ('"tool"', '"args"', '"function"', '"tool_input"')):
+                return ""
+
+    return cleaned
 
 
 # ─── Routing Tier Enum ────────────────────────────────────────────────────────
@@ -135,8 +212,8 @@ def route_request(
             if hit.tool_name == "open_application" and "app_name" in args and "name" not in args:
                 args["name"] = args.pop("app_name")
             return RouteTier.DETERMINISTIC, hit.tool_name, args
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("ReflexRouter failed for '%s': %s", user_input[:60], exc, exc_info=True)
 
     # Tier 3: Planner (everything else)
     return RouteTier.PLANNER, None, None
@@ -192,7 +269,8 @@ class AgentOrchestrator:
 
     _settings: Any = field(default_factory=get_settings)
     _audit_logger: Any = field(default_factory=get_audit_logger)
-    _agent_executor: Any = field(default=None, init=False)
+    _agent_executor_val: Any = field(default=None, init=False, repr=False)
+    _planner_initialized: bool = field(default=False, init=False, repr=False)
     _tool_executor: Any = field(default=None, init=False)
     _llm_router: Any = field(default=None, init=False)
     _output_queue: Optional[asyncio.Queue] = field(default=None, init=False)
@@ -216,7 +294,8 @@ class AgentOrchestrator:
                 res = self._llm_router.get_active_model_info(role="planner")
                 if isinstance(res, dict):
                     info = res
-            except Exception:
+            except Exception as exc:
+                logger.debug("Runtime identity note lookup failed: %s", exc)
                 info = {}
         active_model = info.get("active_model") or getattr(self._settings, "PLANNER_MODEL", "openai/gpt-oss-120b")
         active_provider = info.get("active_provider") or ("groq" if os.environ.get("GROQ_API_KEY") or getattr(self._settings, "GROQ_API_KEY", None) else "ollama")
@@ -232,16 +311,23 @@ class AgentOrchestrator:
 
         if isinstance(func, BaseTool):
             orig_schema = func.args_schema
-            raw_desc = func.description or tool_name
+            raw_desc = func.description or ""
         else:
             tmp = StructuredTool.from_function(func)
             orig_schema = tmp.args_schema
-            raw_desc = tmp.description or (func.__doc__ or tool_name).strip()
+            raw_desc = tmp.description or ""
 
-        # Keep first line / <= 100 chars so bound tool schemas fit well under Groq's 7k ITPM cap
         if " - " in raw_desc:
             raw_desc = raw_desc.split(" - ", 1)[1]
-        short_desc = raw_desc.strip().splitlines()[0].strip()[:100] or tool_name
+        meta = registry.get_metadata(tool_name)
+        meta_desc = meta.description.strip() if (meta and meta.description) else ""
+        short_desc = (
+            raw_desc.strip().splitlines()[0].strip()[:100]
+            or meta_desc[:100]
+            or extract_tool_description(func)[:100]
+        )
+        if not short_desc:
+            raise ValueError(f"Tool '{tool_name}' produced a blank LangGraph description.")
 
         # Build a compact args_schema (keep field names, types, defaults; omit verbose prose)
         compact_schema = orig_schema
@@ -279,15 +365,10 @@ class AgentOrchestrator:
                     out = await orchestrator_ref._tool_executor(tool_name, kwargs, False)
                 else:
                     out = await registry.execute(tool_name, kwargs, False)
-                ok = True
-                try:
-                    parsed = json.loads(out)
-                    if isinstance(parsed, dict) and parsed.get("success") is False:
-                        ok = False
-                except Exception:
-                    pass
-                return str(out)
+                ok, _ = is_tool_output_success(out)
+                return json.dumps(out) if isinstance(out, dict) else str(out)
             except Exception as exc:
+                logger.error("Wrapped tool '%s' raised: %s", tool_name, exc, exc_info=True)
                 out = json.dumps({"success": False, "error": str(exc)})
                 return out
             finally:
@@ -306,28 +387,20 @@ class AgentOrchestrator:
         )
 
     def _init_agent(self):
-        """Initialize the LangGraph ReAct agent."""
-        from langchain_groq import ChatGroq
-        from langgraph.prebuilt import create_react_agent
+        """Wire fast runtime dependencies; defer heavy LangGraph/ChatGroq build until first planner turn."""
         from langgraph.checkpoint.memory import MemorySaver
 
-        # Get all registered tools (skip reloading if already loaded at boot)
         registry = get_tool_registry()
         if registry.tool_count() == 0:
             registry.load_builtin_tools()
 
-        # Create LLM router for chat-only path
         from nexus_brain.llm_router import get_llm_router
 
         self._llm_router = get_llm_router()
-
-        # Create checkpointer for conversation memory
         self._memory = MemorySaver()
-
-        # Initialize TTS engine
         self._tts_engine = get_tts_engine()
+        self._planner_initialized = False
 
-        # Keep the tool executor for direct tool calls and wrapped LangGraph tools
         async def tool_executor(
             tool_name: str, tool_input: Dict[str, Any], is_ui: bool
         ) -> str:
@@ -335,10 +408,43 @@ class AgentOrchestrator:
                 result = await registry.execute(tool_name, tool_input, is_ui)
                 return result
             except Exception as e:
-                logger.error(f"Tool execution failed for '{tool_name}': {e}")
+                logger.error(f"Tool execution failed for '{tool_name}': {e}", exc_info=True)
                 return json.dumps({"success": False, "error": str(e)})
 
         self._tool_executor = tool_executor
+
+    @property
+    def _agent_executor(self) -> Any:
+        if self._agent_executor_val is None and not self._planner_initialized:
+            self._ensure_planner_agent()
+        return self._agent_executor_val
+
+    @_agent_executor.setter
+    def _agent_executor(self, value: Any) -> None:
+        self._agent_executor_val = value
+        self._planner_initialized = True
+
+    def _ensure_planner_agent(self) -> None:
+        """Lazily build the LangGraph ChatGroq ReAct agent on first planner access."""
+        if self._agent_executor_val is not None or self._planner_initialized:
+            return
+        self._planner_initialized = True
+
+        registry = get_tool_registry()
+        if registry.tool_count() == 0:
+            registry.load_builtin_tools()
+
+        groq_key = os.environ.get("GROQ_API_KEY") or getattr(
+            get_settings(), "GROQ_API_KEY", None
+        )
+        planner_model = getattr(get_settings(), "PLANNER_MODEL", None) or "openai/gpt-oss-120b"
+        if not groq_key:
+            logger.warning("GROQ_API_KEY not set — using adaptive ReAct loop with LLM router")
+            self._agent_executor_val = None
+            return
+
+        from langchain_groq import ChatGroq
+        from langgraph.prebuilt import create_react_agent
 
         _CORE_PLANNER_TOOLS = (
             "screen_probe",
@@ -387,13 +493,22 @@ class AgentOrchestrator:
                 payload = args or {}
                 await emit_tool_call(req_id, name, payload)
                 t0 = time.perf_counter()
-                if orchestrator_ref._tool_executor is not None:
-                    out = await orchestrator_ref._tool_executor(name, payload, False)
-                else:
-                    out = await registry.execute(name, payload, False)
-                dur_ms = (time.perf_counter() - t0) * 1000
-                await emit_tool_result(req_id, name, True, str(out)[:500], dur_ms)
-                return str(out)
+                ok = False
+                out = ""
+                try:
+                    if orchestrator_ref._tool_executor is not None:
+                        out = await orchestrator_ref._tool_executor(name, payload, False)
+                    else:
+                        out = await registry.execute(name, payload, False)
+                    ok, _ = is_tool_output_success(out)
+                    return json.dumps(out) if isinstance(out, dict) else str(out)
+                except Exception as exc:
+                    logger.error("Specialized tool '%s' failed: %s", name, exc, exc_info=True)
+                    out = json.dumps({"success": False, "error": str(exc)})
+                    return out
+                finally:
+                    dur_ms = (time.perf_counter() - t0) * 1000
+                    await emit_tool_result(req_id, name, ok, str(out)[:500], dur_ms)
 
             def _run_specialized_sync(name: str, args: Optional[Dict[str, Any]] = None) -> str:
                 return registry.execute_sync(name, args or {})
@@ -411,37 +526,29 @@ class AgentOrchestrator:
 
         logger.info(f"Initialized planner agent with {len(wrapped_tools)} bound tools ({len(all_names)} total)")
 
-        # Create LLM (Groq >27B planner model from settings); fall back to offline loop when offline/no key
-        groq_key = os.environ.get("GROQ_API_KEY") or getattr(
-            get_settings(), "GROQ_API_KEY", None
-        )
-        planner_model = getattr(get_settings(), "PLANNER_MODEL", None) or "openai/gpt-oss-120b"
-        if groq_key:
-            try:
+        try:
+            if hasattr(self._llm_router, "_get_groq_max_tokens"):
                 safe_max_tok = self._llm_router._get_groq_max_tokens(planner_model, 1500)
-                llm = ChatGroq(
-                    model=planner_model,
-                    api_key=groq_key,
-                    temperature=0,
-                    max_tokens=safe_max_tok,
-                )
-                self._agent_executor = create_react_agent(
-                    llm,
-                    wrapped_tools,
-                    messages_modifier=SYSTEM_PROMPT + self._build_runtime_identity_note(),
-                    checkpointer=self._memory,
-                )
-            except Exception as e:
-                logger.warning(
-                    "Groq ReAct agent init failed (%s) — using adaptive ReAct loop",
-                    e,
-                )
-                self._agent_executor = None
-        else:
-            logger.warning(
-                "GROQ_API_KEY not set — using adaptive ReAct loop with LLM router"
+            else:
+                safe_max_tok = 1500
+            llm = ChatGroq(
+                model=planner_model,
+                api_key=groq_key,
+                temperature=0,
+                max_tokens=safe_max_tok,
             )
-            self._agent_executor = None
+            self._agent_executor_val = create_react_agent(
+                llm,
+                wrapped_tools,
+                messages_modifier=SYSTEM_PROMPT + self._build_runtime_identity_note(),
+                checkpointer=self._memory,
+            )
+        except Exception as e:
+            logger.warning(
+                "Groq ReAct agent init failed (%s) — using adaptive ReAct loop",
+                e,
+            )
+            self._agent_executor_val = None
 
     def set_queues(
         self,
@@ -465,12 +572,27 @@ class AgentOrchestrator:
         """
         Run a complete agent cycle from input to response.
         """
+        cleaned_input = user_input.strip() if isinstance(user_input, str) else ""
         tracer = get_tracer()
-        trace = tracer.start_request(input_type=input_type, user_input=user_input)
+        trace = tracer.start_request(input_type=input_type, user_input=cleaned_input)
         request_id = trace.request_id
 
+        if not cleaned_input:
+            logger.warning("Handoff[input->orchestrator] rejected empty user_input (req=%s, source=%s)", request_id, input_type)
+            err_msg = "Please provide a message or command."
+            state = make_initial_state(user_input="", session_id=request_id, input_type=input_type)
+            state["route_tier"] = "error"
+            state["final_response"] = err_msg
+            state["intent"] = "error"
+            state["llm_calls"] = 0
+            await emit_ui_text_final(request_id, err_msg, intent="error")
+            await emit_ui_state(UIState.IDLE, "Ready", request_id)
+            tracer.end_request()
+            return state
+
+        logger.info("Handoff[input->orchestrator] req=%s source=%s chars=%d", request_id, input_type, len(cleaned_input))
         # Emit user message event
-        await emit_user_message(request_id, user_input, source=input_type)
+        await emit_user_message(request_id, cleaned_input, source=input_type)
 
         # Concurrency control
         async with self._run_lock:
@@ -491,7 +613,7 @@ class AgentOrchestrator:
             ) or request_id
 
             state = make_initial_state(
-                user_input=user_input,
+                user_input=cleaned_input,
                 session_id=thread_id,
                 input_type=input_type,
                 working_memory=working_memory,
@@ -500,9 +622,10 @@ class AgentOrchestrator:
             self._current_request_id = request_id
 
             # 3-Tier Fast Routing: Chat-Only -> Deterministic/Reflex -> Full ReAct Planner
-            tier, tool_name, tool_args = route_request(user_input)
+            tier, tool_name, tool_args = route_request(cleaned_input)
             tracer.mark("routed", tier=tier.value)
             state["route_tier"] = tier.value
+            logger.info("Handoff[orchestrator->route] req=%s tier=%s tool=%s", request_id, tier.value, tool_name or "-")
 
             if tier is RouteTier.CHAT_ONLY:
                 result = await self._run_chat_only_path(state, request_id, tracer)
@@ -512,12 +635,13 @@ class AgentOrchestrator:
                 )
             else:
                 await emit_ui_state(UIState.THINKING, "Thinking...", request_id)
-                result = await self._run_planner_path(state, request_id, tracer, user_input)
+                result = await self._run_planner_path(state, request_id, tracer, cleaned_input)
 
             if isinstance(result, dict):
                 state["final_response"] = result.get("final_response", "Task completed.")
                 state["intent"] = result.get("intent", "general")
                 state["llm_calls"] = result.get("llm_calls", 1)
+            state["final_response"] = sanitize_assistant_output(state.get("final_response", "")) or state.get("final_response", "")
             state["total_duration_ms"] = (
                 time.perf_counter() - trace.spans[0].start_ns / 1_000_000_000
             ) * 1000
@@ -548,7 +672,11 @@ class AgentOrchestrator:
         for msg in (state.get("conversation_history") or [])[-8:]:
             if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and msg.get("content"):
                 messages.append({"role": msg["role"], "content": str(msg["content"])})
-        messages.append({"role": "user", "content": state["user_input"]})
+        user_msg = str(state.get("user_input", "")).strip()
+        if not user_msg:
+            raise ValueError("Handoff[orchestrator->llm_router] refused empty user message")
+        messages.append({"role": "user", "content": user_msg})
+        logger.debug("Handoff[chat_only->llm_router] req=%s msgs=%d", request_id, len(messages))
 
         first_token = True
         full_content = ""
@@ -562,16 +690,20 @@ class AgentOrchestrator:
             if first_token:
                 tracer.mark("first_token")
                 first_token = False
-            await emit_ui_text_delta(request_id, token, is_first=first_token)
+            if token and not contains_tool_leak(token):
+                await emit_ui_text_delta(request_id, token, is_first=first_token)
             full_content += token
 
+        clean_final = sanitize_assistant_output(
+            self._scrub_model_identity_leaks(full_content, user_msg)
+        )
         tracer.mark("ui_rendered")
-        await emit_ui_text_final(request_id, full_content, intent="chat")
-        await self._speak_response(full_content)
+        await emit_ui_text_final(request_id, clean_final, intent="chat")
+        await self._speak_response(clean_final)
         await emit_ui_state(UIState.IDLE, "Ready", request_id)
 
         # Update state
-        state["final_response"] = full_content
+        state["final_response"] = clean_final
         state["intent"] = "chat"
         state["llm_calls"] = 1
 
@@ -600,11 +732,17 @@ class AgentOrchestrator:
             response = template.format(
                 name=tool_args.get("name", ""), result=tool_result.result or ""
             )
+        elif tool_result.success and tool_name != "open_application" and tool_result.error is None and "verified" not in str(tool_result.verification_detail or "").lower():
+            # Tools that don't emit a 'verified' key shouldn't be flagged failed unless verified=False explicitly failed verification
+            template = TOOL_SUCCESS_TEMPLATES.get(tool_name, "Done.")
+            response = template.format(
+                name=tool_args.get("name", ""), result=tool_result.result or ""
+            )
         else:
             template = TOOL_FAILURE_TEMPLATES.get(tool_name, "Action failed: {error}")
             response = template.format(
                 name=tool_args.get("name", ""),
-                error=tool_result.error or "Unknown error",
+                error=tool_result.error or tool_result.result or "Verification failed",
             )
 
         # Stream the template response (instant)
@@ -634,26 +772,38 @@ class AgentOrchestrator:
 
             output = await self._tool_executor(tool_name, tool_args, False)
 
-            try:
-                parsed = json.loads(output)
-                success = parsed.get("success", True)
+            ok_out, err_msg = is_tool_output_success(output)
+            parsed: Any = None
+            if isinstance(output, dict):
+                parsed = output
+            else:
+                try:
+                    parsed = json.loads(output)
+                except (json.JSONDecodeError, TypeError):
+                    parsed = None
+
+            if isinstance(parsed, dict):
+                success = bool(ok_out)
                 result_data = parsed.get("result", parsed.get("error", output))
-                verified = parsed.get("verified", False)
+                verified = bool(parsed.get("verified", False))
                 verification_detail = parsed.get("verification_detail", "")
-            except (json.JSONDecodeError, TypeError):
-                success = True
+                error_out = parsed.get("error") or err_msg if not success else None
+            else:
+                success = bool(ok_out)
                 result_data = output
                 verified = False
                 verification_detail = ""
+                error_out = err_msg if not success else None
 
             duration_ms = (time.perf_counter() - start) * 1000
+            await emit_tool_result(request_id, tool_name, success, str(output)[:500], duration_ms)
 
             return ToolResult(
                 request_id=request_id,
                 tool_name=tool_name,
                 success=success,
                 result=result_data,
-                error=parsed.get("error") if not success else None,
+                error=error_out,
                 duration_ms=duration_ms,
                 verified=verified,
                 verification_detail=verification_detail,
@@ -661,6 +811,8 @@ class AgentOrchestrator:
 
         except Exception as e:
             duration_ms = (time.perf_counter() - start) * 1000
+            logger.error("_execute_tool_verified failed for '%s': %s", tool_name, e, exc_info=True)
+            await emit_tool_result(request_id, tool_name, False, str(e)[:500], duration_ms)
             return ToolResult(
                 request_id=request_id,
                 tool_name=tool_name,
@@ -691,10 +843,11 @@ class AgentOrchestrator:
         # If internet went down after startup, route to offline ReAct loop (Ollama)
         if self._llm_router and hasattr(self._llm_router, "_is_online_fast"):
             try:
-                if self._llm_router._is_online_fast() is False:
+                is_online = await asyncio.to_thread(self._llm_router._is_online_fast)
+                if is_online is False:
                     return await self._run_local_react_path(state, request_id, tracer, user_input)
-            except Exception:
-                pass
+            except Exception as net_exc:
+                logger.warning("Online connectivity check failed (%s); continuing with ReAct fallback protection", net_exc)
 
         await emit_ui_state(UIState.THINKING, "Processing...", request_id)
         tracer.mark("llm_request_sent")
@@ -723,8 +876,8 @@ class AgentOrchestrator:
                         llm_calls += 1
                         continue
                     if hasattr(last_msg, "content") and last_msg.content:
-                        content = last_msg.content
-                        if content and not content.startswith("{"):
+                        content = str(last_msg.content)
+                        if content and not contains_tool_leak(content) and not content.lstrip().startswith("{"):
                             if first_token:
                                 tracer.mark("first_token")
                                 first_token = False
@@ -741,7 +894,9 @@ class AgentOrchestrator:
 
             if not full_content:
                 full_content = "Task completed."
-            full_content = self._scrub_model_identity_leaks(full_content, user_input)
+            full_content = sanitize_assistant_output(
+                self._scrub_model_identity_leaks(full_content, user_input)
+            ) or "Task completed."
 
             await emit_ui_text_final(request_id, full_content, intent="general")
             await self._speak_response(full_content)
@@ -781,7 +936,8 @@ class AgentOrchestrator:
             from nexus_config.runtime_spec import load_runtime_spec
 
             top_k = load_runtime_spec().tools_and_memory.tools.retrieval_top_k
-        except Exception:
+        except Exception as spec_exc:
+            logger.debug("Using default top_k=6 (runtime_spec unavailable: %s)", spec_exc)
             top_k = 6
         tools_prompt = registry.format_for_prompt(query=user_input, top_k=top_k)
 
@@ -806,6 +962,8 @@ class AgentOrchestrator:
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": sys_prompt},
         ]
+        if not str(user_input or "").strip():
+            raise ValueError("Handoff[local_react->llm_router] refused empty user_input")
         for msg in (state.get("conversation_history") or [])[-8:]:
             if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and msg.get("content"):
                 messages.append({"role": msg["role"], "content": str(msg["content"])})
@@ -815,11 +973,14 @@ class AgentOrchestrator:
         final_answer = ""
         nudged = False
         used_tools: List[str] = []
+        synthesis_count = 0
+        MAX_SYNTHESIS_DEPTH = 3
 
         for _ in range(max_steps):
             windowed = guard.compress_context(
                 summarizer.precompress_tool_outputs(messages), max_messages=60
             )
+            logger.debug("Handoff[local_react->llm_router] req=%s step_calls=%d msgs=%d", request_id, llm_calls, len(windowed))
             resp = await self._llm_router.generate(
                 messages=windowed,
                 role="planner",
@@ -869,8 +1030,20 @@ class AgentOrchestrator:
                 tool_args = {}
 
             if not tool_name:
-                final_answer = self._scrub_model_identity_leaks(raw, user_input)
+                final_answer = sanitize_assistant_output(self._scrub_model_identity_leaks(raw, user_input))
                 break
+            if tool_name == "capability_synthesizer":
+                synthesis_count += 1
+                if synthesis_count > MAX_SYNTHESIS_DEPTH:
+                    messages.append({"role": "assistant", "content": raw})
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[LAW 1.1 Circuit Breaker] capability_synthesizer reached max depth/retries ({MAX_SYNTHESIS_DEPTH}). "
+                            "Stop synthesizing and provide your best final answer now."
+                        ),
+                    })
+                    continue
             used_tools.append(tool_name)
 
             verdict = guard.check_call(tool_name, json.dumps(tool_args, sort_keys=True))
@@ -887,8 +1060,8 @@ class AgentOrchestrator:
             await emit_tool_call(request_id, tool_name, tool_args)
             try:
                 tracer.mark("tool_call", tool=tool_name)
-            except Exception:
-                pass
+            except Exception as trace_exc:
+                logger.debug("tracer.mark(tool_call) skipped: %s", trace_exc)
             t0 = time.perf_counter()
             ok = False
             tool_out = ""
@@ -897,33 +1070,23 @@ class AgentOrchestrator:
                     tool_out = await self._tool_executor(tool_name, tool_args, False)
                 else:
                     tool_out = await registry.execute(tool_name, tool_args, False)
-                ok = True
-                try:
-                    p_chk = json.loads(tool_out)
-                    if isinstance(p_chk, dict) and p_chk.get("success") is False:
-                        ok = False
-                except Exception:
-                    pass
+                ok, _ = is_tool_output_success(tool_out)
             except Exception as exc:
+                logger.error("Local ReAct tool '%s' raised: %s", tool_name, exc, exc_info=True)
                 tool_out = json.dumps({"success": False, "error": str(exc)})
             finally:
                 dur_ms = (time.perf_counter() - t0) * 1000
                 await emit_tool_result(request_id, tool_name, ok, str(tool_out)[:500], dur_ms)
 
-            obs = str(tool_out)
-            # Auto self-healing hint if a tool failed due to missing capability or module
-            try:
-                parsed_out = json.loads(obs)
-                if (
-                    isinstance(parsed_out, dict)
-                    and parsed_out.get("success") is False
-                    and tool_name != "capability_synthesizer"
-                ):
-                    err_str = str(parsed_out.get("error") or "")
-                    if any(k in err_str for k in ("not found in registry", "ModuleNotFoundError", "ImportError", "No module named")):
-                        obs += "\n[Self-healing available: use capability_synthesizer or python_interpreter to adapt and resolve this gap.]"
-            except Exception:
-                pass
+            obs = json.dumps(tool_out) if isinstance(tool_out, dict) else str(tool_out)
+            if not ok and tool_name != "capability_synthesizer":
+                try:
+                    parsed_out = json.loads(obs)
+                except (json.JSONDecodeError, TypeError):
+                    parsed_out = None
+                err_str = str(parsed_out.get("error") or obs) if isinstance(parsed_out, dict) else obs
+                if any(k in err_str for k in ("not found in registry", "ModuleNotFoundError", "ImportError", "No module named")):
+                    obs += "\n[Self-healing available: use capability_synthesizer or python_interpreter to adapt and resolve this gap.]"
             if verdict.warned:
                 obs = f"[LoopGuard warning: {verdict.reason}]\n{obs}"
 
@@ -933,7 +1096,9 @@ class AgentOrchestrator:
         if not final_answer:
             final_answer = "Task completed."
         else:
-            final_answer = self._scrub_model_identity_leaks(final_answer, user_input)
+            final_answer = sanitize_assistant_output(
+                self._scrub_model_identity_leaks(final_answer, user_input)
+            ) or "Task completed."
 
         # Record lightweight strategy lesson into AdaptivePlaybook when multi-step tool run completes
         if len(used_tools) >= 2:
@@ -945,8 +1110,8 @@ class AgentOrchestrator:
                     helpful=("couldn't reach" not in final_answer.lower()),
                     tag=used_tools[0],
                 )
-            except Exception:
-                pass
+            except Exception as play_exc:
+                logger.warning("AdaptivePlaybook lesson recording failed: %s", play_exc, exc_info=True)
 
         await emit_ui_text_final(request_id, final_answer, intent="general")
         await self._speak_response(final_answer)
@@ -978,8 +1143,8 @@ class AgentOrchestrator:
             try:
                 if s.startswith("{") or s.startswith("["):
                     return json.loads(s)
-            except Exception:
-                pass
+            except (json.JSONDecodeError, TypeError, ValueError) as json_exc:
+                logger.debug("XML param JSON coercion skipped (%s); keeping string", json_exc)
             return s
 
         out: List[Dict[str, Any]] = []

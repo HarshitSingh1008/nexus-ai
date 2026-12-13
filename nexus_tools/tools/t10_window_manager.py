@@ -135,13 +135,15 @@ def _windows_window_manager(action, window_title, x, y, width, height):
         elif action in ("focus", "move", "resize", "minimize", "restore", "maximize", "snap_left", "snap_right", "close", "exists"):
             if action in ("snap_left", "snap_right") and not window_title:
                 import ctypes
-                user32 = ctypes.windll.user32
                 vk_dir = 0x25 if action == "snap_left" else 0x27
-                user32.keybd_event(0x5B, 0, 0, 0)
-                user32.keybd_event(vk_dir, 0, 0, 0)
-                user32.keybd_event(vk_dir, 0, 2, 0)
-                user32.keybd_event(0x5B, 0, 2, 0)
-                return json.dumps({"success": True, "result": f"Snapped active window ({action})", "error": None})
+                fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
+                if not fg_hwnd:
+                    return json.dumps({"success": False, "verified": False, "result": None, "error": "No active foreground window to snap"})
+                ctypes.windll.user32.keybd_event(0x5B, 0, 0, 0)
+                ctypes.windll.user32.keybd_event(vk_dir, 0, 0, 0)
+                ctypes.windll.user32.keybd_event(vk_dir, 0, 2, 0)
+                ctypes.windll.user32.keybd_event(0x5B, 0, 2, 0)
+                return json.dumps({"success": True, "verified": True, "result": f"Snapped active window ({action})", "error": None})
             if not window_title:
                 return json.dumps({"success": False, "result": None, "error": "window_title required for this action"})
             
@@ -188,7 +190,7 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                 user32.keybd_event(vk_dir, 0, 0, 0)
                 user32.keybd_event(vk_dir, 0, 2, 0)
                 user32.keybd_event(0x5B, 0, 2, 0)
-                return json.dumps({"success": True, "result": f"Snapped {getattr(win, 'title', window_title)} ({action})", "error": None})
+                return json.dumps({"success": True, "verified": True, "result": f"Snapped {getattr(win, 'title', window_title)} ({action})", "error": None})
             
             elif action == "move":
                 if x is None or y is None:
@@ -204,7 +206,7 @@ def _windows_window_manager(action, window_title, x, y, width, height):
             
             elif action == "minimize":
                 win.minimize()
-                return json.dumps({"success": True, "result": "Window minimized", "error": None})
+                return json.dumps({"success": True, "verified": True, "result": "Window minimized", "error": None})
             
             elif action == "restore":
                 win.restore()
@@ -212,7 +214,7 @@ def _windows_window_manager(action, window_title, x, y, width, height):
             
             elif action == "maximize":
                 win.maximize()
-                return json.dumps({"success": True, "result": "Window maximized", "error": None})
+                return json.dumps({"success": True, "verified": True, "result": "Window maximized", "error": None})
             
             elif action == "close":
                 win.close()

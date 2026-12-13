@@ -25,7 +25,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Dict, Any, List, Callable, Awaitable, Set
+from typing import Optional, Dict, Any, List, Callable, Awaitable, Set, Tuple
 from functools import lru_cache
 
 from nexus_config.settings import get_settings, APP_ROOT
@@ -33,6 +33,74 @@ from nexus_config.audit_logger import get_audit_logger
 from nexus_brain.service_lifecycle import ServiceBase
 
 logger = logging.getLogger("nexus.registry")
+
+_UI_OPERATION_TOOLS: Set[str] = {"desktop_automation", "screen_probe", "window_manager"}
+_CONFIRM_KEYWORDS: Tuple[str, ...] = ("delete", "remove", "send", "email")
+
+
+def extract_tool_description(tool_func: Any) -> str:
+    """
+    Extract a non-empty single-line description from a plain function or LangChain
+    StructuredTool/BaseTool (checking `.description`, `.func.__doc__`, then `.__doc__`).
+    """
+    raw = ""
+    desc_attr = getattr(tool_func, "description", None)
+    if isinstance(desc_attr, str) and desc_attr.strip():
+        raw = desc_attr
+        if " - " in raw:
+            raw = raw.split(" - ", 1)[1]
+    if not raw.strip():
+        inner = getattr(tool_func, "func", None)
+        if inner is not None and isinstance(getattr(inner, "__doc__", None), str):
+            raw = inner.__doc__ or ""
+    if not raw.strip() and isinstance(getattr(tool_func, "__doc__", None), str):
+        raw = tool_func.__doc__ or ""
+    for line in raw.strip().splitlines():
+        s = line.strip()
+        if s:
+            return s[:200]
+    return ""
+
+
+def is_tool_output_success(output: Any) -> Tuple[bool, Optional[str]]:
+    """
+    Determine whether any tool output (JSON string, dict, or plain text) represents
+    success or failure, handling tools with or without an explicit `"success"` key.
+    """
+    if output is None:
+        return False, "Tool returned None"
+
+    parsed: Any = None
+    if isinstance(output, dict):
+        parsed = output
+    elif isinstance(output, str):
+        stripped = output.strip()
+        if not stripped:
+            return False, "Tool returned empty output"
+        if stripped.startswith("{") or stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except (json.JSONDecodeError, TypeError):
+                parsed = None
+    if isinstance(parsed, dict):
+        if parsed.get("success") is False or parsed.get("ok") is False:
+            return False, str(parsed.get("error") or parsed.get("result") or "Tool reported failure")
+        status_val = str(parsed.get("status", "")).strip().lower()
+        if status_val in ("error", "failed", "failure", "blocked"):
+            return False, str(parsed.get("error") or f"Tool status={status_val}")
+        err_val = parsed.get("error")
+        if err_val and parsed.get("success") is not True:
+            return False, str(err_val)
+        rc = parsed.get("returncode")
+        if rc not in (0, None) and parsed.get("success") is not True:
+            return False, str(err_val or f"returncode={rc}")
+        return True, None
+
+    text = str(output).strip()
+    low = text.lower()
+    if low.startswith(("error:", "failed:", "exception:", "traceback (most recent call last)", "blocked:")):
+        return False, text[:200]
+    return True, None
 
 
 # ─── Tool Execution Context ────────────────────────────────────────────────────
@@ -184,10 +252,16 @@ class ToolRegistry(ServiceBase):
         if not name:
             raise ValueError("Tool function must have a __name__ attribute or metadata with a name.")
         
-        doc = (tool_func.__doc__ or "No description available.").strip()
-        # Take first line/sentence of docstring
-        description = doc.split("\n")[0].strip()[:200]
-        
+        description = (
+            metadata.description.strip()[:200]
+            if (metadata and metadata.description and metadata.description.strip())
+            else extract_tool_description(tool_func)
+        )
+        if not description or description == "No description available":
+            raise ValueError(
+                f"Tool '{name}' has an empty description/docstring; refusing silent blank registration."
+            )
+
         with self._lock:
             # Check conflicts
             existing = self._metadata.get(name)
@@ -196,28 +270,38 @@ class ToolRegistry(ServiceBase):
                     "Tool '%s' already registered from source '%s'. Overwriting from '%s'.",
                     name, existing.source, source,
                 )
-            
+
             self._tools[name] = tool_func
             self._tool_sources[name] = source
             self._retriever = None
-            
+
+            is_ui_default = (
+                name in _UI_OPERATION_TOOLS
+                or any(k in description.lower() for k in ("click", "type", "screenshot", "mouse"))
+            )
+            needs_confirm_default = any(k in name.lower() for k in _CONFIRM_KEYWORDS)
+
             if metadata:
+                if not metadata.is_ui_operation and is_ui_default:
+                    metadata.is_ui_operation = True
+                if not metadata.requires_confirmation and needs_confirm_default:
+                    metadata.requires_confirmation = True
+                if not metadata.module_path:
+                    metadata.module_path = getattr(getattr(tool_func, "func", tool_func), "__module__", "unknown")
+                if not metadata.added_at:
+                    metadata.added_at = datetime.datetime.now().isoformat()
                 self._metadata[name] = metadata
             else:
-                # Generate metadata
-                is_ui = "click" in description.lower() or "type" in description.lower() or "screenshot" in description.lower() or "mouse" in description.lower()
-                needs_confirm = "delete" in name or "remove" in name or "send" in name or "email" in name
-                
                 self._metadata[name] = PluginMetadata(
                     name=name,
                     description=description[:200],
                     source=source,
-                    module_path=getattr(tool_func, "__module__", "unknown"),
-                    is_ui_operation=is_ui,
-                    requires_confirmation=needs_confirm,
+                    module_path=getattr(getattr(tool_func, "func", tool_func), "__module__", "unknown"),
+                    is_ui_operation=is_ui_default,
+                    requires_confirmation=needs_confirm_default,
                     added_at=datetime.datetime.now().isoformat(),
                 )
-            
+
             logger.info("Registered tool '%s' (source=%s)", name, source)
     
     def unregister(self, name: str) -> bool:
@@ -348,19 +432,25 @@ class ToolRegistry(ServiceBase):
                 result = redact_secrets(result)
                 try:
                     log_action("registry", tool_name, tool_input, result)
-                except Exception:
-                    pass
+                except Exception as log_exc:
+                    logger.error(
+                        "Security guard log_action failed for '%s': %s",
+                        tool_name,
+                        log_exc,
+                        exc_info=True,
+                    )
 
-            # Audit success
+            ok_out, out_err = is_tool_output_success(result)
             self._audit_logger.log(
-                event_type="TOOL_SUCCESS",
+                event_type="TOOL_SUCCESS" if ok_out else "TOOL_FAILURE",
                 data=audit_data,
                 module="nexus_tools.registry",
                 function_name=tool_name,
                 duration_ms=duration_ms,
-                success=True,
+                success=ok_out,
+                error=out_err,
             )
-            
+
             return result
         
         except Exception as e:
@@ -532,11 +622,10 @@ class ToolRegistry(ServiceBase):
             for name in sorted(self._tools.keys()):
                 meta = self._metadata.get(name)
                 func = self._tools[name]
-                if meta:
-                    desc = meta.description
+                if meta and meta.description.strip():
+                    desc = meta.description.strip()
                 else:
-                    doc = (func.__doc__ or "No description").strip()
-                    desc = doc.split("\n")[0][:200]
+                    desc = extract_tool_description(func) or "No description"
                 param_sig = ""
                 try:
                     sig = inspect.signature(getattr(func, "func", func))
@@ -582,7 +671,7 @@ class ToolRegistry(ServiceBase):
                 
                 tools.append({
                     "name": name,
-                    "description": (meta.description if meta else (func.__doc__ or "").strip()[:200]),
+                    "description": (meta.description.strip() if (meta and meta.description.strip()) else extract_tool_description(func)),
                     "parameters": params,
                     "source": self._tool_sources.get(name, "unknown"),
                     "is_ui": meta.is_ui_operation if meta else False,
@@ -801,28 +890,11 @@ class ToolRegistry(ServiceBase):
                     if not is_valid_tool:
                         continue
                     
-                    # Extract description from the right source
-                    # StructuredTool: .description property (from @tool decorator)
-                    if hasattr(attr, "description") and attr.description:
-                        raw = attr.description
-                        # StructuredTool.description includes the signature like:
-                        # "func_name(arg1: type) -> ret - Actual description"
-                        # Strip the signature part, keep only the description after " - "
-                        if " - " in raw:
-                            raw = raw.split(" - ", 1)[1]
-                    # Plain function: .__doc__
-                    elif hasattr(attr, "__doc__") and attr.__doc__:
-                        raw = attr.__doc__
-                    else:
-                        raw = ""
-                    
-                    # Strip whitespace, take first non-empty line
-                    desc_lines = raw.strip().split("\n") if raw.strip() else []
-                    desc = (desc_lines[0].strip()[:200] if desc_lines else "No description available")
-                    
-                    # Validate description
-                    if desc == "No description available":
+                    # Extract description from .description, .func.__doc__, or .__doc__
+                    desc = extract_tool_description(attr)
+                    if not desc:
                         validation_errors.append(f"{attr_name}: empty description")
+                        continue
                     
                     if len(desc) > 200:
                         validation_errors.append(f"{attr_name}: description too long ({len(desc)} chars)")
@@ -862,7 +934,8 @@ class ToolRegistry(ServiceBase):
                 count += tools_found
             
             except Exception as e:
-                logger.warning("Failed to load tools from '%s': %s", file_path.stem, e)
+                logger.error("Failed to load tools from '%s': %s", file_path.stem, e, exc_info=True)
+                validation_errors.append(f"{file_path.stem}: module load error ({type(e).__name__}: {e})")
         
         # Run validation for tools that have validate_tool_schema function
         self._validate_tool_schemas(validation_errors)
@@ -877,11 +950,10 @@ class ToolRegistry(ServiceBase):
             meta = self._metadata.get(name)
             
             # Check description
-            if meta:
-                desc = meta.description
+            if meta and meta.description.strip():
+                desc = meta.description.strip()
             else:
-                doc = (func.__doc__ or "").strip()
-                desc = doc.split("\n")[0][:200]
+                desc = extract_tool_description(func)
             
             if not desc or desc == "No description available":
                 validation_errors.append(f"{name}: empty description")
@@ -890,7 +962,8 @@ class ToolRegistry(ServiceBase):
                 validation_errors.append(f"{name}: description too long ({len(desc)} chars)")
             
             # Check for validate_tool_schema function in module
-            module_name = getattr(func, "__module__", "")
+            origin_obj = getattr(func, "func", func)
+            module_name = getattr(origin_obj, "__module__", "")
             if module_name:
                 try:
                     module = sys.modules.get(module_name)
@@ -898,8 +971,9 @@ class ToolRegistry(ServiceBase):
                         ok, msg = module.validate_tool_schema()
                         if not ok:
                             validation_errors.append(msg)
-                except Exception:
-                    pass
+                except Exception as val_exc:
+                    logger.error("validate_tool_schema failed for '%s': %s", name, val_exc, exc_info=True)
+                    validation_errors.append(f"{name}: schema validator crashed ({val_exc})")
         
         if validation_errors:
             error_msg = "Tool validation failed:\n" + "\n".join(f"  - {e}" for e in validation_errors)

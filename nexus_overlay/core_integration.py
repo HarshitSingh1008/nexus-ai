@@ -560,14 +560,13 @@ class OverlayIntegration:
 
         started = await asyncio.to_thread(capture.ensure_started)
         if not started:
+            reason = getattr(capture, "last_error", None) or "Check audio device permissions."
             self._ws_server.send_message(
                 "system",
-                "Could not open microphone. Check audio device permissions.",
+                f"Could not open microphone: {reason}",
             )
-            self.set_state("idle")
+            self.set_state("error")
             return
-
-        self.set_state("listening")
 
         def on_transcript(transcript: str) -> None:
             cleaned = (transcript or "").strip()
@@ -576,17 +575,28 @@ class OverlayIntegration:
                 self._run_coro_threadsafe(
                     self._process_text_input(cleaned, input_type="voice")
                 )
+            elif getattr(capture, "last_error", None):
+                self.set_state("error")
+                self._ws_server.send_message(
+                    "system", f"Microphone error: {capture.last_error}"
+                )
             else:
                 self.set_state("idle")
                 self._ws_server.send_message("system", "No speech detected.")
 
-        capture.capture_once(
+        session_ok = capture.capture_once(
             callback=on_transcript,
             max_duration=20.0,
             silence_timeout=0.8,
             min_speech_duration=0.3,
             on_frame=self._audio_tap.push_mic_frame,
         )
+        if session_ok:
+            self.set_state("listening")
+        elif getattr(capture, "last_error", None):
+            self.set_state("error")
+        else:
+            self.set_state("idle")
 
     async def _handle_voice_input(self, audio_b64: str, audio_fmt: str) -> str:
         """Handle base64-encoded voice audio uploaded from the browser fallback."""
@@ -679,7 +689,16 @@ class OverlayIntegration:
             if ready_ev is not None:
                 await asyncio.to_thread(ready_ev.wait, 15.0)
         if not self._orchestrator:
+            logger.error("Handoff[ws->orchestrator] failed: orchestrator not initialized after wait")
+            self._ws_server.send_message(
+                "system", "NEXUS core is still initializing or failed to start; please retry."
+            )
+            self.set_state("error")
             return ""
+        if not isinstance(text, str) or not text.strip():
+            logger.warning("Handoff[ws->orchestrator] rejected empty text")
+            return ""
+        logger.debug("Handoff[bridge->orchestrator] forwarding %d chars", len(text.strip()))
         # Barge-in: talking or typing while NEXUS is speaking interrupts TTS immediately
         if self._tts_engine and self._tts_engine.is_speaking():
             try:
@@ -705,7 +724,8 @@ class OverlayIntegration:
                 del history[:-24]
             return final_resp
         except Exception as e:
-            logger.warning("Overlay: submit text to orchestrator failed: %s", e)
+            logger.error("Overlay: submit text to orchestrator failed: %s", e, exc_info=True)
+            self._ws_server.send_message("system", f"Request failed: {e}")
             self.set_state("error")
             return ""
 
@@ -780,68 +800,22 @@ class OverlayIntegration:
 
 def sanitize_for_chat(text: str) -> str:
     """
-    Bridge-level leak elimination: strip raw tool JSON, `<function=...>` XML,
-    `Thought:/Action:/Observation:` ReAct scaffolding, `<think>` chains, and
-    fenced `tool` blocks before emitting assistant messages to the HUD.
+    Bridge-level leak elimination: delegates to canonical orchestrator sanitizer
+    and runs secret redaction before emitting assistant messages to the HUD.
     """
-    import re
-
     if not text:
         return ""
+    from nexus_brain.orchestrator import sanitize_assistant_output
 
-    cleaned = text
-    block_patterns = [
-        re.compile(r"<think>[\s\S]*?(?:</think>|$)", re.I),
-        re.compile(r"<tool_call>[\s\S]*?(?:</tool_call>|$)", re.I),
-        re.compile(r"<function=[\w.\-]+>[\s\S]*?(?:</function>|$)", re.I),
-        re.compile(r"```tool\b[\s\S]*?(?:```|$)", re.I),
-        re.compile(r'```(?:json)?\s*\{[\s\S]*?"(?:tool|function|tool_input|final)"[\s\S]*?```', re.I),
-    ]
-    for pat in block_patterns:
-        cleaned = pat.sub("", cleaned)
-
-    line_prefixes = re.compile(
-        r"^\s*(?:TOOL CALL\s*:?|FUNCTION_CALL\s*:?|THOUGHT\s*:|ACTION\s*:|ACTION INPUT\s*:|OBSERVATION\s*:|PLAN\s*:).*$",
-        re.I | re.M,
-    )
-    cleaned = line_prefixes.sub("", cleaned)
-
-    kept_lines = []
-    for line in cleaned.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("{") and stripped.endswith("}"):
-            try:
-                parsed = json.loads(stripped)
-                if isinstance(parsed, dict) and any(
-                    k in parsed for k in ("tool", "args", "function", "tool_input", "final")
-                ):
-                    continue
-            except Exception:
-                pass
-            if '"tool"' in stripped or '"function"' in stripped:
-                continue
-        kept_lines.append(" ".join(line.split()))
-
-    cleaned = "\n".join(kept_lines).strip()
-    if cleaned.startswith("{") or cleaned.startswith("["):
-        try:
-            parsed_all = json.loads(cleaned)
-            if isinstance(parsed_all, dict) and "final" in parsed_all:
-                cleaned = str(parsed_all["final"]).strip()
-            else:
-                return ""
-        except Exception:
-            if any(tok in cleaned for tok in ('"tool"', '"args"', '"function"', '"tool_input"')):
-                return ""
-
+    cleaned = sanitize_assistant_output(text)
+    if not cleaned:
+        return ""
     try:
         from nexus_tools.security_guard import redact_secrets
 
         cleaned = redact_secrets(cleaned)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.error("Bridge redact_secrets failed: %s", exc, exc_info=True)
     return cleaned
 
 

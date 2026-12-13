@@ -477,19 +477,39 @@ class OverlayWebSocketServer:
         msg_type = data.get("type")
 
         if msg_type == "input" or msg_type == "user_input":
-            text = data.get("text", "").strip()
-            if text:
-                logger.debug("Overlay text input: %s", text[:80])
-                # Notify integration to process text and await response
-                if self._input_callback:
-                    try:
-                        response = await self._input_callback(text)
-                        if response:
-                            await self._send_to_client(
-                                websocket, {"type": "response", "text": response}
-                            )
-                    except Exception as e:
-                        logger.error("Input callback error: %s", e)
+            text = str(data.get("text", "") or "").strip()
+            if not text:
+                logger.warning("Overlay sent empty '%s' payload", msg_type)
+                await self._send_to_client(
+                    websocket, {"type": "message", "role": "system", "text": "Please enter a non-empty message."}
+                )
+                return
+            logger.debug("Handoff[ws->core] text input: %s", text[:80])
+            if not self._input_callback:
+                logger.error("Overlay text input received before input_callback was wired")
+                await self._send_to_client(
+                    websocket, {"type": "message", "role": "system", "text": "Agent input handler is not ready yet."}
+                )
+                return
+
+            async def _dispatch_input() -> None:
+                try:
+                    response = await self._input_callback(text)
+                    if response and websocket is not None:
+                        await self._send_to_client(
+                            websocket, {"type": "response", "text": response}
+                        )
+                except Exception as e:
+                    logger.error("Input callback error: %s", e, exc_info=True)
+                    if websocket is not None:
+                        await self._send_to_client(
+                            websocket, {"type": "message", "role": "system", "text": f"Request failed: {e}"}
+                        )
+
+            if websocket is not None:
+                asyncio.create_task(_dispatch_input())
+            else:
+                await _dispatch_input()
 
         elif msg_type in ("mic_toggle", "mic_start", "mic_stop"):
             if self._mic_callback:
