@@ -499,20 +499,25 @@ class AgentOrchestrator:
             )
             self._current_request_id = request_id
 
-            # Pure AI-first execution: let the AI brain reason, adapt, and use tools / self-healing
-            # without hardcoded regex hijacking or canned template responses.
-            tracer.mark("routed")
-            state["route_tier"] = RouteTier.PLANNER.value
+            # 3-Tier Fast Routing: Chat-Only -> Deterministic/Reflex -> Full ReAct Planner
+            tier, tool_name, tool_args = route_request(user_input)
+            tracer.mark("routed", tier=tier.value)
+            state["route_tier"] = tier.value
 
-            # Set UI state to thinking
-            await emit_ui_state(UIState.THINKING, "Thinking...", request_id)
+            if tier is RouteTier.CHAT_ONLY:
+                result = await self._run_chat_only_path(state, request_id, tracer)
+            elif tier is RouteTier.DETERMINISTIC and tool_name:
+                result = await self._run_deterministic_path(
+                    state, request_id, tracer, tool_name, tool_args or {}
+                )
+            else:
+                await emit_ui_state(UIState.THINKING, "Thinking...", request_id)
+                result = await self._run_planner_path(state, request_id, tracer, user_input)
 
-            # Run the planner agent
-            result = await self._run_planner_path(state, request_id, tracer, user_input)
-
-            state["final_response"] = result.get("final_response", "Task completed.")
-            state["intent"] = result.get("intent", "general")
-            state["llm_calls"] = result.get("llm_calls", 1)
+            if isinstance(result, dict):
+                state["final_response"] = result.get("final_response", "Task completed.")
+                state["intent"] = result.get("intent", "general")
+                state["llm_calls"] = result.get("llm_calls", 1)
             state["total_duration_ms"] = (
                 time.perf_counter() - trace.spans[0].start_ns / 1_000_000_000
             ) * 1000

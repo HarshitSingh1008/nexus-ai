@@ -486,8 +486,16 @@ class LLMRouter(TestableSingleton):
         import httpx
 
         keys = self._load_extra_cloud_keys()
+        provider_base_url = (
+            keys.get("OMNIROUTE_URL", "http://127.0.0.1:20128").rstrip("/")
+            if provider == "omniroute"
+            else ""
+        )
+        messages = self._check_and_prepare_cloud_payload(
+            provider, messages, base_url=provider_base_url
+        )
         if provider == "omniroute":
-            base_url = keys.get("OMNIROUTE_URL", "http://127.0.0.1:20128").rstrip("/")
+            base_url = provider_base_url
             target_model = model.removeprefix("omniroute/") or keys.get("OMNIROUTE_MODELS", "ultron-free")
             url = f"{base_url}/v1/chat/completions"
             headers = {"Content-Type": "application/json"}
@@ -588,7 +596,7 @@ class LLMRouter(TestableSingleton):
 
         payload: Dict[str, Any] = {
             "model": target_model,
-            "messages": self._check_and_prepare_cloud_payload(provider, messages, base_url=url),
+            "messages": messages,
             "temperature": temperature,
             "max_tokens": min(max_tokens, 4096),
         }

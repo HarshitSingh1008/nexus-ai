@@ -496,7 +496,14 @@ class OverlayIntegration:
                 from nexus_brain.chief_of_staff import get_chief_of_staff
 
                 due = get_chief_of_staff().get_due(days_ahead=14)
-                due_items = due.get("items", []) if isinstance(due, dict) else []
+                if isinstance(due, dict):
+                    due_items = (
+                        list(due.get("overdue", []))
+                        + list(due.get("today", []))
+                        + list(due.get("upcoming", []))
+                    ) or list(due.get("items", []))
+                else:
+                    due_items = []
             except Exception:
                 pass
             return {
@@ -507,7 +514,16 @@ class OverlayIntegration:
             }
 
         if action.startswith("toggle_stealth"):
-            return {"type": "stealth_requested", "action": action}
+            raw_flag = action.split(":", 1)[1].strip().lower() if ":" in action else "true"
+            enabled = raw_flag in ("1", "true", "yes", "on")
+            applied = False
+            try:
+                from nexus_ui.webview_app import set_stealth_mode
+
+                applied = bool(set_stealth_mode(enabled))
+            except Exception:
+                applied = False
+            return {"type": "stealth_status", "enabled": enabled, "applied": applied}
 
     async def _handle_mic_toggle(self, action: str) -> None:
         """Handle mic toggle/start/stop from overlay UI."""

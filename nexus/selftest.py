@@ -212,26 +212,39 @@ class SelftestRunner:
             async def _on_final(event) -> None:
                 seen.append(str(getattr(event, "content", "")))
 
-            async def _measure_ttft() -> float:
+            async def _measure_ttft() -> tuple[float, str]:
+                from nexus_brain.orchestrator import AgentOrchestrator
+
+                orch = AgentOrchestrator()
+
+                async def _mock_stream(*_args, **_kwargs):
+                    yield "Hello! Ready to assist."
+
+                orch._llm_router = type("_MockRouter", (), {"stream": _mock_stream})()
+                orch._tts_engine = type("_QuietTTS", (), {"say": AsyncMock(return_value=True)})()
+
                 bus.subscribe(EventType.ASSISTANT_TEXT_FINAL, _on_final)
                 try:
                     c0 = time.perf_counter()
-                    from nexus_brain.events import emit_ui_text_final
-
-                    await emit_ui_text_final("selftest-req", "Hello! Ready to assist.", intent="greeting")
-                    return (time.perf_counter() - c0) * 1000.0
+                    state = await orch.run("Hello", input_type="text")
+                    return (time.perf_counter() - c0) * 1000.0, str(state.get("route_tier", ""))
                 finally:
                     bus.unsubscribe(EventType.ASSISTANT_TEXT_FINAL, _on_final)
 
-            ttft_ms = self.run_async(_measure_ttft())
-            passed = matched_count == len(queries) and p95_reflex_ms < 50.0 and len(seen) == 1
+            ttft_ms, chat_tier = self.run_async(_measure_ttft())
+            passed = (
+                matched_count == len(queries)
+                and p95_reflex_ms < 50.0
+                and len(seen) == 1
+                and chat_tier == "chat_only"
+            )
             return TestResult(
                 name="2. Reflex Latency & Chat TTFT",
                 passed=passed,
                 duration_ms=(time.perf_counter() - t0) * 1000,
                 details=(
                     f"Reflex avg={mean_reflex_ms:.2f}ms p95={p95_reflex_ms:.2f}ms (<50ms), "
-                    f"Chat bridge TTFT={ttft_ms:.2f}ms ({matched_count}/{len(queries)} hits)"
+                    f"Chat tier={chat_tier} TTFT={ttft_ms:.2f}ms ({matched_count}/{len(queries)} hits)"
                 ),
                 metrics={
                     "reflex_mean_ms": round(mean_reflex_ms, 3),
@@ -467,22 +480,11 @@ class SelftestRunner:
             orch.set_tool_executor(_mock_executor)
             orch._tts_engine = type("_QuietTTS", (), {"say": AsyncMock(return_value=True)})()
 
-            async def _run_e2e():
-                from nexus_brain.agent_state import make_initial_state
-                from nexus_brain.timing import TimingTracer
-
-                state = make_initial_state(user_input="open notepad", session_id="selftest-e2e")
-                tracer = TimingTracer.get()
-                tracer.start_request("text", "open notepad")
-                try:
-                    await orch._run_deterministic_path(state, "req-notepad", tracer, tool_name, args)
-                    return state
-                finally:
-                    tracer.end_request()
-
-            final_state = self.run_async(_run_e2e())
+            final_state = self.run_async(orch.run("open notepad", input_type="text"))
             ok = (
-                calls == [("open_application", {"name": "notepad"})]
+                final_state.get("route_tier") == "deterministic"
+                and final_state.get("llm_calls") == 0
+                and calls == [("open_application", {"name": "notepad"})]
                 and not has_leaked_content(final_state.get("final_response", ""))
                 and len(final_state.get("final_response", "")) > 0
             )

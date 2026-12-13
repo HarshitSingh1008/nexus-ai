@@ -23,6 +23,21 @@ WDA_EXCLUDEFROMCAPTURE = 0x00000011
 DEFAULT_WS_URL = "ws://127.0.0.1:8765/nexus/overlay"
 DEFAULT_BG_COLOR = "#050a14"
 
+_ACTIVE_WINDOW = None
+_STEALTH_ENABLED = False
+
+
+def set_stealth_mode(enabled: bool) -> bool:
+    """
+    Apply or clear Windows screen-share concealment (`SetWindowDisplayAffinity`)
+    on the active HUD window. Gracefully returns False (no-op) on non-Windows.
+    """
+    global _STEALTH_ENABLED
+    hwnd = _resolve_window_hwnd(_ACTIVE_WINDOW)
+    res = set_window_stealth(hwnd, bool(enabled))
+    _STEALTH_ENABLED = bool(res.get("enabled", False))
+    return bool(res.get("supported") and res.get("enabled") == bool(enabled))
+
 
 def set_window_stealth(hwnd: Optional[int], enabled: bool) -> dict:
     """
@@ -247,6 +262,8 @@ def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = 
         focus=True,
     )
     api.bind(window)
+    global _ACTIVE_WINDOW
+    _ACTIVE_WINDOW = window
 
     if stealth:
         def _apply_initial_stealth() -> None:

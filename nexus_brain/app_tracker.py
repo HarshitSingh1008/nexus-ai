@@ -13,10 +13,10 @@ import logging
 import sqlite3
 import sys
 import threading
-import time
 from datetime import date, timedelta
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from nexus_config.settings import APP_ROOT
 
@@ -76,6 +76,7 @@ _IGNORE_EXES = {
 
 _started = False
 _lock = threading.Lock()
+_stop_event = threading.Event()
 _current = ""
 
 
@@ -125,23 +126,28 @@ def foreground_app_name() -> Optional[str]:
     return FRIENDLY_APP_NAMES.get(key, key.replace("_", " ").title())
 
 
-def _sample_loop() -> None:
+def _sample_loop(stop_event: Optional[threading.Event] = None) -> None:
     global _current
+    ev = stop_event or _stop_event
     con = _connect()
-    while True:
-        try:
-            app = foreground_app_name()
-            _current = app or ""
-            if app:
-                with con:
-                    con.execute(
-                        "INSERT INTO usage VALUES (?, ?, ?) "
-                        "ON CONFLICT(day, app) DO UPDATE SET seconds = seconds + ?",
-                        (date.today().isoformat(), app, INTERVAL_S, INTERVAL_S),
-                    )
-        except Exception:
-            logger.debug("App tracker sample failed", exc_info=True)
-        time.sleep(INTERVAL_S)
+    try:
+        while not ev.is_set():
+            try:
+                app = foreground_app_name()
+                _current = app or ""
+                if app:
+                    with con:
+                        con.execute(
+                            "INSERT INTO usage VALUES (?, ?, ?) "
+                            "ON CONFLICT(day, app) DO UPDATE SET seconds = seconds + ?",
+                            (date.today().isoformat(), app, INTERVAL_S, INTERVAL_S),
+                        )
+            except Exception:
+                logger.debug("App tracker sample failed", exc_info=True)
+            if ev.wait(INTERVAL_S):
+                break
+    finally:
+        con.close()
 
 
 def start() -> None:
@@ -151,7 +157,73 @@ def start() -> None:
         if _started or sys.platform != "win32":
             return
         _started = True
+        _stop_event.clear()
     threading.Thread(target=_sample_loop, name="nexus-app-tracker", daemon=True).start()
+
+
+def stop() -> None:
+    """Stop the background foreground app sampler."""
+    global _started
+    with _lock:
+        _stop_event.set()
+        _started = False
+
+
+class AppTracker:
+    """Lifecycle & query wrapper around the foreground app SQLite sampler."""
+
+    def __init__(self, db_path: Optional[Path] = None) -> None:
+        self._db_path = Path(db_path) if db_path else None
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        if self._db_path is None:
+            start()
+            return
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            if sys.platform != "win32":
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=_sample_loop,
+                args=(self._stop_event,),
+                name="nexus-app-tracker",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self) -> None:
+        if self._db_path is None:
+            stop()
+            return
+        with self._lock:
+            self._stop_event.set()
+            self._thread = None
+
+    def summary(self, days: int = 1, top: int = 12) -> List[Dict[str, Any]]:
+        """Return aggregated foreground app usage `[{'app': ..., 'seconds': ...}]` over *days*."""
+        n_days = max(1, min(int(days or 1), 90))
+        since = (date.today() - timedelta(days=n_days - 1)).isoformat()
+        con = _connect(self._db_path)
+        try:
+            rows = con.execute(
+                "SELECT app, SUM(seconds) AS total_sec FROM usage "
+                "WHERE day >= ? GROUP BY app ORDER BY total_sec DESC LIMIT ?",
+                (since, max(1, min(int(top or 12), 50))),
+            ).fetchall()
+        finally:
+            con.close()
+        return [{"app": str(app_name), "seconds": int(sec or 0)} for app_name, sec in rows]
+
+
+@lru_cache(maxsize=1)
+def get_app_tracker() -> AppTracker:
+    """Return the singleton AppTracker instance."""
+    return AppTracker()
 
 
 def record_sample(app_name: str, seconds: int = INTERVAL_S, day: Optional[date] = None, db_path: Optional[Path] = None) -> None:
