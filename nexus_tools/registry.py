@@ -316,6 +316,10 @@ class ToolRegistry(ServiceBase):
                 "error": f"Tool '{tool_name}' not found in registry. "
                          f"Available: {', '.join(self.list_tools()[:10])}...",
             })
+
+        # Normalize common LLM argument aliases to match the tool's actual schema
+        if isinstance(tool_input, dict):
+            tool_input = self._normalize_tool_input(tool_func, tool_input)
         
         metadata = self.get_metadata(tool_name)
         requires_confirm = metadata and metadata.requires_confirmation
@@ -445,29 +449,70 @@ class ToolRegistry(ServiceBase):
         except Exception as e:
             return json.dumps({"success": False, "error": str(e)})
     
+    @staticmethod
+    def _normalize_tool_input(tool_func: Callable, tool_input: Dict[str, Any]) -> Dict[str, Any]:
+        """Map common LLM parameter name variants (e.g. action->operation, filepath->path) to expected params."""
+        expected: Set[str] = set()
+        schema = getattr(tool_func, "args_schema", None)
+        if schema is not None:
+            v1 = getattr(schema, "__fields__", None)
+            v2 = getattr(schema, "model_fields", None)
+            if v1:
+                expected = set(v1.keys())
+            elif v2:
+                expected = set(v2.keys())
+        if not expected:
+            try:
+                expected = set(inspect.signature(getattr(tool_func, "func", tool_func)).parameters.keys())
+            except (ValueError, TypeError):
+                return tool_input
+
+        normalized = dict(tool_input)
+        aliases = (
+            ("action", "operation"),
+            ("operation", "action"),
+            ("app_name", "name"),
+            ("filepath", "path"),
+            ("file_path", "path"),
+            ("dir", "path"),
+            ("directory", "path"),
+            ("cmd", "command"),
+            ("seconds", "duration"),
+        )
+        for src, dst in aliases:
+            if src in normalized and src not in expected and dst in expected and dst not in normalized:
+                normalized[dst] = normalized.pop(src)
+        return normalized
+
     # ── Prompt Formatting ────────────────────────────────────────────────
     
     def format_for_prompt(self) -> str:
         """
-        Format all registered tools for inclusion in the LLM system prompt.
-        
-        Returns:
-            Formatted string like:
-            file_manager: Read/write/copy/move/delete files on the local filesystem.
-            web_search: Search the web using DuckDuckGo and Brave Search engines.
-            ...
+        Format all registered tools with compact parameter signatures for the LLM system prompt.
         """
         with self._lock:
             lines = []
             for name in sorted(self._tools.keys()):
                 meta = self._metadata.get(name)
+                func = self._tools[name]
                 if meta:
                     desc = meta.description
                 else:
-                    func = self._tools[name]
                     doc = (func.__doc__ or "No description").strip()
                     desc = doc.split("\n")[0][:200]
-                lines.append(f"  • {name}: {desc}")
+                param_sig = ""
+                try:
+                    sig = inspect.signature(getattr(func, "func", func))
+                    parts = []
+                    for pname, param in sig.parameters.items():
+                        if pname in ("kwargs", "args", "self"):
+                            continue
+                        parts.append(pname if param.default is inspect.Parameter.empty else f"{pname}?")
+                    if parts:
+                        param_sig = f"({', '.join(parts[:6])})"
+                except (ValueError, TypeError):
+                    pass
+                lines.append(f"  • {name}{param_sig}: {desc}")
             
             return "\n".join(lines)
     

@@ -106,43 +106,74 @@ def run_system_command(
     args = args or []
     
     # Validate flags
-    for arg in args:
-        # Check if flag starts with an allowed prefix
-        flag_allowed = False
-        for allowed in allowed_flags:
-            if arg.startswith(allowed):
-                flag_allowed = True
-                break
-        
-        if not flag_allowed and allowed_flags:
+    is_shell_wrapper = command in ("powershell", "cmd")
+    for idx, arg in enumerate(args):
+        arg_str = str(arg)
+        # For powershell/cmd, validate leading switch flags (-Command/-c/-NoProfile or /c),
+        # while allowing the script/command body that follows.
+        if arg_str.startswith("-") or (command == "cmd" and arg_str.lower() == "/c"):
+            if allowed_flags:
+                flag_allowed = any(arg_str.startswith(allowed) for allowed in allowed_flags) or (
+                    command == "powershell" and arg_str.lower() in ("-noprofile", "-executionpolicy")
+                )
+                if not flag_allowed:
+                    return json.dumps({
+                        "success": False,
+                        "result": None,
+                        "error": f"Flag '{arg_str}' is not allowed for command '{command}'. Allowed: {', '.join(allowed_flags)}",
+                        "returncode": -1,
+                    })
+        elif not is_shell_wrapper and allowed_flags:
+            flag_allowed = any(arg_str.startswith(allowed) for allowed in allowed_flags)
+            if not flag_allowed and idx == 0:
+                return json.dumps({
+                    "success": False,
+                    "result": None,
+                    "error": f"Flag '{arg_str}' is not allowed for command '{command}'. Allowed: {', '.join(allowed_flags)}",
+                    "returncode": -1,
+                })
+
+        # Block parent-directory path traversal; allow normal Windows drive paths (e.g. C:\...)
+        if ".." in arg_str:
             return json.dumps({
                 "success": False,
                 "result": None,
-                "error": f"Flag '{arg}' is not allowed for command '{command}'. Allowed: {', '.join(allowed_flags)}",
+                "error": f"Path traversal detected in argument: {arg_str}",
                 "returncode": -1,
             })
-        
-        # Block path traversal
-        if ".." in arg or arg.startswith("/") or (":" in arg):
-            return json.dumps({
-                "success": False,
-                "result": None,
-                "error": f"Path traversal detected in argument: {arg}",
-                "returncode": -1,
-            })
+        if not is_shell_wrapper and command != "explorer":
+            if arg_str.startswith("/") or (":" in arg_str and not (len(arg_str) >= 2 and arg_str[0].isalpha() and arg_str[1] == ":")):
+                return json.dumps({
+                    "success": False,
+                    "result": None,
+                    "error": f"Path traversal detected in argument: {arg_str}",
+                    "returncode": -1,
+                })
     
     # Clamp timeout
     timeout = min(max(timeout, 1), 60)
     
     try:
-        cmd_list = [command] + args
-        
+        import os
+        cmd_list = [command] + [str(a) for a in args]
+        safe_env = {
+            k: os.environ[k]
+            for k in (
+                "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP",
+                "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramFiles",
+                "ProgramFiles(x86)", "ProgramData", "HOMEDRIVE", "HOMEPATH",
+            )
+            if k in os.environ
+        }
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if is_shell_wrapper else 0
+
         proc = subprocess.run(
             cmd_list,
             capture_output=True,
             text=True,
             timeout=timeout,
-            env={},  # Minimal environment for safety
+            env=safe_env,
+            creationflags=creationflags,
         )
         
         duration_ms = (time.perf_counter() - start) * 1000

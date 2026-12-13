@@ -426,7 +426,7 @@ class AgentOrchestrator:
         planner_model = getattr(get_settings(), "PLANNER_MODEL", None) or "openai/gpt-oss-120b"
         if groq_key:
             try:
-                safe_max_tok = self._llm_router._get_groq_max_tokens(planner_model, 4096)
+                safe_max_tok = self._llm_router._get_groq_max_tokens(planner_model, 1500)
                 llm = ChatGroq(
                     model=planner_model,
                     api_key=groq_key,

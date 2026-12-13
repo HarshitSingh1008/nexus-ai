@@ -679,7 +679,43 @@ class LLMRouter(TestableSingleton):
         )
         if response_format:
             kwargs["response_format"] = response_format
-        response = await client.chat.completions.create(**kwargs)
+
+        response = None
+        for attempt in range(3):
+            try:
+                response = await client.chat.completions.create(**kwargs)
+                break
+            except Exception as exc:
+                err_str = str(exc)
+                # Recover Harmony/Groq tool_use_failed when no tools were bound in JSON-ReAct mode
+                if "tool_use_failed" in err_str and "failed_generation" in err_str:
+                    import re as _re
+                    fg_m = _re.search(r"'failed_generation':\s*('.*?')\s*\}", err_str, _re.DOTALL)
+                    if fg_m:
+                        try:
+                            import ast as _ast
+                            raw_fg = _ast.literal_eval(fg_m.group(1))
+                            obj = json.loads(raw_fg)
+                            if isinstance(obj, dict) and "name" in obj:
+                                args = obj.get("arguments") or {}
+                                if isinstance(args, str):
+                                    try:
+                                        args = json.loads(args)
+                                    except Exception:
+                                        args = {"code": args}
+                                return LLMResponse(
+                                    content=json.dumps({"tool": obj["name"], "args": args}),
+                                    provider="groq",
+                                    model=model,
+                                )
+                        except Exception:
+                            pass
+                # Brief retry on transient 429 TPM rate limit
+                if ("429" in err_str or "rate_limit" in err_str) and attempt < 2:
+                    await asyncio.sleep(0.8 * (attempt + 1))
+                    continue
+                raise
+
         choice = response.choices[0]
         usage = response.usage
         duration = (time.perf_counter() - call_start) * 1000
