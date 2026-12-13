@@ -44,7 +44,7 @@ class ConversationSummarizer:
         for msg in conversation:
             role = str(msg.get("role", "")).lower()
             content = str(msg.get("content", ""))
-            if role == "tool" and len(content) > limit:
+            if (role == "tool" or content.startswith("[Tool Result:")) and len(content) > limit:
                 suffix = "\n[...truncated]"
                 try:
                     parsed = json.loads(content)

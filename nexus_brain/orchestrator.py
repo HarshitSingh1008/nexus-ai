@@ -179,7 +179,7 @@ TOOLS & SELF-HEALING:
 - Screen vision: `screen_probe` (`see` for active window, UI controls with cx/cy coordinates, and live OCR text; `find_text` for clickable coordinates).
 - Desktop & apps: `open_application`, `window_manager`, `desktop_automation` (`click`, `type`, `paste`, `hotkey`, `scroll`, `wait`, `screenshot`).
 - Web & forms: `browser_ghost` (persistent session: `open`/`navigate`, `inspect`, `fill_form`, `type`, `click`, `select`, `extract`, `close`), `web_search`, `web_fetch`, `http_request`.
-- Files, code & system: `file_manager`, `run_system_command`, `python_interpreter`, `clipboard_manager`, `local_vector_db`, `system_monitor`, `process_manager`.
+- Files, code & system: `file_manager`, `run_system_command`, `python_interpreter` (use `python_interpreter`, never `python`), `clipboard_manager`, `local_vector_db`, `system_monitor`, `process_manager`.
 - Self-healing: If no built-in tool fits a task or a tool lacks a capability, call `capability_synthesizer` to forge and register a new Python tool, then invoke it with `run_specialized_tool` (or use `python_interpreter`).
 - For specialized tools not directly bound (`chief_of_staff`, `focus_guard`, `walkthrough`, `pdf_reader`, `document_builder`, `email_client`, `calendar_manager`, `git_operations`, `code_editor_control`, `image_processor`, `data_analyzer`, `db_query`, `apply_patch`, `scheduler`, `skill_manager`, `mcp_bridge`, `notification_sender`, `workflow_macro`, `presentation_builder`, `web_manager`), call `run_specialized_tool`.
 - Only use tools when needed for an action or live information; answer conversational or general questions directly without exposing internal tool JSON."""
@@ -279,20 +279,27 @@ class AgentOrchestrator:
             req_id = getattr(orchestrator_ref, "_current_request_id", "react")
             await emit_tool_call(req_id, tool_name, kwargs)
             t0 = time.perf_counter()
-            if orchestrator_ref._tool_executor is not None:
-                out = await orchestrator_ref._tool_executor(tool_name, kwargs, False)
-            else:
-                out = await registry.execute(tool_name, kwargs, False)
-            dur_ms = (time.perf_counter() - t0) * 1000
-            ok = True
+            ok = False
+            out = ""
             try:
-                parsed = json.loads(out)
-                if isinstance(parsed, dict) and parsed.get("success") is False:
-                    ok = False
-            except Exception:
-                pass
-            await emit_tool_result(req_id, tool_name, ok, str(out)[:500], dur_ms)
-            return str(out)
+                if orchestrator_ref._tool_executor is not None:
+                    out = await orchestrator_ref._tool_executor(tool_name, kwargs, False)
+                else:
+                    out = await registry.execute(tool_name, kwargs, False)
+                ok = True
+                try:
+                    parsed = json.loads(out)
+                    if isinstance(parsed, dict) and parsed.get("success") is False:
+                        ok = False
+                except Exception:
+                    pass
+                return str(out)
+            except Exception as exc:
+                out = json.dumps({"success": False, "error": str(exc)})
+                return out
+            finally:
+                dur_ms = (time.perf_counter() - t0) * 1000
+                await emit_tool_result(req_id, tool_name, ok, str(out)[:500], dur_ms)
 
         def _sync_run(**kwargs) -> str:
             return registry.execute_sync(tool_name, kwargs)
@@ -827,6 +834,8 @@ class AgentOrchestrator:
                 break
 
             tool_name = str(parsed.get("tool", "")).strip()
+            if tool_name == "python":
+                tool_name = "python_interpreter"
             tool_args = parsed.get("args") or {}
             if not isinstance(tool_args, dict):
                 tool_args = {}
@@ -840,20 +849,33 @@ class AgentOrchestrator:
                 messages.append({"role": "assistant", "content": raw})
                 messages.append(
                     {
-                        "role": "tool",
-                        "content": f"LOOP_GUARD_BLOCKED: {verdict.reason} Provide your final answer now.",
+                        "role": "user",
+                        "content": f"[Tool Guard: {tool_name}] LOOP_GUARD_BLOCKED: {verdict.reason} Provide your final answer now.",
                     }
                 )
                 continue
 
             await emit_tool_call(request_id, tool_name, tool_args)
             t0 = time.perf_counter()
-            if self._tool_executor:
-                tool_out = await self._tool_executor(tool_name, tool_args, False)
-            else:
-                tool_out = await registry.execute(tool_name, tool_args, False)
-            dur_ms = (time.perf_counter() - t0) * 1000
-            await emit_tool_result(request_id, tool_name, True, tool_out, dur_ms)
+            ok = False
+            tool_out = ""
+            try:
+                if self._tool_executor:
+                    tool_out = await self._tool_executor(tool_name, tool_args, False)
+                else:
+                    tool_out = await registry.execute(tool_name, tool_args, False)
+                ok = True
+                try:
+                    p_chk = json.loads(tool_out)
+                    if isinstance(p_chk, dict) and p_chk.get("success") is False:
+                        ok = False
+                except Exception:
+                    pass
+            except Exception as exc:
+                tool_out = json.dumps({"success": False, "error": str(exc)})
+            finally:
+                dur_ms = (time.perf_counter() - t0) * 1000
+                await emit_tool_result(request_id, tool_name, ok, str(tool_out)[:500], dur_ms)
 
             obs = str(tool_out)
             # Auto self-healing hint if a tool failed due to missing capability or module
@@ -873,7 +895,7 @@ class AgentOrchestrator:
                 obs = f"[LoopGuard warning: {verdict.reason}]\n{obs}"
 
             messages.append({"role": "assistant", "content": raw})
-            messages.append({"role": "tool", "content": obs})
+            messages.append({"role": "user", "content": f"[Tool Result: {tool_name}]\n{obs}"})
 
         if not final_answer:
             final_answer = "Task completed."
