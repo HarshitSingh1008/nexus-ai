@@ -259,7 +259,7 @@ class AudioTapManager:
         
         # Check bins change
         if last_bins is not None:
-            bin_diff = sum(abs(b - lb) for b, lb in zip(bins, last_bins))
+            bin_diff = sum(abs(b - lb) for b, lb in zip(bins, last_bins, strict=False))
             if bin_diff > 0.5:  # Threshold for total bin change
                 return True
         

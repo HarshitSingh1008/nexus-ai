@@ -16,7 +16,7 @@ import threading
 import time
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from nexus_config.settings import APP_ROOT
 

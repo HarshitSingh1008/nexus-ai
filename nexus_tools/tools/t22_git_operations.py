@@ -50,7 +50,7 @@ def git_operations(
           - result (any): Command output or structured data.
           - error (str or null): Error message if failed.
     """
-    start = time.perf_counter()
+    time.perf_counter()
     max_log_entries = min(max(max_log_entries, 1), 50)
     
     try:
@@ -71,7 +71,7 @@ def git_operations(
         elif action == "status":
             result = _run_git(["status", "--porcelain"], repo)
             if result["success"]:
-                lines = [l for l in result["stdout"].strip().split("\n") if l.strip()]
+                lines = [ln for ln in result["stdout"].strip().split("\n") if ln.strip()]
                 # Parse porcelain format
                 staged = []
                 unstaged = []

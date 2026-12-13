@@ -12,7 +12,7 @@ import time
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional
 
 logger = logging.getLogger("nexus.tool.code_editor_control")
 
@@ -52,7 +52,7 @@ def code_editor_control(
         >>> code_editor_control("run_command", command="editor.action.formatDocument")
         >>> code_editor_control("list_extensions")
     """
-    start = time.perf_counter()
+    time.perf_counter()
     
     try:
         if action == "open_file":

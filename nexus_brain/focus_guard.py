@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 DEFAULT_FEEDS = ["Instagram", "Reels", "TikTok", "Shorts"]
@@ -200,7 +200,7 @@ class FocusGuard:
             self.active = False
             return None
         parsed = urlparse((url or "").lower())
-        host = parsed.netloc.lstrip("www.")
+        host = parsed.netloc.removeprefix("www.")
         path = parsed.path or "/"
         for f in self.feeds:
             spec = next((s for s in _FEED_SPECS if f.lower() in [x.lower() for x in s["feeds"]]), None)

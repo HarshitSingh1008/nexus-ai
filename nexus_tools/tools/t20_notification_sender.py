@@ -7,8 +7,8 @@ Sends cross-platform desktop notifications with optional actions.
 
 import json
 import logging
+import sys
 import time
-from typing import Optional, List, Dict, Any
 
 logger = logging.getLogger("nexus.tool.notification_sender")
 
@@ -43,7 +43,7 @@ def notification_sender(
         >>> notification_sender("Task Complete", "Your report has been generated")
         >>> notification_sender("Error", "Build failed", timeout=10, sound=True)
     """
-    start = time.perf_counter()
+    time.perf_counter()
     timeout = min(max(timeout, 2), 30)
     
     try:

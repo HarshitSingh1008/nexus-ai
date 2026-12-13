@@ -8,7 +8,6 @@ Reads and writes calendar events via iCal files and Google Calendar API.
 import json
 import logging
 import os
-import re
 import time
 import urllib.parse
 import webbrowser
@@ -155,7 +154,7 @@ def calendar_manager(
           - result (any): Event list, URL, or confirmation.
           - error (str or null): Error message if failed.
     """
-    start = time.perf_counter()
+    time.perf_counter()
     max_events = min(max(max_events, 1), 100)
     
     try:

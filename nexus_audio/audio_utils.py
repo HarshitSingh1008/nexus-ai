@@ -8,7 +8,6 @@ for the audio subsystem. Handles Windows WASAPI, macOS CoreAudio, and Linux ALSA
 
 import logging
 import platform
-import sys
 from typing import List, Dict, Optional, Tuple
 
 logger = logging.getLogger("nexus.audio.utils")

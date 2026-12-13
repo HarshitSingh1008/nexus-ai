@@ -14,9 +14,7 @@ Covers:
 9. Plugin dependency checking
 """
 
-import pytest
 import json
-from unittest.mock import MagicMock, patch
 
 
 class TestPluginMetadata:

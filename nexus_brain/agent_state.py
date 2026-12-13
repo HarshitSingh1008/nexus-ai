@@ -51,6 +51,7 @@ class DAGNode(TypedDict, total=False):
     status: Literal["pending", "running", "completed", "failed", "skipped"]
     result: Optional[str]                    # Tool output
     error: Optional[str]                     # Error message if failed
+    is_ui_operation: bool                    # True = GUI action serialized via UI_AUTOMATION_LOCK
     can_fail_safely: bool                    # True = continue on failure
     duration_ms: Optional[float]             # Execution wall-clock time
     critical_path_ms: Optional[float]        # Estimated duration for scheduling

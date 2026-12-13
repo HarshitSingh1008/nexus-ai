@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import hashlib
-from typing import Dict, Optional, Set
+from typing import Any, Dict, Optional, Set
 
 
 @dataclass(slots=True)

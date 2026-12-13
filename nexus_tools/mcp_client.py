@@ -232,7 +232,7 @@ class MCPManager:
             for desc in tools:
                 tool_id = f"mcp_{name}_{desc.name}"
 
-                def _make_fn(c: MCPClient, remote_name: str, t_desc: str) -> Callable[..., str]:
+                def _make_fn(c: MCPClient, remote_name: str, t_desc: str, tid: str) -> Callable[..., str]:
                     def _fn(**kwargs: Any) -> str:
                         try:
                             out = c.call_tool(remote_name, kwargs)
@@ -240,11 +240,11 @@ class MCPManager:
                         except Exception as exc:
                             return json.dumps({"success": False, "result": None, "error": str(exc)})
 
-                    _fn.__name__ = tool_id
+                    _fn.__name__ = tid
                     _fn.__doc__ = t_desc or f"MCP tool {remote_name} from {name}"
                     return _fn
 
-                reg.register(_make_fn(client, desc.name, desc.description), name=tool_id, source="plugin")
+                reg.register(_make_fn(client, desc.name, desc.description, tool_id), name=tool_id, source="plugin")
                 registered.append(tool_id)
         else:
             registered = [t.name for t in tools]

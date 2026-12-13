@@ -13,11 +13,11 @@ Prints PASS/FAIL table with timings for:
 """
 
 import asyncio
-import json
 import logging
+import re
 import sys
 import time
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any
 from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
 
@@ -217,8 +217,7 @@ class SelftestRunner:
         try:
             from nexus_brain.orchestrator import get_orchestrator
             from nexus_brain.events import get_event_bus, EventType
-            from nexus_ui.custom_hud import build_hud
-            
+
             orchestrator = get_orchestrator()
             event_bus = get_event_bus()
             
@@ -234,14 +233,19 @@ class SelftestRunner:
                 # Subscribe to UI events
                 async def on_event(event):
                     received_events.append(event)
-                
-                for et in [EventType.ASSISTANT_TEXT_DELTA, EventType.ASSISTANT_TEXT_FINAL, EventType.UI_STATE_CHANGE]:
+
+                sub_types = [
+                    EventType.ASSISTANT_TEXT_DELTA,
+                    EventType.ASSISTANT_TEXT_FINAL,
+                    EventType.UI_STATE_CHANGE,
+                ]
+                for et in sub_types:
                     event_bus.subscribe(et, on_event)
-                
-                # Run orchestrator
-                result = await orchestrator.run("hello", input_type="text")
-                
-                return result
+                try:
+                    return await orchestrator.run("hello", input_type="text")
+                finally:
+                    for et in sub_types:
+                        event_bus.unsubscribe(et, on_event)
             
             result = self.run_async(collect_events())
             
@@ -320,8 +324,7 @@ class SelftestRunner:
             # Verify
             final_response = result.get("final_response", "")
             route_tier = result.get("route_tier", "unknown")
-            verified = "verified" in final_response.lower() or "verified: true" in str(result).lower()
-            
+
             # Also check tool result directly
             tool_verified = result.get("route_tier") == "deterministic" and result.get("llm_calls", 0) == 0
             
@@ -391,22 +394,27 @@ class SelftestRunner:
             async def run_leak_tests():
                 for prompt in test_prompts:
                     # Collect final response
-                    final_responses = []
-                    
-                    async def on_final(event):
-                        final_responses.append(event.content)
-                    
-                    event_bus.subscribe(EventType.ASSISTANT_TEXT_FINAL, on_final)
-                    
-                    # Use a fresh orchestrator for each prompt to avoid context length issues
-                    fresh_orchestrator = get_orchestrator()
-                    fresh_orchestrator.set_queues(output_q, progress_q)
-                    
-                    await fresh_orchestrator.run(prompt, input_type="text")
-                    
-                    # Small delay to avoid rate limits
-                    await asyncio.sleep(2)
-                    
+                    final_responses: List[str] = []
+
+                    def _make_handler(bucket: List[str]):
+                        async def on_final(event):
+                            bucket.append(event.content)
+                        return on_final
+
+                    handler = _make_handler(final_responses)
+                    event_bus.subscribe(EventType.ASSISTANT_TEXT_FINAL, handler)
+                    try:
+                        # Use a fresh orchestrator for each prompt to avoid context length issues
+                        fresh_orchestrator = get_orchestrator()
+                        fresh_orchestrator.set_queues(output_q, progress_q)
+
+                        await fresh_orchestrator.run(prompt, input_type="text")
+
+                        # Small delay to avoid rate limits
+                        await asyncio.sleep(2)
+                    finally:
+                        event_bus.unsubscribe(EventType.ASSISTANT_TEXT_FINAL, handler)
+
                     # Check all final responses for leaks
                     for resp in final_responses:
                         if has_leaked_content(resp):
@@ -477,7 +485,6 @@ class SelftestRunner:
                 )
             
             # Start capture
-            import asyncio
             self.run_async(capture._start())
             
             # Collect frames for 2 seconds
@@ -540,8 +547,6 @@ class SelftestRunner:
 
 
 # ─── Leak Detection Helper (copied from custom_hud.py) ──────────────────────
-
-import re
 
 _LEAK_PATTERNS = [
     (re.compile(r"```tool\s*\n.*?\n```", re.DOTALL), ""),

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Optional, Callable, List, Dict, Any
 from functools import lru_cache
 
-from nexus_config.settings import get_settings, APP_ROOT
+from nexus_config.settings import get_settings
 from nexus_brain.service_lifecycle import ServiceBase
 
 logger = logging.getLogger("nexus.audio.capture")
@@ -161,7 +161,7 @@ class AudioCapture(ServiceBase):
         
         try:
             import sounddevice as sd
-            devices = sd.query_devices()
+            sd.query_devices()
             return True, "Healthy", {
                 "running": True,
                 "device": self._device_info,
@@ -581,7 +581,6 @@ class _CaptureSession:
         """Transcribe using local faster-whisper."""
         try:
             from faster_whisper import WhisperModel
-            import io
             import tempfile
             import os
             
@@ -668,7 +667,6 @@ def selftest() -> bool:
         return False
     
     # Start capture
-    import asyncio
     asyncio.run(capture._start())
     
     print("\nRecording 3 seconds... (speak now)")
@@ -692,7 +690,6 @@ def selftest() -> bool:
     # Test transcription
     print("\nTranscribing...")
     # Create a temporary session to access transcription methods
-    from nexus_config.settings import get_settings
     session = _CaptureSession(
         capture=capture,
         callback=lambda x: None,

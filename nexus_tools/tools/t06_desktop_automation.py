@@ -9,7 +9,7 @@ screenshot, drag, scroll, and locate images on screen.
 import json
 import logging
 import time
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any
 from langchain_core.tools import tool
 
 logger = logging.getLogger("nexus.tool.desktop_automation")
@@ -77,7 +77,7 @@ def desktop_automation(
         >>> desktop_automation("hotkey", text="ctrl+c")
         >>> desktop_automation("wait", duration=5.0)
     """
-    start = time.perf_counter()
+    time.perf_counter()
     
     try:
         import pyautogui
@@ -247,7 +247,8 @@ def desktop_automation(
                 "ocr_text": ocr_text,
             }
             if return_base64:
-                import base64, io
+                import base64
+                import io
                 buf = io.BytesIO()
                 screenshot.save(buf, format="PNG")
                 payload["base64"] = base64.b64encode(buf.getvalue()).decode("utf-8")

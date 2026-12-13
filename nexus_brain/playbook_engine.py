@@ -24,7 +24,6 @@ Key bounds (from settings):
 import asyncio
 import json
 import logging
-import os
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -34,7 +33,6 @@ from functools import lru_cache
 
 from nexus_config.settings import get_settings, APP_ROOT
 from nexus_config.audit_logger import get_audit_logger
-from nexus_brain.agent_state import NexusState, DAGNode
 from nexus_brain.llm_router import get_llm_router
 
 logger = logging.getLogger("nexus.playbook_engine")
@@ -365,7 +363,7 @@ class PlaybookEngine:
             "Executing playbook '%s' (%d steps)", playbook.name, len(playbook.steps)
         )
 
-        for step_idx, step in enumerate(playbook.steps):
+        for _step_idx, step in enumerate(playbook.steps):
             step_start = time.perf_counter()
 
             if progress_callback:
@@ -702,7 +700,6 @@ class PlaybookEngine:
         escalated: List[str] = []
 
         # Build dependency map
-        goal_map = {g.id: g for g in sub_goals}
         dependents: Dict[str, List[str]] = {}
         for g in sub_goals:
             for dep in g.dependencies:
@@ -910,7 +907,7 @@ class PlaybookEngine:
             result = store.query("project_memory", query, n)
             documents = []
             if result and "documents" in result and result["documents"]:
-                for i, doc in enumerate(result["documents"][0]):
+                for doc in result["documents"][0]:
                     try:
                         parsed = json.loads(doc)
                         documents.append(parsed)

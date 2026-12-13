@@ -14,8 +14,7 @@ import os
 import re
 import shlex
 import logging
-from pathlib import Path
-from typing import Optional, List, Dict, Any, Set
+from typing import Optional, List, Set
 from urllib.parse import urlparse
 
 logger = logging.getLogger("nexus.tools.validator")
@@ -95,7 +94,7 @@ def validate_path(path: str, allow_absolute: bool = False) -> str:
     try:
         normalized = os.path.normpath(path)
     except Exception as e:
-        raise ValueError(f"Path normalization failed: {e}")
+        raise ValueError(f"Path normalization failed: {e}") from e
     
     # Check for absolute path if not allowed
     if not allow_absolute and os.path.isabs(normalized):
@@ -147,7 +146,7 @@ def validate_command(
         try:
             parts = shlex.split(command)
         except ValueError as e:
-            raise ValueError(f"Command parsing failed: {e}")
+            raise ValueError(f"Command parsing failed: {e}") from e
         
         if not parts:
             raise ValueError("Empty command after parsing")
@@ -191,7 +190,7 @@ def validate_url(url: str) -> str:
     try:
         parsed = urlparse(url)
     except Exception as e:
-        raise ValueError(f"URL parsing failed: {e}")
+        raise ValueError(f"URL parsing failed: {e}") from e
     
     if not parsed.scheme:
         raise ValueError("URL has no scheme")

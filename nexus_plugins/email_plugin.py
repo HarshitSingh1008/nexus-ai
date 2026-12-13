@@ -5,7 +5,6 @@ Hardware: Intel i3 7th Gen · 12GB RAM · Ollama + Groq API
 Extends NEXUS AI with advanced email operations using the email_client tool.
 """
 
-import json
 from nexus_plugins.plugin_base import register_plugin
 from nexus_tools.tools.t15_email_client import email_client as _email_client
 

@@ -12,7 +12,7 @@ import json
 import re
 import subprocess
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 _SENSITIVE_RE = re.compile(
     r"\b(password|passcode|passwd|pwd|pin|cvv|cvc|ssn|passport|otp)\b"

@@ -9,7 +9,7 @@ Optimized for CPU-only operation on low-power hardware.
 import logging
 import math
 import struct
-from typing import Optional, Tuple, List
+from typing import Tuple, List
 
 logger = logging.getLogger("nexus.audio.processor")
 

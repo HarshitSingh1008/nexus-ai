@@ -15,12 +15,9 @@ before giving up and reporting the failure to the user.
 """
 
 import ast
-import asyncio
 import importlib.util
 import json
 import logging
-import os
-import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -30,7 +27,7 @@ from functools import lru_cache
 
 from nexus_config.settings import get_settings, APP_ROOT
 from nexus_config.audit_logger import get_audit_logger
-from nexus_brain.llm_router import get_llm_router, LLMResponse
+from nexus_brain.llm_router import get_llm_router
 
 logger = logging.getLogger("nexus.synthesizer")
 
@@ -315,20 +312,27 @@ class CapabilitySynthesizer:
                             if callable(exec_fn):
                                 from nexus_tools.registry import PluginMetadata
 
-                                async def _synthesized_tool(input_data: Optional[Dict[str, Any]] = None, **kwargs) -> str:
-                                    payload = dict(input_data) if isinstance(input_data, dict) else {}
-                                    payload.update(kwargs)
-                                    out = await exec_fn(payload)
-                                    return json.dumps(out) if isinstance(out, dict) else str(out)
+                                def _make_synthesized_tool(fn_ref: Any, tname: str, tdoc: str):
+                                    async def _synthesized_tool(
+                                        input_data: Optional[Dict[str, Any]] = None, **kwargs
+                                    ) -> str:
+                                        payload = dict(input_data) if isinstance(input_data, dict) else {}
+                                        payload.update(kwargs)
+                                        out = await fn_ref(payload)
+                                        return json.dumps(out) if isinstance(out, dict) else str(out)
 
-                                _synthesized_tool.__name__ = tool_name
-                                _synthesized_tool.__doc__ = (module.__doc__ or f"Synthesized tool: {tool_name}").strip()
+                                    _synthesized_tool.__name__ = tname
+                                    _synthesized_tool.__doc__ = tdoc
+                                    return _synthesized_tool
+
+                                doc_text = (module.__doc__ or f"Synthesized tool: {tool_name}").strip()
+                                wrapped_tool = _make_synthesized_tool(exec_fn, tool_name, doc_text)
                                 self._registry.register(
-                                    _synthesized_tool,
+                                    wrapped_tool,
                                     source="synthesized",
                                     metadata=PluginMetadata(
                                         name=tool_name,
-                                        description=(_synthesized_tool.__doc__.splitlines()[0])[:200],
+                                        description=(doc_text.splitlines()[0])[:200],
                                         source="synthesized",
                                         module_path=str(tool_path),
                                     ),

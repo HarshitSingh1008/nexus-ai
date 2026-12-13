@@ -13,9 +13,7 @@ Executes whitelisted CLI commands via subprocess with strict security:
 import json
 import logging
 import subprocess
-import shlex
 import time
-from pathlib import Path
 from typing import Optional, List, Dict, Any
 from langchain_core.tools import tool
 

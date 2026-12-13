@@ -10,7 +10,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List
 
 logger = logging.getLogger("nexus.tool.image_processor")
 
@@ -58,10 +58,10 @@ def image_processor(
           - result (any): Result info or extracted text.
           - error (str or null): Error message if failed.
     """
-    start = time.perf_counter()
+    time.perf_counter()
     
     try:
-        from PIL import Image, ImageFilter, ImageDraw, ImageFont, ImageEnhance
+        from PIL import Image, ImageDraw, ImageFilter
         
         img_path = Path(path)
         if not img_path.exists():

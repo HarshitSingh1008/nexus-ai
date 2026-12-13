@@ -12,7 +12,7 @@ import math
 import re
 import unicodedata
 from collections import Counter
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 _STOPWORDS = frozenset(
     "a an and are as at be been but by can could did do does doing for from had has have "

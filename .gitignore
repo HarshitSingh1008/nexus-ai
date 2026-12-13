@@ -21,6 +21,18 @@ dist/
 .ruff_cache/
 .coverage
 htmlcov/
+*.err
+pyinstaller*.log
+nexus_overlay/_*.log
+.opencode/todos/
+scratch/
+_refs/
+refs/
+openjarvis/
+OpenUltron/
+nus-desktop/
+nus-companion/
+nexus-ai.md
 
 # ── Editors / OS ──────────────────────────────────────────────────────────
 .idea/

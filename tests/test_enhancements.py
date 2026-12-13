@@ -5,7 +5,6 @@ import json
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
-import pytest
 
 
 def test_conversation_summarizer_precompress_and_tiered():

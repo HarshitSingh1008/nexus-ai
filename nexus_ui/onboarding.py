@@ -11,10 +11,9 @@ Guides new users through:
 import logging
 import sys
 from typing import Optional, Dict, Any, Callable
-from pathlib import Path
 
-from nexus_config.settings import get_settings, validate_on_boot, APP_ROOT
-from nexus_ui.theme_engine import get_theme_engine, ThemeColors
+from nexus_config.settings import get_settings, APP_ROOT
+from nexus_ui.theme_engine import get_theme_engine
 
 logger = logging.getLogger("nexus.ui.onboarding")
 
@@ -67,10 +66,11 @@ class OnboardingWizard:
         Creates a customtkinter window with 4 screens.
         Falls back to CLI mode if customtkinter is unavailable.
         """
-        try:
-            import customtkinter as ctk
+        import importlib.util
+
+        if importlib.util.find_spec("customtkinter") is not None:
             self._run_ctk_wizard()
-        except ImportError:
+        else:
             self._run_cli_wizard()
     
     def _run_ctk_wizard(self) -> None:

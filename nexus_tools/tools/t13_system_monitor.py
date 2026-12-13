@@ -11,7 +11,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import List, Dict, Any
 
 logger = logging.getLogger("nexus.tool.system_monitor")
 
@@ -127,7 +127,7 @@ def system_monitor(
           - result (dict): The requested metrics.
           - error (str or null): Error message if failed.
     """
-    start = time.perf_counter()
+    time.perf_counter()
     
     try:
         import psutil

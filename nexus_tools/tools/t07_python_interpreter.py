@@ -9,7 +9,6 @@ banned imports, and timeout enforcement. Routes through SecureSandbox.
 import json
 import logging
 import time
-from typing import Optional, List, Dict, Any
 
 logger = logging.getLogger("nexus.tool.python_interpreter")
 
@@ -54,7 +53,7 @@ def python_interpreter(
         >>> python_interpreter("print('Hello, world!')")
         >>> python_interpreter("import json\\nresult = {'sum': 1 + 2}\\nprint(json.dumps(result))")
     """
-    start = time.perf_counter()
+    time.perf_counter()
     timeout = min(max(timeout, 5), 120)
     
     if len(code) > MAX_CODE_LENGTH:
@@ -71,9 +70,7 @@ def python_interpreter(
 
 def _execute_locally(code: str, timeout: int) -> str:
     """Execute Python code in-process (faster but less isolated)."""
-    import sys
     import io
-    import traceback
     from contextlib import redirect_stdout, redirect_stderr
     
     start = time.perf_counter()

@@ -5,7 +5,6 @@ import json
 import sqlite3
 from unittest.mock import AsyncMock, MagicMock
 
-import pytest
 
 
 def test_loop_guard_identical_and_pingpong():

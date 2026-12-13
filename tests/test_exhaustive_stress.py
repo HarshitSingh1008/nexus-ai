@@ -3,14 +3,11 @@
 import asyncio
 import json
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from nexus_brain.conversation_summarizer import ConversationSummarizer
-from nexus_brain.events import EventBus, EventType, UserMessage
 from nexus_brain.llm_router import LLMRouter
 from nexus_brain.loop_guard import LoopGuard
 from nexus_brain.orchestrator import AgentOrchestrator

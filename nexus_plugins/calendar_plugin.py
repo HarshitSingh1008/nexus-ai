@@ -5,7 +5,6 @@ Hardware: Intel i3 7th Gen · 12GB RAM · Ollama + Groq API
 Extends NEXUS AI with calendar event management using the calendar_manager tool.
 """
 
-import json
 from nexus_plugins.plugin_base import register_plugin
 from nexus_tools.tools.t21_calendar_manager import calendar_manager as _calendar_manager
 

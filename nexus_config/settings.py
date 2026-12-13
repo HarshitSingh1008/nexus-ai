@@ -1,9 +1,11 @@
 # NEXUS AI v4.0 - Configuration Hub (Pydantic BaseSettings)
-import os, sys, platform, logging
-from pathlib import Path
-from typing import Optional, List, Literal, Dict, Any
-from functools import lru_cache
+import functools
+import logging
+import platform
+import sys
 from collections import namedtuple
+from pathlib import Path
+from typing import List, Literal, Optional
 from dotenv import load_dotenv
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
@@ -157,16 +159,15 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """
     Get settings instance.
-    
-    Note: This is no longer cached to support hot-reload.
-    Use nexus_brain.config_watcher.get_config_watcher() for hot-reload support.
+
+    Explicit environment variables always take precedence over .env defaults.
+    Use nexus_brain.config_watcher.get_config_watcher().reload_settings() to force reload .env.
     """
-    load_dotenv(APP_ROOT / ".env", override=True)
+    load_dotenv(APP_ROOT / ".env", override=False)
     return Settings()
 
 
 # Keep the old cached version for backward compatibility
-import functools
 @functools.lru_cache(maxsize=1)
 def get_cached_settings() -> Settings:
     """Get cached settings (does not support hot-reload)."""

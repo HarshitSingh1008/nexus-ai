@@ -10,14 +10,13 @@ import logging
 import json
 import time
 import threading
-from typing import Dict, Optional, List, Any, Callable
+from typing import Dict, Optional, List, Any
 from functools import lru_cache
 from collections import defaultdict
 
 from nexus_config.settings import get_settings, APP_ROOT
 
 logger = logging.getLogger("nexus.metrics")
-import logging
 
 
 class NexusMetrics:

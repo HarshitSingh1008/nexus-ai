@@ -8,12 +8,11 @@ traversal protection and encoding safety.
 """
 
 import json
-import os
 import shutil
 import logging
 import time
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Union
+from typing import Optional
 from langchain_core.tools import tool
 
 logger = logging.getLogger("nexus.tool.file_manager")
@@ -94,7 +93,7 @@ def file_manager(
         >>> file_manager("list", "/path/to/dir")
         >>> file_manager("search", "/path/to/dir", pattern="*.py")
     """
-    start = time.perf_counter()
+    time.perf_counter()
     
     try:
         # Validate path

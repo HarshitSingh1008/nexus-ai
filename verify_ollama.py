@@ -8,7 +8,6 @@ import subprocess
 import requests
 import time
 import sys
-from pathlib import Path
 
 def check_docker():
     """Verify Docker daemon is running"""
@@ -58,7 +57,7 @@ def get_available_models():
             data = response.json()
             models = data.get('models', [])
             return [m['name'].split(':')[0] for m in models]
-    except:
+    except Exception:
         pass
     return []
 

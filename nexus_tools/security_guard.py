@@ -479,7 +479,7 @@ class ActionAuditDB:
                 ).fetchall()
             finally:
                 con.close()
-        return [dict(zip(("ts", "channel", "tool", "args", "result"), r)) for r in rows]
+        return [dict(zip(("ts", "channel", "tool", "args", "result"), r, strict=False)) for r in rows]
 
     log_action = log
     recent_actions = recent

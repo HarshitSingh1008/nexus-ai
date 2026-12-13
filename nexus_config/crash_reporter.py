@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
-from nexus_config.settings import get_settings, APP_ROOT
+from nexus_config.settings import APP_ROOT
 
 logger = logging.getLogger("nexus.crash")
 

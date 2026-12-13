@@ -8,9 +8,8 @@ with in-app toast fallback when native notifications are unavailable.
 
 import logging
 import queue
-import threading
 import time
-from typing import Optional, Dict, Any, Callable
+from typing import Optional, Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from enum import Enum

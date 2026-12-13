@@ -18,7 +18,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.base import MIMEBase
 from email import encoders
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, List
 
 logger = logging.getLogger("nexus.tool.email_client")
 
@@ -110,7 +110,7 @@ def email_client(
           - result (any): Confirmation or list of emails.
           - error (str or null): Error message if failed.
     """
-    start = time.perf_counter()
+    time.perf_counter()
     username, password = _resolve_credentials(username, password)
     
     try:

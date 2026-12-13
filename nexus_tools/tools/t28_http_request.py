@@ -6,7 +6,7 @@ Inspired by OpenJarvis http_request tool.
 import ipaddress
 import json
 import socket
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
 import urllib.parse
 
 import httpx

@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
-import pytest
 
 from nexus_brain.proactive_engine import ProactiveEngine
 from nexus_brain.walkthrough_store import WalkthroughStore

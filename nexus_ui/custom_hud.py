@@ -15,19 +15,17 @@ Only AssistantTextDelta/AssistantTextFinal/UIStateChange events render to chat.
 """
 
 import logging
-import queue
 import re
 import threading
 import time
-from typing import Optional, Dict, Any, Callable
-from functools import lru_cache
+from typing import Optional, Dict, Callable
 
 from nexus_config.settings import get_settings
-from nexus_ui.theme_engine import get_theme_engine, ThemeColors
+from nexus_ui.theme_engine import get_theme_engine
 from nexus_ui.animation_engine import (
     AnimationEngine, render_all, render_scanlines, render_connection_pulses
 )
-from nexus_ui.notification_manager import NotificationManager, get_notification_manager, Notification
+from nexus_ui.notification_manager import get_notification_manager, Notification
 from nexus_ui.dag_visualizer import DAGVisualizer
 from nexus_brain.events import (
     get_event_bus,
@@ -427,9 +425,10 @@ class NexusHUD:
 
                 def on_transcript(text: str):
                     self._voice_capture_active = False
-                    if text and text.strip():
+                    trimmed = text.strip() if text else ""
+                    if trimmed:
                         if self.root and self._input_callback:
-                            self.root.after(0, lambda t=text.strip(): self._input_callback(t))
+                            self.root.after(0, lambda t=trimmed: self._input_callback(t))
                     else:
                         if self.root:
                             self.root.after(0, lambda: self.set_ui_state(UIState.IDLE))
@@ -1048,7 +1047,6 @@ def _build_jarvis_ui(hud: NexusHUD, root: object) -> None:
 
 def _run_headless(hud: NexusHUD) -> None:
     """Run NEXUS AI in headless (CLI) mode."""
-    import sys
     print("╔══════════════════════════════════════════════════════════╗")
     print("║  JARVIS v4.0 — Autonomous Desktop Omni-Agent           ║")
     print("║  Hardware: i3 7th Gen · 12GB RAM · Ollama + Groq API   ║")

@@ -8,7 +8,7 @@ Reads from and writes to the system clipboard, with optional history tracking.
 import json
 import logging
 import time
-from typing import Optional, List, Dict, Any
+from typing import Optional, List
 
 logger = logging.getLogger("nexus.tool.clipboard_manager")
 
@@ -42,7 +42,7 @@ def clipboard_manager(
         >>> clipboard_manager("write", text="Hello, clipboard!")
         >>> clipboard_manager("history")
     """
-    start = time.perf_counter()
+    time.perf_counter()
     
     try:
         import pyperclip

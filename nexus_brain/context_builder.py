@@ -15,13 +15,13 @@ It must balance multiple sources of context against a strict token budget:
 """
 
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict
 from functools import lru_cache
 
 from nexus_config.settings import get_settings
 from nexus_memory.memory_manager import get_memory_manager
 from nexus_brain.agent_state import NexusState
-from nexus_brain.token_counter import get_token_counter, TokenCounter
+from nexus_brain.token_counter import get_token_counter
 
 logger = logging.getLogger("nexus.context_builder")
 
@@ -140,7 +140,10 @@ class ContextBuilder:
 
             lessons = AdaptivePlaybook().top_lessons(limit=4)
             if lessons:
-                prompt_parts.append("\n--- LEARNED PLAYBOOK HINTS ---\n" + "\n".join(f"- {l}" for l in lessons))
+                prompt_parts.append(
+                    "\n--- LEARNED PLAYBOOK HINTS ---\n"
+                    + "\n".join(f"- {lesson}" for lesson in lessons)
+                )
         except Exception:
             pass
 

@@ -14,19 +14,16 @@ Performance (i3 7th Gen):
 """
 
 import asyncio
-import json
 import logging
-import os
 import queue
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
 from typing import Optional, Callable, Dict, Any, List
 from functools import lru_cache
 
-from nexus_config.settings import get_settings, APP_ROOT
+from nexus_config.settings import get_settings
 from nexus_brain.service_lifecycle import ServiceBase
 
 logger = logging.getLogger("nexus.wake_word")
@@ -292,26 +289,23 @@ class WakeWordDaemon(ServiceBase):
             return False, "Daemon not running", {"running": False}
         
         # Check Porcupine import
-        try:
-            import pvporcupine
+        import importlib.util
+
+        if importlib.util.find_spec("pvporcupine") is not None:
             return True, "Wake word healthy", {
                 "running": True,
                 "porcupine_key": True,
                 "state": self._state.value,
             }
-        except ImportError:
-            return False, "pvporcupine not installed", {"pvporcupine": False}
-        except Exception as e:
-            return False, f"Health check error: {e}", {"running": self._running}
+        return False, "pvporcupine not installed", {"pvporcupine": False}
     
     # ── Public API (legacy sync methods for compatibility) ──────────────────
     
     def start(self) -> bool:
         """Start the wake word detection daemon (sync wrapper)."""
-        import asyncio
         try:
             try:
-                loop = asyncio.get_running_loop()
+                asyncio.get_running_loop()
                 asyncio.create_task(self._start())
                 return True
             except RuntimeError:
@@ -322,7 +316,6 @@ class WakeWordDaemon(ServiceBase):
 
     def stop(self) -> None:
         """Stop the wake word daemon (sync wrapper)."""
-        import asyncio
         try:
             try:
                 asyncio.get_running_loop()
@@ -380,8 +373,7 @@ class WakeWordDaemon(ServiceBase):
     def _init_porcupine(self) -> None:
         """Initialize Porcupine wake word engine with configured keywords."""
         import pvporcupine
-        
-        keyword_paths = None
+
         sensitivities = [self._settings.WAKE_WORD_SENSITIVITY] * len(self._settings.WAKE_WORDS)
         
         self._porcupine = pvporcupine.create(

@@ -8,7 +8,6 @@ Provides: run, health, install, workflow, memory, logs, config commands.
 
 import sys
 import logging
-from typing import Optional
 
 logger = logging.getLogger("nexus.cli")
 
@@ -103,7 +102,6 @@ def _cmd_install(args: list, headless: bool = False) -> None:
 def _cmd_workflow(args: list, headless: bool = False) -> None:
     """Manage workflow macros."""
     if not args or args[0] == "list":
-        from pathlib import Path
         from nexus_config.settings import APP_ROOT
         wf_dir = APP_ROOT / "workflows"
         if wf_dir.exists():

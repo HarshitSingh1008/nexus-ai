@@ -10,8 +10,8 @@ import asyncio
 import tempfile
 import shutil
 from pathlib import Path
-from typing import Dict, Any, AsyncGenerator, Generator
-from unittest.mock import MagicMock, patch
+from typing import Generator
+from unittest.mock import MagicMock
 
 
 # ─── Settings Fixture ──────────────────────────────────────────────────────
@@ -28,7 +28,6 @@ def test_root() -> Generator[Path, None, None]:
 @pytest.fixture(scope="function")
 def mock_settings(monkeypatch):
     """Mock settings for testing."""
-    from nexus_config.settings import APP_ROOT
 
     test_env = {
         "GROQ_API_KEY": "test_groq_key",

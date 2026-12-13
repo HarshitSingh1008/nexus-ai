@@ -8,25 +8,20 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 
 from nexus_brain.conversation_summarizer import ConversationSummarizer
 from nexus_brain.events import EventBus, EventType, UserMessage
-from nexus_brain.llm_router import LLMRouter
 from nexus_brain.loop_guard import LoopGuard
 from nexus_brain.orchestrator import AgentOrchestrator
 from nexus_tools.capability_synthesizer import CapabilitySynthesizer, _validate_generated_code
 from nexus_tools.registry import ToolRegistry
-from nexus_tools.screen_probe import find_text_on_screen, is_sensitive_element, see_screen
+from nexus_tools.screen_probe import find_text_on_screen, is_sensitive_element
 from nexus_tools.security_guard import defuse_untrusted, redact_secrets, wrap_untrusted
 from nexus_tools.tools.t01_system_command import run_system_command
 from nexus_tools.tools.t02_file_manager import file_manager
 from nexus_tools.tools.t05_browser_ghost import browser_ghost
-from nexus_tools.tools.t06_desktop_automation import desktop_automation
-from nexus_tools.tools.t07_python_interpreter import python_interpreter
 from nexus_tools.tools.t08_document_builder import document_builder
 from nexus_tools.tools.t13_system_monitor import system_monitor
-from nexus_tools.tools.t28_http_request import check_ssrf
 from nexus_tools.tools.t29_apply_patch import apply_patch
 
 
@@ -57,7 +52,7 @@ def test_ultra_1_orchestrator_multistep_claude_and_screen_chains_1000_cases():
             router = MagicMock()
             router.get_active_model_info.return_value = {"active_model": "openai/gpt-oss-120b", "active_provider": "groq"}
             router._is_online_fast.return_value = False
-            router.generate = AsyncMock(side_effect=lambda **kw: next(turns))
+            router.generate = AsyncMock(side_effect=lambda t=turns, **kw: next(t))
             orch._llm_router = router
 
             with patch("nexus_tools.screen_probe.get_foreground_window", return_value={"title": f"Claude #{i}", "process": "chrome", "pid": 1}), \
@@ -257,6 +252,6 @@ def test_ultra_5_adversarial_security_ocr_ui_and_concurrent_stress_2300_cases():
         assert hasattr(v, "blocked")
 
     summarizer = ConversationSummarizer(tool_output_max=150)
-    big_msgs = [{"role": "user", "content": f"[Tool Result: screen_probe]\n" + "Z" * 800} for _ in range(200)]
+    big_msgs = [{"role": "user", "content": "[Tool Result: screen_probe]\n" + "Z" * 800} for _ in range(200)]
     comp = summarizer.precompress_tool_outputs(big_msgs)
     assert all(len(m["content"]) <= 180 for m in comp)

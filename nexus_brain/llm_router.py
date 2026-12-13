@@ -14,14 +14,13 @@ import logging
 import os
 import time
 from pathlib import Path
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Optional, AsyncIterator, List, Dict, Any, Literal, Type, TypeVar
-from functools import lru_cache
 
 from nexus_config.settings import APP_ROOT, get_settings
-from nexus_config.audit_logger import get_audit_logger, audited
-from nexus_brain.telemetry import get_metrics_collector, track_request
+from nexus_config.audit_logger import get_audit_logger
+from nexus_brain.telemetry import get_metrics_collector
 from nexus_brain.testable_singleton import TestableSingleton
 
 try:

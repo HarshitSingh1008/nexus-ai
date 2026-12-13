@@ -16,9 +16,7 @@ import time
 import threading
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Callable, AsyncGenerator
-from functools import lru_cache
+from typing import Any, Dict, List, Optional, AsyncGenerator
 from contextlib import asynccontextmanager
 
 logger = logging.getLogger("nexus.telemetry")
@@ -222,7 +220,7 @@ class MetricsCollector:
                 name, tags = self._parse_key(key)
                 tag_str = self._format_tags(tags)
                 lines.append(f"# TYPE {name} histogram")
-                for bucket, count in zip(hist.buckets, hist.counts):
+                for bucket, count in zip(hist.buckets, hist.counts, strict=False):
                     bucket_tags = {**tags, "le": str(bucket)}
                     bucket_str = self._format_tags(bucket_tags)
                     lines.append(f"{name}_bucket{bucket_str} {count}")

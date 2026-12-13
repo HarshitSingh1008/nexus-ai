@@ -10,7 +10,7 @@ Provides comprehensive subsystem validation used by:
 
 import sys
 import logging
-from typing import List, Dict, Any, NamedTuple
+from typing import List, Dict, Any
 from dataclasses import dataclass, field
 
 from nexus_config.settings import validate_on_boot, get_settings, APP_ROOT
@@ -204,7 +204,7 @@ def print_health_report(result: HealthCheckResult) -> None:
             total = check_result.get("total_mb", "?")
             print(f"     Available: {avail}MB / Total: {total}MB")
         elif check_name == "groq_api" and status == "missing":
-            print(f"     Set GROQ_API_KEY in ~/.nexus_ai/.env")
+            print("     Set GROQ_API_KEY in ~/.nexus_ai/.env")
     
     if result.warnings:
         print(f"\n{BOLD}{YELLOW}Warnings ({len(result.warnings)}):{RESET}")

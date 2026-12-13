@@ -19,9 +19,9 @@ repos:
       - id: detect-private-key
         exclude: |
           (?x)^(
-            tests/test_billing.py|
-            tests/test_license_issuer.py|
-            nexus_billing/license_manager.py
+            extras/cloud_saas/tests/test_billing.py|
+            extras/cloud_saas/tests/test_license_issuer.py|
+            extras/cloud_saas/nexus_billing/license_manager.py
           )$
 
   - repo: https://github.com/psf/black

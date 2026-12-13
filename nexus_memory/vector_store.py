@@ -14,9 +14,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Union, AsyncGenerator
-from functools import lru_cache
+from typing import Any, Dict, List, Optional, AsyncGenerator
 from contextlib import asynccontextmanager
 
 from nexus_config.settings import get_settings, APP_ROOT
@@ -95,7 +93,7 @@ class VectorStore:
                 for doc_id, doc_text, doc_meta in zip(
                     existing.get("ids") or [],
                     existing.get("documents") or [],
-                    existing.get("metadatas") or [],
+                    existing.get("metadatas") or [], strict=False,
                 ):
                     idx.add(doc_id, doc_text or "", doc_meta or {})
             except Exception:
@@ -326,7 +324,7 @@ class VectorStore:
         metadatas = metadatas[:n]
         
         now = time.time()
-        for i, meta in enumerate(metadatas):
+        for _i, meta in enumerate(metadatas):
             meta.update({
                 "created_at": now,
                 "updated_at": now,

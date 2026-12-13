@@ -11,7 +11,7 @@ and holographic node visualization.
 import logging
 import math
 import random
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -289,11 +289,11 @@ class DAGVisualizer:
                     self._draw_connection(canvas, from_node, to_node, conn)
             
             # Draw nodes
-            for node_id, node in self.nodes.items():
+            for _node_id, node in self.nodes.items():
                 self._draw_node(canvas, node)
             
             # Draw node particles on top
-            for node_id, particles in self._node_particles.items():
+            for _node_id, particles in self._node_particles.items():
                 self._draw_particles(canvas, particles)
         
         except Exception as e:
@@ -634,7 +634,7 @@ class DAGVisualizer:
         
         # Position nodes by layer
         start_y = self._padding
-        for layer_idx, layer in enumerate(layers):
+        for _layer_idx, layer in enumerate(layers):
             count = len(layer)
             total_width = count * self._node_spacing_x
             start_x = (self._canvas_width - total_width) / 2

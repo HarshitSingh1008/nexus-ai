@@ -16,11 +16,8 @@ Covers:
 """
 
 import pytest
-import asyncio
-import json
 from unittest.mock import MagicMock, AsyncMock, patch
 
-from nexus_brain.agent_state import AgentRoute
 
 
 class TestRuleBasedClassifier:

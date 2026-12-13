@@ -9,7 +9,7 @@ search semantically, and manage memory collections.
 import json
 import logging
 import time
-from typing import Optional, List, Dict, Any
+from typing import Optional, Dict, Any
 
 logger = logging.getLogger("nexus.tool.local_vector_db")
 
@@ -50,7 +50,7 @@ def local_vector_db(
         >>> local_vector_db("search", query="Python features", n_results=3)
         >>> local_vector_db("list_collections")
     """
-    start = time.perf_counter()
+    time.perf_counter()
     n_results = min(max(n_results, 1), 20)
     
     try:

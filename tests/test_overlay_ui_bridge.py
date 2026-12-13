@@ -6,7 +6,6 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 
 
 def test_webview_dist_resolution_dev_and_meipass(tmp_path, monkeypatch):

@@ -13,6 +13,7 @@ All integration is non-blocking and follows the existing callback architecture.
 
 import asyncio
 import base64
+import enum as _enum
 import logging
 import os
 import tempfile
@@ -349,7 +350,8 @@ class OverlayIntegration:
         if action == "get_models":
             models = []
             try:
-                import urllib.request, json as _json
+                import json as _json
+                import urllib.request
                 from nexus_config.settings import get_settings
                 from nexus_brain.complexity import is_embed_only_model
 
@@ -655,9 +657,6 @@ class OverlayIntegration:
         except Exception:
             pass
         return cleaned
-
-
-import enum as _enum
 
 
 class OverlayState(_enum.Enum):

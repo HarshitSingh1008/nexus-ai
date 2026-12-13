@@ -6,7 +6,6 @@ Exports the main configuration objects used across the entire application.
 All imports are lazy to prevent circular dependencies at boot time.
 """
 
-from functools import lru_cache
 from nexus_config.settings import get_settings, validate_on_boot, APP_ROOT, BootStatus
 from nexus_config.audit_logger import get_audit_logger, auto_redact, audited
 from nexus_config.metrics import get_metrics_collector

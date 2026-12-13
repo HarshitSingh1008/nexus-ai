@@ -15,8 +15,7 @@ from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Set
-from functools import lru_cache
+from typing import Any, AsyncGenerator, Dict, List, Optional
 
 logger = logging.getLogger("nexus.lifecycle")
 

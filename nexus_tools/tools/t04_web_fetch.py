@@ -10,7 +10,7 @@ import json
 import logging
 import time
 import re
-from typing import Optional, List, Dict, Any
+from typing import List
 from html.parser import HTMLParser
 
 logger = logging.getLogger("nexus.tool.web_fetch")
@@ -132,7 +132,7 @@ def web_fetch(
         >>> web_fetch("https://example.com/article")
         >>> web_fetch("https://news.ycombinator.com", max_length=5000)
     """
-    start = time.perf_counter()
+    time.perf_counter()
     max_length = min(max(max_length, 500), MAX_CONTENT_LENGTH)
     
     # Validate URL
@@ -252,7 +252,6 @@ def _extract_content(html: str, url: str, extract_links: bool, max_length: int) 
         text = text[:max_length] + "...\n[Content truncated]"
         truncated = True
     
-    duration_ms = 0  # Will be set by call site
     
     return json.dumps({
         "success": True,

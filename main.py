@@ -25,7 +25,7 @@ import signal
 import subprocess
 import asyncio
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Dict, Any
 
 # Configure Windows console UTF-8 encoding inside main() so importing main never
 # wraps/closes an existing stdout/stderr capture stream (e.g. pytest).
@@ -183,8 +183,7 @@ def main():
     logger.info("UI mode: %s", args.ui_mode)
 
     # ─── Step 2: Initialize Configuration ────────────────────────────────────
-    from nexus_config.settings import get_settings, validate_on_boot, APP_ROOT
-    from nexus_config.audit_logger import get_audit_logger
+    from nexus_config.settings import get_settings, APP_ROOT
 
     settings = get_settings()
     logger.info("Configuration loaded from %s", APP_ROOT / ".env")
@@ -237,16 +236,8 @@ def main():
 
     sys.excepthook = global_exception_handler
 
-    # ─── Step 7: Initialize Billing & Licensing ─────────────────────────────
-    logger.info("Initializing billing and licensing subsystem...")
-    try:
-        from nexus_billing.license_manager import get_license_manager
-
-        lm = get_license_manager()
-        current_tier = lm.current_tier()
-        logger.info("License loaded — current tier: %s", current_tier)
-    except Exception as e:
-        logger.warning("Billing subsystem initialization skipped: %s", e)
+    # ─── Step 7: Local-First Runtime Mode ────────────────────────────────────
+    logger.info("Local-first runtime initialized (no cloud license check required)")
 
     # ─── Step 8-11: Initialize UI & Core Subsystems (Parallel for Fast Launch) ─
     overlay_proc = None
@@ -499,7 +490,6 @@ def _run_overlay_ui(orchestrator, overlay_integration, overlay_proc=None):
 def _run_hud_ui(orchestrator, loop: asyncio.AbstractEventLoop):
     """Run the CustomTkinter JARVIS HUD with proper async integration."""
     from nexus_ui.custom_hud import build_hud, run_hud
-    from nexus_brain.events import get_event_bus
 
     hud = build_hud()
 
@@ -527,10 +517,9 @@ def _run_hud_ui(orchestrator, loop: asyncio.AbstractEventLoop):
         # Run on persistent loop (thread-safe)
         future = asyncio.run_coroutine_threadsafe(process(), loop)
         try:
-            result = future.result(timeout=60.0)
+            future.result(timeout=60.0)
         except Exception as e:
             logger.error("Orchestrator future error: %s", e)
-            result = {"final_response": f"Error: {e}"}
 
         # The orchestrator now emits typed events directly to the event bus
         # which the HUD subscribes to. No need to push to output_queue manually.

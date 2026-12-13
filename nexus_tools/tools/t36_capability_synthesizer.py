@@ -5,7 +5,6 @@ Generates, validates, and hot-registers new Python tools whenever a capability i
 
 import asyncio
 import json
-from typing import Optional
 from langchain_core.tools import tool
 
 

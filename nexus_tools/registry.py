@@ -20,20 +20,16 @@ import importlib.util
 import inspect
 import json
 import logging
-import os
 import sys
 import threading
 import time
-import traceback
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Dict, Any, List, Callable, Awaitable, Set, Tuple
+from typing import Optional, Dict, Any, List, Callable, Awaitable, Set
 from functools import lru_cache
-from contextlib import asynccontextmanager
 
 from nexus_config.settings import get_settings, APP_ROOT
-from nexus_config.audit_logger import get_audit_logger, audited
+from nexus_config.audit_logger import get_audit_logger
 from nexus_brain.service_lifecycle import ServiceBase
 
 logger = logging.getLogger("nexus.registry")
@@ -357,7 +353,7 @@ class ToolRegistry(ServiceBase):
             self._audit_logger.log(
                 event_type="TOOL_SUCCESS",
                 data=audit_data,
-                module=f"nexus_tools.registry",
+                module="nexus_tools.registry",
                 function_name=tool_name,
                 duration_ms=duration_ms,
                 success=True,
@@ -527,7 +523,6 @@ class ToolRegistry(ServiceBase):
         Returns:
             JSON array of tool descriptors.
         """
-        import datetime
         
         with self._lock:
             tools = []
@@ -622,7 +617,7 @@ class ToolRegistry(ServiceBase):
         
         # Call register function
         if hasattr(module, "register"):
-            register_func = getattr(module, "register")
+            register_func = module.register
             if callable(register_func):
                 metadatas = register_func(self)
                 if isinstance(metadatas, list):
@@ -722,6 +717,7 @@ class ToolRegistry(ServiceBase):
         
         count = 0
         validation_errors = []
+        seen_in_pass: Dict[str, str] = {}
         
         for file_path in sorted(tools_dir.glob("t*.py")):
             if file_path.stem == "__init__":
@@ -785,7 +781,7 @@ class ToolRegistry(ServiceBase):
                     
                     # Strip whitespace, take first non-empty line
                     desc_lines = raw.strip().split("\n") if raw.strip() else []
-                    desc = (desc_lines[0].strip()[:200] if desc_lines else f"No description available")
+                    desc = (desc_lines[0].strip()[:200] if desc_lines else "No description available")
                     
                     # Validate description
                     if desc == "No description available":
@@ -795,8 +791,24 @@ class ToolRegistry(ServiceBase):
                         validation_errors.append(f"{attr_name}: description too long ({len(desc)} chars)")
                     
                     reg_name = attr_name
-                    if reg_name == "document_builder" and reg_name in self._tools and file_path.stem == "t25_document_builder":
-                        reg_name = "presentation_builder"
+                    if reg_name in seen_in_pass:
+                        validation_errors.append(
+                            f"Duplicate builtin tool '{reg_name}' in {file_path.stem} "
+                            f"(already defined in {seen_in_pass[reg_name]})"
+                        )
+                        continue
+                    if reg_name in self._tools:
+                        existing_origin = getattr(self._tools[reg_name], "func", self._tools[reg_name])
+                        existing_mod = getattr(existing_origin, "__module__", None)
+                        existing_meta = self._metadata.get(reg_name)
+                        existing_source = existing_meta.source if existing_meta else "builtin"
+                        if existing_source == "builtin" and existing_mod and existing_mod != module_name:
+                            validation_errors.append(
+                                f"Duplicate builtin tool '{reg_name}' in {file_path.stem} "
+                                f"(conflicts with {existing_mod})"
+                            )
+                            continue
+                    seen_in_pass[reg_name] = file_path.stem
 
                     logger.debug("Tool '%s' description: '%s' (type=%s)", reg_name, desc, type(attr).__name__)
                     

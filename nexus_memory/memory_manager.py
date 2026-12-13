@@ -10,6 +10,7 @@ High-level memory operations:
 """
 
 import logging
+import time
 from typing import Any, Dict, List, Optional
 from functools import lru_cache
 

@@ -87,7 +87,13 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['torch', 'tensorflow', 'scipy', 'webrtcvad', 'webrtcvad_wheels', 'webrtcvad-wheels', 'sklearn', 'pandas', 'transformers'],
+    excludes=[
+        'torch', 'tensorflow', 'scipy', 'webrtcvad', 'webrtcvad_wheels',
+        'webrtcvad-wheels', 'sklearn', 'pandas', 'transformers',
+        'psycopg2', 'psycopg2_binary', 'asyncpg', 'sqlalchemy', 'alembic',
+        'fastapi', 'uvicorn', 'starlette', 'stripe',
+        'nexus_cloud_backend', 'nexus_enterprise', 'nexus_billing',
+    ],
     noarchive=False,
     optimize=0,
 )

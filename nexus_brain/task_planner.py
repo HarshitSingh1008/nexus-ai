@@ -15,14 +15,13 @@ import asyncio
 import json
 import logging
 import time
-import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional, List, Dict, Any, Set, Tuple, Callable, Awaitable
 from functools import lru_cache
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from concurrent.futures import ThreadPoolExecutor
 
 from nexus_config.settings import get_settings
-from nexus_brain.agent_state import NexusState, DAGNode
+from nexus_brain.agent_state import DAGNode
 
 logger = logging.getLogger("nexus.task_planner")
 
@@ -223,7 +222,8 @@ class TaskPlanner:
                 status="pending",
                 result=None,
                 error=None,
-                can_fail_safely=n.get("can_fail_safely", False),
+                is_ui_operation=bool(n.get("is_ui_operation", False)),
+                can_fail_safely=bool(n.get("can_fail_safely", False)),
                 estimated_duration_ms=n.get("estimated_duration_ms", 2000),
             ))
         
@@ -256,6 +256,7 @@ class TaskPlanner:
             status="pending",
             result=None,
             error=None,
+            is_ui_operation=False,
             can_fail_safely=False,
             estimated_duration_ms=5000,
         )
@@ -395,7 +396,6 @@ class TaskPlanner:
             DAGExecutionResult with outputs and failure info.
         """
         start = time.perf_counter()
-        node_map: Dict[str, DAGNode] = {n["id"]: n for n in plan.nodes}
         results: Dict[str, str] = {}
         failed: List[Tuple[str, str]] = []
         
@@ -421,7 +421,10 @@ class TaskPlanner:
             nid = node["id"]
             tool_name = node.get("tool")
             tool_input = node.get("tool_input", {})
-            is_ui = isinstance(tool_input, dict) and tool_input.get("is_ui_operation", False)
+            is_ui = bool(
+                node.get("is_ui_operation", False)
+                or (isinstance(tool_input, dict) and tool_input.get("is_ui_operation", False))
+            )
             can_fail = node.get("can_fail_safely", False)
             
             if not tool_name:
@@ -436,7 +439,11 @@ class TaskPlanner:
                 if progress_callback:
                     await progress_callback(nid, "running")
                 
-                output = await tool_executor(tool_name, tool_input, is_ui)
+                if is_ui:
+                    async with UI_AUTOMATION_LOCK:
+                        output = await tool_executor(tool_name, tool_input, is_ui)
+                else:
+                    output = await tool_executor(tool_name, tool_input, is_ui)
                 results[nid] = output
                 completed.add(nid)
                 

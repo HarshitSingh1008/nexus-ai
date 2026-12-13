@@ -6,7 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 
 from nexus_brain.events import EventBus
 from nexus_brain.orchestrator import AgentOrchestrator
@@ -59,7 +58,7 @@ def test_5000_complex_backend_workflows(tmp_path: Path):
             router = MagicMock()
             router.get_active_model_info.return_value = {"active_model": "openai/gpt-oss-120b", "active_provider": "groq"}
             router._is_online_fast.return_value = False
-            router.generate = AsyncMock(side_effect=lambda **kw: next(turns))
+            router.generate = AsyncMock(side_effect=lambda t=turns, **kw: next(t))
             orch._llm_router = router
 
             with patch.object(reg.get_tool("open_application"), "func", return_value=json.dumps({"success": True, "result": "Launched explorer", "verified": True})):
@@ -80,7 +79,7 @@ def test_5000_complex_backend_workflows(tmp_path: Path):
             router = MagicMock()
             router.get_active_model_info.return_value = {"active_model": "openai/gpt-oss-120b", "active_provider": "groq"}
             router._is_online_fast.return_value = False
-            router.generate = AsyncMock(side_effect=lambda **kw: next(turns))
+            router.generate = AsyncMock(side_effect=lambda t=turns, **kw: next(t))
             orch._llm_router = router
 
             with patch.object(reg, "execute", wraps=reg.execute) as _:
@@ -104,7 +103,7 @@ def test_5000_complex_backend_workflows(tmp_path: Path):
             router = MagicMock()
             router.get_active_model_info.return_value = {"active_model": "openai/gpt-oss-120b", "active_provider": "groq"}
             router._is_online_fast.return_value = False
-            router.generate = AsyncMock(side_effect=lambda **kw: next(turns))
+            router.generate = AsyncMock(side_effect=lambda t=turns, **kw: next(t))
             orch._llm_router = router
 
             with patch.object(reg.get_tool("browser_ghost"), "func", return_value=json.dumps({"success": True, "result": {"status": "REGISTERED", "fields": ["#fullname", "#email", "#track"]}})):
@@ -124,7 +123,7 @@ def test_5000_complex_backend_workflows(tmp_path: Path):
             router = MagicMock()
             router.get_active_model_info.return_value = {"active_model": "openai/gpt-oss-120b", "active_provider": "groq"}
             router._is_online_fast.return_value = False
-            router.generate = AsyncMock(side_effect=lambda **kw: next(turns))
+            router.generate = AsyncMock(side_effect=lambda t=turns, **kw: next(t))
             orch._llm_router = router
 
             with patch("nexus_tools.screen_probe.get_foreground_window", return_value={"title": "Claude", "process": "chrome", "pid": 42}), \
@@ -146,7 +145,7 @@ def test_5000_complex_backend_workflows(tmp_path: Path):
             router = MagicMock()
             router.get_active_model_info.return_value = {"active_model": "openai/gpt-oss-120b", "active_provider": "groq"}
             router._is_online_fast.return_value = False
-            router.generate = AsyncMock(side_effect=lambda **kw: next(turns))
+            router.generate = AsyncMock(side_effect=lambda t=turns, **kw: next(t))
             orch._llm_router = router
 
             with patch.object(reg.get_tool("capability_synthesizer"), "func", return_value=json.dumps({"success": True, "result": {"tool_name": f"t_synth_{i}", "registered": True}})):

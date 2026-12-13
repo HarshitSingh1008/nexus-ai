@@ -265,9 +265,22 @@ class EventBus:
         if handler not in handlers:
             handlers.append(handler)
 
+    def unsubscribe(self, event_type: EventType, handler: EventHandler) -> bool:
+        handlers = self._subscribers.get(event_type)
+        if not handlers or handler not in handlers:
+            return False
+        handlers.remove(handler)
+        return True
+
     def subscribe_all(self, handler: EventHandler) -> None:
         if handler not in self._wildcard_handlers:
             self._wildcard_handlers.append(handler)
+
+    def unsubscribe_all(self, handler: EventHandler) -> bool:
+        if handler in self._wildcard_handlers:
+            self._wildcard_handlers.remove(handler)
+            return True
+        return False
 
     async def emit(self, event: BaseEvent) -> None:
         """Emit event to all subscribers and appropriate queues."""

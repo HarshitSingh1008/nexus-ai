@@ -58,7 +58,7 @@ def db_query(query: str, db_path: str = ":memory:", read_only: bool = True, max_
             if cur.description:
                 cols = [d[0] for d in cur.description]
                 rows = cur.fetchmany(max(1, min(int(max_rows), 1000)))
-                records = [dict(zip(cols, r)) for r in rows]
+                records = [dict(zip(cols, r, strict=False)) for r in rows]
                 return json.dumps({
                     "success": True,
                     "result": {"columns": cols, "rows": records, "row_count": len(records)},

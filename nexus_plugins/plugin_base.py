@@ -7,7 +7,6 @@ A plugin developer needs to know NOTHING else about NEXUS AI internals
 except what's defined in this module.
 """
 
-import json
 from dataclasses import dataclass, field, asdict
 from typing import Optional, List, Dict, Any, Callable
 

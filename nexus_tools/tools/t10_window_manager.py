@@ -49,7 +49,7 @@ def window_manager(
         >>> window_manager("focus", window_title="Notepad")
         >>> window_manager("resize", window_title="Chrome", width=1280, height=720)
     """
-    start = time.perf_counter()
+    time.perf_counter()
     
     try:
         if sys.platform == "win32":
@@ -118,7 +118,10 @@ def _find_window(window_title: str):
 def _windows_window_manager(action, window_title, x, y, width, height):
     """Window management on Windows."""
     try:
-        import pygetwindow as gw
+        import importlib.util
+
+        if importlib.util.find_spec("pygetwindow") is None:
+            raise ImportError("pygetwindow")
         
         if action == "list":
             windows = _get_windows()

@@ -15,8 +15,8 @@ import logging
 import math
 import random
 import time
-from typing import List, Optional, Callable, Tuple
-from dataclasses import dataclass, field
+from typing import List, Optional
+from dataclasses import dataclass
 from enum import Enum
 
 from nexus_config.settings import get_settings
@@ -288,7 +288,7 @@ class AnimationEngine:
         Args:
             levels: List of float values 0.0-1.0 for each band.
         """
-        for i in range(min(len(levels), WAVEFORM_BANDS)):
+        for i in range(min(len(levels), WAVEFORM_BARS)):
             if i < len(self.waveform_bands):
                 band = self.waveform_bands[i]
                 target = min(1.0, max(0.0, levels[i]))
@@ -456,7 +456,7 @@ class AnimationEngine:
     def _init_scanlines(self) -> None:
         """Initialize holographic scanlines."""
         colors = self._theme.colors
-        for i in range(SCANLINE_COUNT):
+        for _i in range(SCANLINE_COUNT):
             self.scanlines.append(Scanline(
                 y=random.uniform(0, 900),
                 speed=random.uniform(0.5, 2.0),
@@ -612,7 +612,6 @@ def render_arc_reactor(engine: AnimationEngine, canvas: object) -> None:
     
     try:
         canvas.delete("reactor")
-        colors = engine._theme.colors
         
         core = engine.arc_reactor_core
         cx = canvas.winfo_width() // 2

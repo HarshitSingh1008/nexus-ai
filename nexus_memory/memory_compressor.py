@@ -9,12 +9,9 @@ semantic information.
 
 import logging
 import time
-import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
-from functools import lru_cache
 
-from nexus_config.settings import get_settings
 from nexus_memory.vector_store import get_vector_store
 
 logger = logging.getLogger("nexus.memory.compressor")

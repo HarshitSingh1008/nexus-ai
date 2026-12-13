@@ -501,7 +501,7 @@ def open_application(name: str) -> str:
     
     if launch_success:
         # Poll for window or process
-        for i in range(50):  # 50 * 100ms = 5s
+        for _i in range(50):  # 50 * 100ms = 5s
             time.sleep(0.1)
             
             # Check window (case-insensitive partial match or Win32 class)
@@ -563,7 +563,6 @@ def open_application(name: str) -> str:
 
 def validate_tool_schema() -> Tuple[bool, str]:
     """Validate this tool has proper schema and description."""
-    import inspect
     
     # Check docstring exists and is meaningful
     doc = open_application.__doc__ or ""

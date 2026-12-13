@@ -12,12 +12,9 @@ Covers:
 7. APP_ROOT directory creation
 """
 
-import pytest
 import os
 import sys
-import json
-from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 
 class TestSettingsDefaults:
@@ -68,7 +65,7 @@ class TestSettingsEnvOverrides:
         assert mock_settings.GROQ_API_KEY == "test_groq_key"
         assert mock_settings.OPENAI_API_KEY == "test_openai_key"
 
-    def test_env_ollama_model(self, mock_settings):
+    def test_env_ollama_default_has_3b(self, mock_settings):
         """Test that Ollama model is set from env."""
         assert "3b" in mock_settings.OLLAMA_MODEL
 

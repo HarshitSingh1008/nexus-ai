@@ -16,11 +16,11 @@ by the ring overlay.
 import asyncio
 import logging
 import os
+import sys
 import tempfile
 import threading
 import time
 from enum import Enum
-from pathlib import Path
 from typing import Optional, Dict, Any, List
 from functools import lru_cache
 

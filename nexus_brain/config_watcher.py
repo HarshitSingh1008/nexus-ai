@@ -9,14 +9,12 @@ Provides:
 - Validation before applying changes
 """
 
-import asyncio
 import logging
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, AsyncGenerator
-from functools import lru_cache
 from contextlib import asynccontextmanager
 
 from nexus_config.settings import get_settings, APP_ROOT, Settings
@@ -150,7 +148,7 @@ class ConfigWatcher:
         try:
             # Reload settings to get new values
             from nexus_config.settings import get_settings
-            new_settings = get_settings()
+            get_settings()
             
             change = ConfigChange(
                 key=filename,

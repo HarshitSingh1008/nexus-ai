@@ -7,7 +7,7 @@ unlike @lru_cache which is difficult to clear.
 """
 
 import threading
-from typing import TypeVar, Generic, Optional, Type, Callable, Any
+from typing import TypeVar, Optional, Type, Any
 from functools import wraps
 
 
@@ -106,27 +106,42 @@ TestableSingleton = TestableSingletonMixin
 def singleton(cls: Type[T]) -> Type[T]:
     """
     Decorator to make a class a testable singleton.
-    
+
     Usage:
         @singleton
         class MyService:
             def __init__(self):
                 pass
-        
-        # Normal usage
+
         service = MyService()
-        
-        # Testing
         MyService.reset()
     """
-    original_new = cls.__new__
-    
-    @wraps(cls)
-    def __new__(cls, *args, **kwargs):
-        return SingletonMeta.__call__(cls, *args, **kwargs)
-    
-    cls.__new__ = staticmethod(__new__)
+    orig_new = cls.__new__
+    orig_init = cls.__init__
+
+    def _singleton_new(klass, *args, **kwargs):
+        with SingletonMeta._lock:
+            inst = SingletonMeta._instances.get(klass)
+            if inst is None:
+                inst = object.__new__(klass) if orig_new is object.__new__ else orig_new(klass, *args, **kwargs)
+                inst._singleton_initialized = False
+                SingletonMeta._instances[klass] = inst
+            return inst
+
+    @wraps(orig_init)
+    def _singleton_init(self, *args, **kwargs):
+        if getattr(self, "_singleton_initialized", False):
+            return
+        self._singleton_initialized = True
+        orig_init(self, *args, **kwargs)
+
+    cls.__new__ = staticmethod(_singleton_new)
+    cls.__init__ = _singleton_init
     cls._singleton_meta = True
+    if not hasattr(cls, "reset"):
+        cls.reset = classmethod(lambda klass: SingletonMeta.reset(klass))
+    if not hasattr(cls, "get_instance"):
+        cls.get_instance = classmethod(lambda klass: SingletonMeta.get_instance(klass))
     return cls
 
 
@@ -195,8 +210,8 @@ def register_singleton(name: str, instance: Any) -> None:
     _global_registry.register(name, instance)
 
 
-def get_singleton(name: str) -> Optional[Any]:
-    """Get a singleton from the global registry."""
+def get_registered_singleton(name: str) -> Optional[Any]:
+    """Get a singleton from the global registry by name."""
     return _global_registry.get(name)
 
 

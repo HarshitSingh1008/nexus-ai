@@ -10,7 +10,6 @@ import json
 import logging
 import os
 import time
-from typing import Optional
 from langchain_core.tools import tool
 
 logger = logging.getLogger("nexus.tool.web_manager")
@@ -42,7 +41,7 @@ def web_manager(
         >>> web_manager("read_text", "https://example.com")
         >>> web_manager("download_file", "https://example.com/file.pdf", "C:/Downloads/file.pdf")
     """
-    start = time.perf_counter()
+    time.perf_counter()
     
     import requests
     from bs4 import BeautifulSoup

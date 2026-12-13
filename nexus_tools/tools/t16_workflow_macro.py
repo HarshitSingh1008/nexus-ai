@@ -50,7 +50,7 @@ def workflow_macro(
         >>> workflow_macro("run", name="daily_report")
         >>> workflow_macro("save", name="my_workflow", steps=[...], description="My workflow")
     """
-    start = time.perf_counter()
+    time.perf_counter()
     
     try:
         WORKFLOWS_DIR.mkdir(parents=True, exist_ok=True)

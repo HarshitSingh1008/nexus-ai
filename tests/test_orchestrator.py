@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, AsyncMock, patch
 from typing import Dict, Any
 
-from nexus_brain.agent_state import NexusState, make_initial_state
+from nexus_brain.agent_state import make_initial_state
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────

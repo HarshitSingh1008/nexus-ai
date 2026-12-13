@@ -11,7 +11,7 @@ import time
 import os
 import sys
 import signal
-from typing import Optional, List, Dict, Any
+from typing import Optional, List
 
 logger = logging.getLogger("nexus.tool.process_manager")
 
@@ -76,7 +76,7 @@ def process_manager(
           - result (any): Process list or operation result.
           - error (str or null): Error message if failed.
     """
-    start = time.perf_counter()
+    time.perf_counter()
     
     try:
         import psutil

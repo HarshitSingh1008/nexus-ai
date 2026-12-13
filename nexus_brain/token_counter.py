@@ -7,7 +7,6 @@ replacing rough word-count estimation.
 """
 
 import logging
-from functools import lru_cache
 from typing import List, Dict, Any, Optional
 
 logger = logging.getLogger("nexus.token_counter")

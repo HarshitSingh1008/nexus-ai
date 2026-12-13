@@ -115,56 +115,86 @@ class MiddlewarePipeline:
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Any:
         """
-        Execute the middleware pipeline.
-        
+        Execute the middleware pipeline, including RetryMiddleware re-execution.
+
         Args:
             request: The request object.
             handler: The final handler function (async).
             metadata: Optional initial metadata.
-        
+
         Returns:
             The response from the handler (after response middleware).
         """
         context = MiddlewareContext(
             request=request,
-            metadata=metadata or {},
+            metadata=dict(metadata) if metadata else {},
         )
-        
+
         # Copy global metadata
         context.metadata.update(self._global_metadata)
-        
+
         # Phase 1: Request middleware (in order)
         for middleware in self._middleware:
             if not context.should_continue:
                 break
-            
+
             try:
                 await middleware.process_request(context)
             except Exception as e:
-                logger.error("Request middleware %s failed: %s", 
-                           middleware.__class__.__name__, e)
+                logger.error(
+                    "Request middleware %s failed: %s",
+                    middleware.__class__.__name__,
+                    e,
+                )
+                context.set("_last_exception", e)
                 context.response = {"error": str(e), "middleware": middleware.__class__.__name__}
                 context.should_continue = False
-        
-        # Phase 2: Execute handler if not short-circuited
-        if context.should_continue and context.response is None:
+
+        if not context.should_continue or context.response is not None:
+            for middleware in reversed(self._middleware):
+                if context.skip_remaining:
+                    break
+                try:
+                    await middleware.process_response(context)
+                except Exception as e:
+                    logger.error(
+                        "Response middleware %s failed: %s",
+                        middleware.__class__.__name__,
+                        e,
+                    )
+            return context.response
+
+        # Phase 2 & 3: Execute handler + response middleware (repeat if RetryMiddleware requests retry)
+        while True:
+            context.set("_retry_requested", False)
+            context.skip_remaining = False
+            context.metadata.pop("_last_exception", None)
+
             try:
                 context.response = await handler(context.request)
             except Exception as e:
                 logger.error("Handler failed: %s", e)
+                context.set("_last_exception", e)
                 context.response = {"error": str(e), "handler": "main"}
-        
-        # Phase 3: Response middleware (in reverse order)
-        for middleware in reversed(self._middleware):
-            if context.skip_remaining:
-                break
-            
-            try:
-                await middleware.process_response(context)
-            except Exception as e:
-                logger.error("Response middleware %s failed: %s",
-                           middleware.__class__.__name__, e)
-        
+
+            for middleware in reversed(self._middleware):
+                if context.skip_remaining:
+                    break
+
+                try:
+                    await middleware.process_response(context)
+                except Exception as e:
+                    logger.error(
+                        "Response middleware %s failed: %s",
+                        middleware.__class__.__name__,
+                        e,
+                    )
+
+            if context.get("_retry_requested"):
+                context.response = None
+                continue
+            break
+
         return context.response
     
     @asynccontextmanager
@@ -280,27 +310,44 @@ class RetryMiddleware(Middleware):
         pass
     
     async def process_response(self, context: MiddlewareContext) -> None:
-        # Check if response indicates a retryable error
-        if isinstance(context.response, dict) and context.response.get("error"):
-            error = context.response["error"]
-            retry_count = context.get("retry_count", 0)
-            
-            if retry_count < self._max_retries:
-                # Check if error is retryable
-                if any(isinstance(error, exc) for exc in self._retry_exceptions):
-                    delay = min(
-                        self._base_delay * (2 ** retry_count),
-                        self._max_delay,
-                    )
-                    logger.warning("Retrying after error: %s (attempt %d/%d, delay %.1fs)",
-                                 error, retry_count + 1, self._max_retries, delay)
-                    
-                    context.set("retry_count", retry_count + 1)
-                    context.should_continue = True
-                    context.skip_remaining = True  # Skip other response middleware
-                    
-                    # Re-execute handler (would need pipeline support)
-                    # For now, just mark for retry
+        last_exc = context.get("_last_exception")
+        is_error_dict = isinstance(context.response, dict) and bool(context.response.get("error"))
+        if last_exc is None and not is_error_dict:
+            return
+
+        retry_count = int(context.get("retry_count", 0))
+        if retry_count >= self._max_retries:
+            return
+
+        if last_exc is not None:
+            retryable = isinstance(last_exc, self._retry_exceptions)
+        else:
+            err = context.response.get("error")
+            retryable = isinstance(err, self._retry_exceptions) or (
+                isinstance(err, str) and Exception in self._retry_exceptions
+            )
+
+        if not retryable:
+            return
+
+        delay = min(
+            self._base_delay * (2 ** retry_count),
+            self._max_delay,
+        )
+        logger.warning(
+            "Retrying after error: %s (attempt %d/%d, delay %.2fs)",
+            last_exc or context.response.get("error"),
+            retry_count + 1,
+            self._max_retries,
+            delay,
+        )
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+        context.set("retry_count", retry_count + 1)
+        context.set("_retry_requested", True)
+        context.should_continue = True
+        context.skip_remaining = True
 
 
 class AuthMiddleware(Middleware):

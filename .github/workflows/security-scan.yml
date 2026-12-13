@@ -1,2 +1,41 @@
-# NEXUS AI v4.0 - Weekly security scan
+name: Security Scan
 
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+
+jobs:
+  secret-and-sast-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install security scanners
+        run: |
+          python -m pip install --upgrade pip
+          pip install bandit pip-audit
+
+      - name: Run Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run Bandit SAST on desktop runtime
+        run: |
+          bandit -r nexus nexus_audio nexus_brain nexus_cli nexus_config nexus_memory nexus_overlay nexus_plugins nexus_tools nexus_ui main.py -ll -ii
+
+      - name: Audit Python dependencies (pip-audit)
+        run: |
+          pip-audit -r requirements.txt --strict --desc

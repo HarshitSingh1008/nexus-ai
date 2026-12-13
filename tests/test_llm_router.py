@@ -18,7 +18,7 @@ Covers:
 import pytest
 import asyncio
 import time
-from unittest.mock import MagicMock, AsyncMock, patch
+from unittest.mock import patch
 
 
 class TestRouterInit:

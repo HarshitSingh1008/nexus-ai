@@ -211,7 +211,7 @@ class IntentClassifier:
             return ClassificationResult(
                 intent=rule_match,
                 confidence=0.85,
-                reasoning=f"Rule-based match: input starts with known pattern",
+                reasoning="Rule-based match: input starts with known pattern",
                 latency_ms=latency,
                 model_used="rule_based",
                 needs_full_agent=rule_match in ("complex_task", "capability_synthesis", "clarify"),

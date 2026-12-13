@@ -4,12 +4,11 @@ import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import pytest
 
 from nexus_brain.orchestrator import RouteTier, route_request
 from nexus_overlay.core_integration import OverlayIntegration
 from nexus_tools.registry import ToolRegistry
-from nexus_tools.screen_probe import find_text_on_screen, see_screen
+from nexus_tools.screen_probe import see_screen
 from nexus_tools.tools.t05_browser_ghost import browser_ghost
 from nexus_tools.tools.t06_desktop_automation import desktop_automation
 from nexus_tools.tools.t32_screen_probe import screen_probe

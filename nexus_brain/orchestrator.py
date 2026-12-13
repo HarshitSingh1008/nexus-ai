@@ -15,9 +15,8 @@ import os
 import re
 import sys
 import time
-import uuid
 from enum import Enum
-from typing import Optional, Dict, Any, List, AsyncIterator, Tuple
+from typing import Optional, Dict, Any, List, Tuple
 from dataclasses import dataclass, field
 
 from nexus_config.settings import get_settings
@@ -29,13 +28,7 @@ from nexus_brain.agent_state import (
 from nexus_brain.timing import get_tracer
 from nexus_brain.events import (
     get_event_bus,
-    EventType,
     UIState,
-    AssistantTextDelta,
-    AssistantTextFinal,
-    UserMessage,
-    UIStateChange,
-    ToolProgress,
     ToolResult,
     emit_ui_text_delta,
     emit_ui_text_final,
@@ -43,11 +36,9 @@ from nexus_brain.events import (
     emit_user_message,
     emit_tool_call,
     emit_tool_result,
-    emit_trace,
-    emit_error,
 )
 from nexus_tools.registry import get_tool_registry
-from nexus_audio.tts_engine import get_tts_engine, VoiceProfile
+from nexus_audio.tts_engine import get_tts_engine
 
 logger = logging.getLogger("nexus.orchestrator")
 
@@ -183,7 +174,7 @@ TOOLS & SELF-HEALING:
 - Web & forms: `browser_ghost` (persistent session: `open`/`navigate`, `inspect`, `fill_form`, `type`, `click`, `select`, `extract`, `close`), `web_search`, `web_fetch`, `http_request`.
 - Code & memory: `python_interpreter` (use `python_interpreter`, never `python`), `clipboard_manager`, `local_vector_db`, `system_monitor`, `process_manager`.
 - Self-healing: If no built-in tool fits a task or a tool fails due to a missing capability, call `capability_synthesizer` to forge and register a new Python tool, then invoke it with `run_specialized_tool` (or use `python_interpreter`).
-- Specialized tools (`chief_of_staff`, `focus_guard`, `walkthrough`, `pdf_reader`, `document_builder`, `email_client`, `calendar_manager`, `git_operations`, `code_editor_control`, `image_processor`, `data_analyzer`, `db_query`, `apply_patch`, `scheduler`, `skill_manager`, `mcp_bridge`, `notification_sender`, `workflow_macro`, `presentation_builder`, `web_manager`, `think`, `knowledge_memory`, `device_control`, `approval_guard`, `security_recon`): invoke via `run_specialized_tool`.
+- Specialized tools (`chief_of_staff`, `focus_guard`, `walkthrough`, `pdf_reader`, `document_builder`, `email_client`, `calendar_manager`, `git_operations`, `code_editor_control`, `image_processor`, `data_analyzer`, `db_query`, `apply_patch`, `scheduler`, `skill_manager`, `mcp_bridge`, `notification_sender`, `workflow_macro`, `web_manager`, `think`, `knowledge_memory`, `device_control`, `approval_guard`, `security_recon`): invoke via `run_specialized_tool`.
 - Only use tools when needed; keep final replies short, crisp, and free of internal tool JSON."""
 
 

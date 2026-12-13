@@ -10,7 +10,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Optional, List, Dict, Any, Union
+from typing import Optional, List, Dict, Union
 
 logger = logging.getLogger("nexus.tool.data_analyzer")
 
@@ -50,7 +50,7 @@ def data_analyzer(
           - result (any): Analysis results.
           - error (str or null): Error message if failed.
     """
-    start = time.perf_counter()
+    time.perf_counter()
     
     try:
         import pandas as pd

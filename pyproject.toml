@@ -1,2 +1,30 @@
-# NEXUS AI v4.0 - PEP 517/518 build config
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
 
+[project]
+name = "nexus-ai"
+version = "4.0.0"
+description = "Local-first autonomous desktop AI assistant"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+exclude = [
+    ".git",
+    "build",
+    "dist",
+    "extras",
+    "frontend",
+    "venv",
+    "__pycache__",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

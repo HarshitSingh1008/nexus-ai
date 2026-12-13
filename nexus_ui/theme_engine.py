@@ -14,12 +14,11 @@ All themes are OLED-friendly with true black backgrounds.
 
 import logging
 import platform
-from dataclasses import dataclass, field
-from typing import Dict, Optional, Tuple, Any
+from dataclasses import dataclass
+from typing import Dict, Tuple
 from functools import lru_cache
-from pathlib import Path
 
-from nexus_config.settings import get_settings, APP_ROOT
+from nexus_config.settings import get_settings
 
 logger = logging.getLogger("nexus.ui.theme")
 

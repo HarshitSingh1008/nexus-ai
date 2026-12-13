@@ -10,7 +10,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional
 
 logger = logging.getLogger("nexus.tool.pdf_reader")
 
@@ -50,7 +50,7 @@ def pdf_reader(
         >>> pdf_reader("scanned.pdf", use_ocr=True)
         >>> pdf_reader("large.pdf", page_start=5, page_end=10)
     """
-    start = time.perf_counter()
+    time.perf_counter()
     
     try:
         pdf_path = Path(path)
