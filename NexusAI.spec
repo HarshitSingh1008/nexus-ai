@@ -36,6 +36,8 @@ hiddenimports = [
     'nexus_tools.security_guard',
     'nexus_tools.mcp_client',
     'nexus_tools.screen_probe',
+    'nexus_tools.capability_synthesizer',
+    'nexus_tools.api_discovery',
     'webview',
     'bottle',
     'proxy_tools',
