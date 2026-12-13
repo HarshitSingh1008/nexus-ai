@@ -2,7 +2,17 @@ import { useEffect, useRef, useState } from 'react'
 import { RingHUD } from './components/RingHUD'
 import { WsClient } from './bridge/ws'
 import { DEFAULT_STATES } from './config/hud.config'
-import type { ModelInfo, State, ToolActivity } from './types'
+import type {
+  ConstellationSource,
+  DueItem,
+  KnowledgeEntity,
+  KnowledgeRelation,
+  ModelInfo,
+  PendingApproval,
+  State,
+  ToolActivity,
+  UiPointerTarget,
+} from './types'
 
 interface Message {
   id: string
@@ -16,6 +26,8 @@ declare global {
       api?: {
         minimize?: () => void
         close?: () => void
+        toggle_stealth?: (enabled?: boolean) => Promise<{ supported?: boolean; enabled?: boolean }>
+        get_stealth_status?: () => Promise<{ supported?: boolean; enabled?: boolean }>
       }
     }
   }
@@ -34,10 +46,22 @@ export default function App() {
   const [currentModel, setCurrentModel] = useState('')
   const [actionsLog, setActionsLog] = useState<Array<{ id?: number; action?: string; target?: string; status?: string; created_at?: string }>>([])
   const [appUsage, setAppUsage] = useState<Array<{ app?: string; seconds?: number }>>([])
+  const [stealthEnabled, setStealthEnabled] = useState(false)
+  const [constellationSources, setConstellationSources] = useState<ConstellationSource[]>([])
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([])
+  const [editingApprovalId, setEditingApprovalId] = useState<string | null>(null)
+  const [editedPayloadText, setEditedPayloadText] = useState('')
+  const [kgDrawerOpen, setKgDrawerOpen] = useState(false)
+  const [kgFilter, setKgFilter] = useState('')
+  const [kgEntities, setKgEntities] = useState<KnowledgeEntity[]>([])
+  const [kgRelations, setKgRelations] = useState<KnowledgeRelation[]>([])
+  const [dueItems, setDueItems] = useState<DueItem[]>([])
+  const [uiPointer, setUiPointer] = useState<UiPointerTarget | null>(null)
   const [input, setInput] = useState('')
 
   const wsRef = useRef<WsClient | null>(null)
   const messagesEndRef = useRef<HTMLDivElement | null>(null)
+  const pointerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const mediaStreamRef = useRef<MediaStream | null>(null)
   const audioChunksRef = useRef<Blob[]>([])
@@ -82,16 +106,55 @@ export default function App() {
       onOpen: () => {
         setConnected(true)
         client.sendGetModels()
+        client.sendGetApprovals()
       },
       onClose: () => {
         setConnected(false)
       },
       onMessage: (data) => {
         if (data.type === 'state' && data.value) {
-          setState(data.value as State)
+          const nextState = data.value as State
+          setState(nextState)
+          if (nextState === 'idle') {
+            setConstellationSources([])
+          }
         } else if (data.type === 'audio') {
           if (typeof data.level === 'number') setAudioLevel(data.level)
           if (Array.isArray(data.bins)) setAudioBins(data.bins)
+        } else if (data.type === 'context_constellation') {
+          if (Array.isArray(data.sources)) {
+            setConstellationSources(data.sources.slice(0, 8))
+          }
+        } else if (data.type === 'approval_request' && data.action) {
+          const incoming = data.action as PendingApproval
+          setPendingApprovals((prev) => {
+            const exists = prev.some((a) => a.id === incoming.id)
+            return exists ? prev.map((a) => (a.id === incoming.id ? incoming : a)) : [...prev, incoming]
+          })
+        } else if (data.type === 'approval_requests' && Array.isArray(data.actions)) {
+          setPendingApprovals(data.actions)
+        } else if (data.type === 'approval_updated') {
+          if (Array.isArray(data.pending)) {
+            setPendingApprovals(data.pending)
+          } else if (data.action_id) {
+            setPendingApprovals((prev) => prev.filter((a) => a.id !== data.action_id))
+          }
+          setEditingApprovalId(null)
+        } else if (data.type === 'knowledge_graph') {
+          if (Array.isArray(data.entities)) setKgEntities(data.entities)
+          if (Array.isArray(data.relations)) setKgRelations(data.relations)
+          if (Array.isArray(data.due_items)) setDueItems(data.due_items)
+        } else if (data.type === 'ui_pointer' && typeof data.x === 'number' && typeof data.y === 'number') {
+          setUiPointer({
+            x: data.x,
+            y: data.y,
+            label: data.label,
+            width: data.width,
+            height: data.height,
+            duration_ms: data.duration_ms,
+          })
+          if (pointerTimerRef.current !== null) clearTimeout(pointerTimerRef.current)
+          pointerTimerRef.current = setTimeout(() => setUiPointer(null), data.duration_ms ?? 5000)
         } else if (data.type === 'tool_event' && data.tool) {
           setToolEvents((prev) => {
             const idx = prev.findIndex((t) => t.tool === data.tool && t.status === 'running')
@@ -237,6 +300,51 @@ export default function App() {
     setPaletteOpen((prev) => !prev)
   }
 
+  const toggleKgDrawer = () => {
+    setKgDrawerOpen((prev) => {
+      const next = !prev
+      if (next) {
+        wsRef.current?.sendGetKnowledgeGraph()
+        wsRef.current?.sendGetApprovals()
+      }
+      return next
+    })
+  }
+
+  const handleToggleStealth = async () => {
+    const next = !stealthEnabled
+    try {
+      const api = window.pywebview?.api
+      if (api?.toggle_stealth) {
+        const res = await api.toggle_stealth(next)
+        setStealthEnabled(Boolean(res?.enabled ?? next))
+        return
+      }
+    } catch {
+      // Fall back to WS signal if native wrapper unavailable
+    }
+    wsRef.current?.sendToggleStealth(next)
+    setStealthEnabled(next)
+  }
+
+  const handleApprovalDecision = (
+    act: PendingApproval,
+    decision: 'approve' | 'always_allow' | 'deny'
+  ) => {
+    let customPayload: Record<string, any> | undefined
+    if (editingApprovalId === act.id) {
+      try {
+        customPayload = JSON.parse(editedPayloadText)
+      } catch {
+        appendMessage('system', 'Edited payload must be valid JSON before approving.')
+        return
+      }
+    }
+    wsRef.current?.sendApprovalDecision(act.id, decision, customPayload)
+    setPendingApprovals((prev) => prev.filter((item) => item.id !== act.id))
+    setEditingApprovalId(null)
+  }
+
   const handleMinimize = () => {
     window.pywebview?.api?.minimize?.()
   }
@@ -303,6 +411,48 @@ export default function App() {
         <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
           <button
             type="button"
+            onClick={handleToggleStealth}
+            title="Toggle Screen-Share Stealth Mode (WDA_EXCLUDEFROMCAPTURE)"
+            aria-label="Toggle Stealth Mode"
+            style={{
+              height: '22px',
+              padding: '0 6px',
+              borderRadius: '6px',
+              border: stealthEnabled
+                ? '1px solid rgba(63, 255, 176, 0.55)'
+                : '1px solid rgba(63, 211, 255, 0.25)',
+              background: stealthEnabled ? 'rgba(63, 255, 176, 0.16)' : 'rgba(10, 24, 42, 0.85)',
+              color: stealthEnabled ? '#3fffb0' : '#8be9ff',
+              cursor: 'pointer',
+              fontSize: '10px',
+              fontWeight: 600,
+            }}
+          >
+            {stealthEnabled ? 'STEALTH' : 'HIDE'}
+          </button>
+          <button
+            type="button"
+            onClick={toggleKgDrawer}
+            title="Knowledge Graph Explorer & Deadlines"
+            aria-label="Toggle Knowledge Graph Explorer"
+            style={{
+              height: '22px',
+              padding: '0 6px',
+              borderRadius: '6px',
+              border: kgDrawerOpen
+                ? '1px solid #3fd3ff'
+                : '1px solid rgba(63, 211, 255, 0.25)',
+              background: kgDrawerOpen ? 'rgba(63, 211, 255, 0.2)' : 'rgba(10, 24, 42, 0.85)',
+              color: '#8be9ff',
+              cursor: 'pointer',
+              fontSize: '10px',
+              fontWeight: 600,
+            }}
+          >
+            ✦ KG
+          </button>
+          <button
+            type="button"
             onClick={openPalette}
             title="Command & Model Palette (Ctrl+K)"
             aria-label="Open command palette"
@@ -362,14 +512,330 @@ export default function App() {
       </div>
 
       {/* Interactive Ring HUD */}
-      <div style={{ flex: 1, position: 'relative', minHeight: '190px' }}>
+      <div style={{ flex: 1, position: 'relative', minHeight: '170px' }}>
         <RingHUD
           state={state}
           audioLevel={audioLevel}
           audioBins={audioBins}
           onRingClick={toggleMicOrAction}
         />
+
+        {/* Visual UI Pointer / Highlight Reticle */}
+        {uiPointer && (
+          <div
+            style={{
+              position: 'absolute',
+              bottom: '8px',
+              left: '10px',
+              right: '10px',
+              padding: '6px 10px',
+              borderRadius: '10px',
+              background: 'rgba(6, 20, 38, 0.92)',
+              border: '1px solid rgba(63, 255, 176, 0.65)',
+              boxShadow: '0 0 12px rgba(63, 255, 176, 0.25)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              fontSize: '11px',
+              color: '#c9ffe8',
+            }}
+          >
+            <span>
+              ◎ Highlighting <strong>{uiPointer.label || 'Target'}</strong> at ({uiPointer.x}, {uiPointer.y})
+            </span>
+            <button
+              type="button"
+              onClick={() => setUiPointer(null)}
+              style={{ border: 'none', background: 'transparent', color: '#8be9ff', cursor: 'pointer', fontSize: '12px' }}
+            >
+              ×
+            </button>
+          </div>
+        )}
       </div>
+
+      {/* Live Context Constellation (shown while consulting tools/memories/KG) */}
+      {(isThinking || constellationSources.length > 0) && (
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            gap: '5px',
+            padding: '4px 10px',
+            background: 'rgba(5, 14, 28, 0.95)',
+            borderTop: '1px solid rgba(63, 211, 255, 0.14)',
+            fontSize: '10px',
+          }}
+        >
+          <span style={{ color: '#8be9ff', opacity: 0.75 }}>✦ Context:</span>
+          {constellationSources.length === 0 ? (
+            <span style={{ color: 'rgba(224,247,255,0.6)' }}>Indexing workspace & memory…</span>
+          ) : (
+            constellationSources.map((src, idx) => (
+              <span
+                key={`${src.kind}-${src.name}-${idx}`}
+                style={{
+                  padding: '1px 7px',
+                  borderRadius: '10px',
+                  background: 'rgba(63, 211, 255, 0.12)',
+                  border: '1px solid rgba(63, 211, 255, 0.28)',
+                  color: '#c9f6ff',
+                }}
+              >
+                {src.kind}: {src.name}
+              </span>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* Propose-Before-Write Approval Diff Cards */}
+      {pendingApprovals.length > 0 && (
+        <div
+          className="nexus-scroll"
+          style={{
+            maxHeight: '165px',
+            overflowY: 'auto',
+            padding: '6px 10px',
+            background: '#050d1a',
+            borderTop: '1px solid rgba(255, 171, 63, 0.35)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '6px',
+          }}
+        >
+          {pendingApprovals.map((act) => {
+            const isEditing = editingApprovalId === act.id
+            const canAlwaysAllow = act.tier !== 'high'
+            return (
+              <div
+                key={act.id}
+                style={{
+                  padding: '8px',
+                  borderRadius: '8px',
+                  background: '#081629',
+                  border: '1px solid rgba(255, 171, 63, 0.45)',
+                  fontSize: '11px',
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
+                  <span style={{ color: '#ffd180', fontWeight: 700 }}>
+                    {act.action_type} · {act.tier.toUpperCase()}
+                  </span>
+                  <span style={{ color: 'rgba(224,247,255,0.55)', fontSize: '10px' }}>#{act.id}</span>
+                </div>
+                <div style={{ color: '#e0f7ff', marginBottom: '5px' }}>{act.description}</div>
+                {isEditing ? (
+                  <textarea
+                    value={editedPayloadText}
+                    onChange={(e) => setEditedPayloadText(e.target.value)}
+                    rows={3}
+                    style={{
+                      width: '100%',
+                      boxSizing: 'border-box',
+                      borderRadius: '6px',
+                      border: '1px solid rgba(63, 211, 255, 0.35)',
+                      background: '#040a14',
+                      color: '#c9f6ff',
+                      fontFamily: 'monospace',
+                      fontSize: '10px',
+                      padding: '4px',
+                      marginBottom: '6px',
+                    }}
+                  />
+                ) : (
+                  <pre
+                    style={{
+                      margin: '0 0 6px',
+                      padding: '4px 6px',
+                      borderRadius: '6px',
+                      background: '#040a14',
+                      color: '#8be9ff',
+                      fontSize: '10px',
+                      maxHeight: '58px',
+                      overflow: 'auto',
+                      whiteSpace: 'pre-wrap',
+                    }}
+                  >
+                    {JSON.stringify(act.payload, null, 2)}
+                  </pre>
+                )}
+                <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    onClick={() => handleApprovalDecision(act, 'approve')}
+                    style={{
+                      padding: '3px 8px',
+                      borderRadius: '6px',
+                      border: 'none',
+                      background: '#3fffb0',
+                      color: '#050a14',
+                      fontWeight: 700,
+                      fontSize: '10px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Approve
+                  </button>
+                  {canAlwaysAllow && (
+                    <button
+                      type="button"
+                      onClick={() => handleApprovalDecision(act, 'always_allow')}
+                      style={{
+                        padding: '3px 8px',
+                        borderRadius: '6px',
+                        border: '1px solid rgba(63, 211, 255, 0.45)',
+                        background: 'rgba(63, 211, 255, 0.14)',
+                        color: '#8be9ff',
+                        fontSize: '10px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Always Allow
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isEditing) {
+                        setEditingApprovalId(null)
+                      } else {
+                        setEditingApprovalId(act.id)
+                        setEditedPayloadText(JSON.stringify(act.payload ?? {}, null, 2))
+                      }
+                    }}
+                    style={{
+                      padding: '3px 8px',
+                      borderRadius: '6px',
+                      border: '1px solid rgba(255, 255, 255, 0.2)',
+                      background: '#0b1c32',
+                      color: '#e0f7ff',
+                      fontSize: '10px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {isEditing ? 'Cancel Edit' : 'Edit Payload'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleApprovalDecision(act, 'deny')}
+                    style={{
+                      padding: '3px 8px',
+                      borderRadius: '6px',
+                      border: '1px solid rgba(255, 82, 82, 0.45)',
+                      background: 'rgba(255, 82, 82, 0.15)',
+                      color: '#ffb0b0',
+                      fontSize: '10px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Deny
+                  </button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Toggleable Knowledge Graph & Deadlines Drawer */}
+      {kgDrawerOpen && (
+        <div
+          style={{
+            maxHeight: '175px',
+            display: 'flex',
+            flexDirection: 'column',
+            padding: '8px 10px',
+            background: '#061222',
+            borderTop: '1px solid rgba(63, 211, 255, 0.3)',
+            gap: '6px',
+          }}
+        >
+          <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+            <span style={{ fontSize: '11px', fontWeight: 700, color: '#8be9ff' }}>MEMORY GRAPH</span>
+            <input
+              value={kgFilter}
+              onChange={(e) => setKgFilter(e.target.value)}
+              placeholder="Filter entities or deadlines..."
+              style={{
+                flex: 1,
+                height: '24px',
+                borderRadius: '6px',
+                border: '1px solid rgba(63, 211, 255, 0.25)',
+                background: '#040a14',
+                color: '#e0f7ff',
+                fontSize: '11px',
+                padding: '0 8px',
+                outline: 'none',
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => wsRef.current?.sendGetKnowledgeGraph()}
+              style={{
+                height: '24px',
+                padding: '0 7px',
+                borderRadius: '6px',
+                border: '1px solid rgba(63, 211, 255, 0.25)',
+                background: '#0b1d34',
+                color: '#8be9ff',
+                fontSize: '10px',
+                cursor: 'pointer',
+              }}
+            >
+              ↻
+            </button>
+          </div>
+          <div className="nexus-scroll" style={{ overflowY: 'auto', fontSize: '10px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            {dueItems
+              .filter((d) => !kgFilter || `${d.title} ${d.due_date}`.toLowerCase().includes(kgFilter.toLowerCase()))
+              .slice(0, 4)
+              .map((d, idx) => (
+                <div
+                  key={`due-${idx}`}
+                  style={{
+                    padding: '4px 7px',
+                    borderRadius: '6px',
+                    background: 'rgba(255, 171, 63, 0.12)',
+                    border: '1px solid rgba(255, 171, 63, 0.28)',
+                    color: '#ffd9a0',
+                  }}
+                >
+                  DUE {d.due_date}: {d.title}
+                </div>
+              ))}
+            {kgEntities
+              .filter((en) => !kgFilter || `${en.name} ${en.type}`.toLowerCase().includes(kgFilter.toLowerCase()))
+              .slice(0, 10)
+              .map((en) => (
+                <div
+                  key={en.id}
+                  style={{
+                    padding: '4px 7px',
+                    borderRadius: '6px',
+                    background: '#08182d',
+                    border: '1px solid rgba(63, 211, 255, 0.14)',
+                    color: '#d6f4ff',
+                  }}
+                >
+                  <span style={{ color: '#3fffb0', fontWeight: 600 }}>{en.type}</span> · {en.name}
+                </div>
+              ))}
+            {kgRelations
+              .filter((rl) => !kgFilter || `${rl.source} ${rl.type} ${rl.target}`.toLowerCase().includes(kgFilter.toLowerCase()))
+              .slice(0, 8)
+              .map((rl, idx) => (
+                <div key={`rel-${idx}`} style={{ color: '#8be9ff', paddingLeft: '4px' }}>
+                  {rl.source} —[{rl.type}]→ {rl.target}
+                </div>
+              ))}
+            {dueItems.length === 0 && kgEntities.length === 0 && (
+              <div style={{ color: 'rgba(224,247,255,0.5)' }}>No Knowledge Graph entries yet.</div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Live Tool Activity Bar */}
       {toolEvents.length > 0 && (

@@ -151,3 +151,163 @@ def test_main_run_overlay_ui_uses_webview_only_when_frozen(monkeypatch):
         monkeypatch.setattr(sys, "frozen", False, raising=False)
         nexus_main._run_overlay_ui(None, None)
         assert popen_mock.call_args[0][0] == [sys.executable, "-m", "nexus_ui.webview_app"]
+
+
+def test_bridge_sanitize_for_chat_strips_leaks():
+    import json
+    from nexus_overlay.core_integration import sanitize_for_chat
+    from nexus_overlay.websocket_server import OverlayWebSocketServer
+
+    leaky = (
+        "<think>internal chain of thought</think>\n"
+        "Thought: I should run a tool.\n"
+        "Action: web_search\n"
+        "Observation: lots of html\n"
+        "```tool\n{\"tool\": \"run_system_command\", \"args\": {\"command\": \"dir\"}}\n```\n"
+        "<function=file_manager><parameter=action>list</parameter></function>\n"
+        '{"tool": "open_application", "args": {"name": "notepad"}}\n'
+        "Here is your clean final answer."
+    )
+    cleaned = sanitize_for_chat(leaky)
+    assert cleaned == "Here is your clean final answer."
+    assert sanitize_for_chat('{"tool": "file_manager", "args": {}}') == ""
+
+    ws = OverlayWebSocketServer()
+    enqueued = []
+    ws._enqueue = lambda raw: enqueued.append(json.loads(raw)) or True
+    ws.send_message("assistant", leaky)
+    assert len(enqueued) == 1
+    assert enqueued[0]["text"] == "Here is your clean final answer."
+
+
+def test_ws_approval_card_roundtrip_edit_and_decision(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from nexus_brain.approval_store import ApprovalStore, DECISION_ALWAYS_APPROVE, STATUS_APPROVED
+    from nexus_overlay.core_integration import OverlayIntegration
+    from nexus_overlay.websocket_server import OverlayWebSocketServer
+
+    store = ApprovalStore(db_path=str(tmp_path / "approvals.db"))
+    act = store.queue_action(
+        action_type="email_draft",
+        description="Send email to alice@acme.org",
+        payload={"to": "alice@acme.org", "subject": "Draft"},
+        permission_key="email.send.alice@acme.org",
+        tier="medium",
+    )
+    monkeypatch.setattr("nexus_brain.approval_store.get_approval_store", lambda: store)
+
+    integ = OverlayIntegration.__new__(OverlayIntegration)
+    ws = OverlayWebSocketServer()
+    sent_frames = []
+
+    async def _capture_send(websocket, payload):
+        sent_frames.append(payload)
+
+    ws._send_to_client = _capture_send
+    ws.set_control_callback(integ._handle_control)
+
+    asyncio.run(ws._handle_incoming_message(None, json.dumps({"type": "get_approvals"})))
+    assert sent_frames[-1]["type"] == "approval_requests"
+    assert len(sent_frames[-1]["actions"]) == 1
+    assert sent_frames[-1]["actions"][0]["id"] == act.id
+
+    decision_msg = {
+        "type": "approval_decision",
+        "action_id": act.id,
+        "decision": "always_allow",
+        "payload": {"to": "alice@acme.org", "subject": "Edited Subject"},
+    }
+    asyncio.run(ws._handle_incoming_message(None, json.dumps(decision_msg)))
+    updated_evt = sent_frames[-1]
+    assert updated_evt["type"] == "approval_updated"
+    assert updated_evt["action"]["status"] == STATUS_APPROVED
+    assert updated_evt["action"]["payload"]["subject"] == "Edited Subject"
+    assert store.get_permission("email.send.alice@acme.org").decision == DECISION_ALWAYS_APPROVE
+    store.close()
+
+
+def test_ws_constellation_kg_and_ui_pointer(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from types import SimpleNamespace
+    from nexus_overlay.core_integration import OverlayIntegration
+    from nexus_overlay.websocket_server import OverlayWebSocketServer
+
+    ws = OverlayWebSocketServer()
+    frames = []
+    ws._enqueue = lambda raw: frames.append(json.loads(raw)) or True
+
+    ws.send_context_constellation([{"kind": "memory", "name": "project_notes"}], query="roadmap")
+    ws.send_ui_pointer(420, 310, label="Save", duration_ms=3000)
+    assert frames[0]["type"] == "context_constellation"
+    assert frames[0]["sources"][0]["name"] == "project_notes"
+    assert frames[1]["type"] == "ui_pointer"
+    assert (frames[1]["x"], frames[1]["y"], frames[1]["label"]) == (420, 310, "Save")
+
+    fake_kg = SimpleNamespace(snapshot=lambda limit=40: {"entities": [{"id": "e1", "type": "project", "name": "Nexus"}], "relations": []})
+    fake_cos = SimpleNamespace(get_due=lambda days_ahead=14: {"items": [{"title": "Demo", "due_date": "2026-12-20"}]})
+    monkeypatch.setattr("nexus_memory.knowledge_graph.get_knowledge_graph", lambda: fake_kg)
+    monkeypatch.setattr("nexus_brain.chief_of_staff.get_chief_of_staff", lambda: fake_cos)
+
+    integ = OverlayIntegration.__new__(OverlayIntegration)
+    res = asyncio.run(integ._handle_control("get_knowledge_graph"))
+    assert res["type"] == "knowledge_graph"
+    assert res["entities"][0]["name"] == "Nexus"
+    assert res["due_items"][0]["title"] == "Demo"
+
+
+def test_stealth_mode_guard_windows_and_non_windows(monkeypatch):
+    from types import SimpleNamespace
+    from nexus_ui import webview_app
+
+    # Graceful no-op on non-Windows
+    monkeypatch.setattr(webview_app.sys, "platform", "linux")
+    noop = webview_app.set_window_stealth(12345, True)
+    assert noop["supported"] is False
+    assert noop["enabled"] is False
+
+    # Windows SetWindowDisplayAffinity call with WDA_EXCLUDEFROMCAPTURE (0x11)
+    calls = []
+
+    class _FakeUser32:
+        def SetWindowDisplayAffinity(self, hwnd, affinity):
+            calls.append((hwnd, affinity))
+            return 1
+
+    monkeypatch.setattr(webview_app.sys, "platform", "win32")
+    monkeypatch.setattr(webview_app.ctypes, "windll", SimpleNamespace(user32=_FakeUser32()), raising=False)
+    win_on = webview_app.set_window_stealth(999, True)
+    assert win_on["supported"] is True
+    assert win_on["enabled"] is True
+    assert calls == [(999, webview_app.WDA_EXCLUDEFROMCAPTURE)]
+
+
+def test_zero_oauth_gmail_draft_and_web_default(monkeypatch):
+    import json
+    import main as nexus_main
+    from nexus_tools.tools import t15_email_client
+
+    opened_urls = []
+    monkeypatch.setattr(t15_email_client.webbrowser, "open", lambda url: opened_urls.append(url) or True)
+    out = json.loads(
+        t15_email_client.email_client(
+            action="gmail_draft",
+            to="team@nexuslabs.ai",
+            subject="Weekly Update",
+            body="All checks green.",
+        )
+    )
+    assert out["success"] is True
+    url = out["result"]["compose_url"]
+    assert url.startswith("https://mail.google.com/mail/?")
+    assert "view=cm" in url
+    assert "team%40nexuslabs.ai" in url
+    assert opened_urls == [url]
+
+    # main.py defaults --ui-mode to web
+    monkeypatch.setattr(sys, "argv", ["main.py"])
+    # Verify default arg in parser source without starting full runtime
+    import inspect
+    assert 'default="web"' in inspect.getsource(nexus_main.main)
+

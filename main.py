@@ -123,9 +123,9 @@ def main():
     )
     parser.add_argument(
         "--ui-mode",
-        choices=["overlay", "hud", "headless"],
-        default="overlay",
-        help="UI mode: overlay (ring HUD), hud (CustomTkinter JARVIS), headless (CLI)",
+        choices=["web", "overlay", "hud", "headless"],
+        default="web",
+        help="UI mode: web (default React/Three.js HUD), overlay (alias for web), hud (CustomTkinter fallback), headless (CLI)",
     )
     parser.add_argument(
         "--headless",
@@ -242,7 +242,7 @@ def main():
     # ─── Step 8-11: Initialize UI & Core Subsystems (Parallel for Fast Launch) ─
     overlay_proc = None
     overlay_integration = None
-    if args.ui_mode == "overlay":
+    if args.ui_mode in ("web", "overlay"):
         try:
             from nexus_overlay.core_integration import get_overlay_integration
 
@@ -255,6 +255,8 @@ def main():
                 if getattr(sys, "frozen", False)
                 else [sys.executable, "-m", "nexus_ui.webview_app"]
             )
+            if args.webview_dev:
+                cmd.append("--dev")
             overlay_proc = subprocess.Popen(cmd)
             logger.info("Web UI process launched early (PID: %d)", overlay_proc.pid)
         except Exception as e:
@@ -446,8 +448,13 @@ def main():
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
-    if args.ui_mode == "overlay":
-        _run_overlay_ui(orchestrator, overlay_integration, overlay_proc=overlay_proc)
+    if args.ui_mode in ("web", "overlay"):
+        _run_overlay_ui(
+            orchestrator,
+            overlay_integration,
+            overlay_proc=overlay_proc,
+            dev=bool(getattr(args, "webview_dev", False)),
+        )
     elif args.ui_mode == "hud":
         _run_hud_ui(orchestrator, loop)
     else:
@@ -458,7 +465,7 @@ def main():
     logger.info("NEXUS AI shutdown complete.")
 
 
-def _run_overlay_ui(orchestrator, overlay_integration, overlay_proc=None):
+def _run_overlay_ui(orchestrator, overlay_integration, overlay_proc=None, dev: bool = False):
     """Run the web UI (pywebview) as primary UI in a separate process."""
     import subprocess
     import sys
@@ -471,6 +478,8 @@ def _run_overlay_ui(orchestrator, overlay_integration, overlay_proc=None):
             cmd = [sys.executable, "--webview-only"]
         else:
             cmd = [sys.executable, "-m", "nexus_ui.webview_app"]
+        if dev:
+            cmd.append("--dev")
 
         overlay_proc = subprocess.Popen(cmd)
         logger.info("Web UI process started (PID: %d)", overlay_proc.pid)

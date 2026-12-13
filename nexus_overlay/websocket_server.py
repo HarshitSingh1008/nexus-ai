@@ -32,7 +32,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass
-from typing import Awaitable, Optional, Set, Callable
+from typing import Any, Awaitable, Callable, Dict, Optional, Set
 from functools import lru_cache
 
 from websockets.asyncio.server import serve as ws_serve
@@ -199,12 +199,19 @@ class OverlayWebSocketServer:
                 pass
 
     def send_message(self, role: str, text: str, source: Optional[str] = None) -> None:
-        """Push a clean final message event to the overlay (non-blocking)."""
+        """Push a clean final message event to the overlay (enforcing bridge-level leak sanitization)."""
         role = (role or "").strip().lower()
         if role not in ("user", "assistant", "system"):
             logger.warning("Ignoring message with invalid role '%s'", role)
             return
         text = (text or "").strip()
+        if role == "assistant" and text:
+            try:
+                from nexus_overlay.core_integration import sanitize_for_chat
+
+                text = sanitize_for_chat(text)
+            except Exception:
+                pass
         if not text:
             return
         self._enqueue(
@@ -214,6 +221,58 @@ class OverlayWebSocketServer:
                 text=text,
                 source=source,
             ).to_json()
+        )
+
+    def send_approval_request(self, action: Dict[str, Any]) -> None:
+        """Emit an interactive approval card request over the WebSocket bridge."""
+        if not action:
+            return
+        self._enqueue(
+            json.dumps(
+                {
+                    "type": "approval_request",
+                    "action": action,
+                    "timestamp": time.time(),
+                }
+            )
+        )
+
+    def send_context_constellation(self, sources: list, query: str = "") -> None:
+        """Emit live memory/tool/KG constellation sources currently being consulted."""
+        self._enqueue(
+            json.dumps(
+                {
+                    "type": "context_constellation",
+                    "sources": list(sources or [])[:12],
+                    "query": query,
+                    "timestamp": time.time(),
+                }
+            )
+        )
+
+    def send_ui_pointer(
+        self,
+        x: int,
+        y: int,
+        label: str = "",
+        width: int = 0,
+        height: int = 0,
+        duration_ms: int = 4000,
+    ) -> None:
+        """Emit an on-screen visual pointer/highlight ring target."""
+        self._enqueue(
+            json.dumps(
+                {
+                    "type": "ui_pointer",
+                    "x": int(x),
+                    "y": int(y),
+                    "label": str(label or ""),
+                    "width": int(width),
+                    "height": int(height),
+                    "duration_ms": int(duration_ms),
+                    "timestamp": time.time(),
+                }
+            )
         )
 
     def send_tool_event(
@@ -506,6 +565,51 @@ class OverlayWebSocketServer:
                         await self._send_to_client(websocket, res)
                 except Exception as e:
                     logger.error("Get app usage callback error: %s", e)
+
+        elif msg_type == "get_approvals":
+            if self._control_callback:
+                try:
+                    res = await self._control_callback("get_approvals")
+                    if res is not None:
+                        await self._send_to_client(websocket, res)
+                except Exception as e:
+                    logger.error("Get approvals callback error: %s", e)
+
+        elif msg_type == "approval_decision":
+            if self._control_callback:
+                try:
+                    payload_json = json.dumps(
+                        {
+                            "action_id": data.get("action_id", ""),
+                            "decision": data.get("decision", ""),
+                            "payload": data.get("payload"),
+                        }
+                    )
+                    res = await self._control_callback(f"approval_decision:{payload_json}")
+                    if res is not None:
+                        await self._send_to_client(websocket, res)
+                except Exception as e:
+                    logger.error("Approval decision callback error: %s", e)
+
+        elif msg_type == "get_knowledge_graph":
+            if self._control_callback:
+                try:
+                    res = await self._control_callback("get_knowledge_graph")
+                    if res is not None:
+                        await self._send_to_client(websocket, res)
+                except Exception as e:
+                    logger.error("Get knowledge graph callback error: %s", e)
+
+        elif msg_type == "toggle_stealth":
+            if self._control_callback:
+                try:
+                    res = await self._control_callback(
+                        f"toggle_stealth:{bool(data.get('enabled', True))}"
+                    )
+                    if res is not None:
+                        await self._send_to_client(websocket, res)
+                except Exception as e:
+                    logger.error("Toggle stealth callback error: %s", e)
 
         elif msg_type == "get_config":
             # Client requesting config - already sent on connect via injection

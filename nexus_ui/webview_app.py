@@ -17,8 +17,69 @@ except Exception:
 
 logger = logging.getLogger("nexus.ui.webview")
 
+WDA_NONE = 0x00000000
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
 DEFAULT_WS_URL = "ws://127.0.0.1:8765/nexus/overlay"
 DEFAULT_BG_COLOR = "#050a14"
+
+
+def set_window_stealth(hwnd: Optional[int], enabled: bool) -> dict:
+    """
+    Toggle Windows screen-share concealment (`WDA_EXCLUDEFROMCAPTURE = 0x00000011`).
+    Gracefully returns a non-supported no-op dict on non-Windows platforms.
+    """
+    if sys.platform != "win32":
+        return {
+            "supported": False,
+            "enabled": False,
+            "platform": sys.platform,
+            "reason": "SetWindowDisplayAffinity is Windows-only",
+        }
+    if not hwnd:
+        return {
+            "supported": True,
+            "enabled": False,
+            "platform": "win32",
+            "reason": "Window handle unavailable",
+        }
+    try:
+        affinity = WDA_EXCLUDEFROMCAPTURE if enabled else WDA_NONE
+        ok = bool(ctypes.windll.user32.SetWindowDisplayAffinity(int(hwnd), affinity))
+        return {
+            "supported": True,
+            "enabled": bool(enabled and ok),
+            "platform": "win32",
+            "hwnd": int(hwnd),
+        }
+    except Exception as exc:
+        logger.debug("SetWindowDisplayAffinity failed: %s", exc)
+        return {
+            "supported": False,
+            "enabled": False,
+            "platform": "win32",
+            "reason": str(exc),
+        }
+
+
+def _resolve_window_hwnd(window) -> Optional[int]:
+    """Best-effort native HWND resolution for WinForms/WebView2 windows."""
+    if sys.platform != "win32" or window is None:
+        return None
+    try:
+        native = getattr(window, "native", None)
+        handle = getattr(native, "Handle", None)
+        if handle is not None:
+            to_int = getattr(handle, "ToInt64", None)
+            return int(to_int()) if callable(to_int) else int(handle)
+    except Exception:
+        pass
+    try:
+        title = str(getattr(window, "title", "NEXUS") or "NEXUS")
+        hwnd = ctypes.windll.user32.FindWindowW(None, title)
+        return int(hwnd) if hwnd else None
+    except Exception:
+        return None
 
 
 def _get_frontend_dist() -> Path:
@@ -89,8 +150,9 @@ def _calculate_window_position(
 class _WindowApi:
     """JS-callable window controls exposed via window.pywebview.api."""
 
-    def __init__(self) -> None:
+    def __init__(self, initial_stealth: bool = False) -> None:
         self._window = None
+        self._stealth_enabled = initial_stealth
 
     def bind(self, window) -> None:
         self._window = window
@@ -103,12 +165,37 @@ class _WindowApi:
         if self._window is not None:
             self._window.destroy()
 
+    def toggle_stealth(self, enabled: Optional[bool] = None) -> dict:
+        """Toggle or explicitly set Windows screen-share concealment."""
+        target = (not self._stealth_enabled) if enabled is None else bool(enabled)
+        hwnd = _resolve_window_hwnd(self._window)
+        res = set_window_stealth(hwnd, target)
+        if res.get("supported"):
+            self._stealth_enabled = bool(res.get("enabled"))
+        else:
+            self._stealth_enabled = False
+        return res
 
-def run_webui(dev: bool = False, debug: bool = False) -> int:
+    def get_stealth_status(self) -> dict:
+        return {
+            "supported": sys.platform == "win32",
+            "enabled": self._stealth_enabled,
+            "platform": sys.platform,
+        }
+
+
+def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = None) -> int:
     if webview is None:
         raise RuntimeError("pywebview is required")
 
     cfg = _load_overlay_config()
+    if stealth is None:
+        try:
+            from nexus_config.runtime_spec import load_runtime_spec
+
+            stealth = bool(load_runtime_spec().tools_and_memory.ui.stealth_mode)
+        except Exception:
+            stealth = False
     width = int(getattr(cfg, "window_width", 380) or 380)
     height = int(getattr(cfg, "window_height", 560) or 560)
     frameless = bool(getattr(cfg, "frameless", True))
@@ -120,7 +207,7 @@ def run_webui(dev: bool = False, debug: bool = False) -> int:
         getattr(cfg, "window_y", None),
     )
 
-    api = _WindowApi()
+    api = _WindowApi(initial_stealth=bool(stealth))
     dist = _get_frontend_dist()
 
     if dev:
@@ -161,6 +248,15 @@ def run_webui(dev: bool = False, debug: bool = False) -> int:
     )
     api.bind(window)
 
+    if stealth:
+        def _apply_initial_stealth() -> None:
+            api.toggle_stealth(True)
+
+        try:
+            window.events.shown += _apply_initial_stealth
+        except Exception:
+            pass
+
     if cfg is not None:
         def _on_moved(x: int, y: int) -> None:
             try:
@@ -199,9 +295,14 @@ def main() -> int:
         action="store_true",
         help="Enable pywebview devtools/debug mode",
     )
+    parser.add_argument(
+        "--stealth",
+        action="store_true",
+        help="Enable screen-share concealment (Windows WDA_EXCLUDEFROMCAPTURE)",
+    )
     args = parser.parse_args()
     try:
-        return run_webui(dev=args.dev, debug=args.debug)
+        return run_webui(dev=args.dev, debug=args.debug, stealth=True if args.stealth else None)
     except Exception as e:
         print(f"Failed to start web UI: {e}", file=sys.stderr)
         return 1

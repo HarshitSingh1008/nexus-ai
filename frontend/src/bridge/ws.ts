@@ -140,6 +140,34 @@ export class WsClient {
     return this.send({ type: 'get_app_usage' })
   }
 
+  sendGetApprovals(): boolean {
+    return this.send({ type: 'get_approvals' })
+  }
+
+  sendApprovalDecision(
+    actionId: string,
+    decision: 'approve' | 'always_allow' | 'deny',
+    payload?: Record<string, any>
+  ): boolean {
+    const body: Record<string, any> = {
+      type: 'approval_decision',
+      action_id: actionId,
+      decision,
+    }
+    if (payload !== undefined) {
+      body.payload = payload
+    }
+    return this.send(body)
+  }
+
+  sendGetKnowledgeGraph(): boolean {
+    return this.send({ type: 'get_knowledge_graph' })
+  }
+
+  sendToggleStealth(enabled?: boolean): boolean {
+    return this.send({ type: 'toggle_stealth', enabled })
+  }
+
   close(): void {
     this.closedByUser = true
     if (this.reconnectTimer !== null) {

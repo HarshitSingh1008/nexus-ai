@@ -302,6 +302,43 @@ class KnowledgeGraphMemory:
             row = self._conn.execute("SELECT COUNT(*) FROM relations").fetchone()
             return row[0] if row else 0
 
+    def snapshot(self, limit: int = 30) -> Dict[str, Any]:
+        """Return compact JSON-serializable entities and relations for the UI explorer."""
+        lim = max(1, min(int(limit), 200))
+        with self._lock:
+            e_rows = self._conn.execute(
+                "SELECT entity_id, entity_type, name, properties, created_at "
+                "FROM entities ORDER BY created_at DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+            r_rows = self._conn.execute(
+                "SELECT source_id, target_id, relation_type, weight, properties, created_at "
+                "FROM relations ORDER BY id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        entities = [
+            {
+                "id": row[0],
+                "type": row[1],
+                "name": row[2],
+                "properties": json.loads(row[3]) if row[3] else {},
+                "created_at": row[4] or 0.0,
+            }
+            for row in e_rows
+        ]
+        relations = [
+            {
+                "source": row[0],
+                "target": row[1],
+                "type": row[2],
+                "weight": row[3],
+                "properties": json.loads(row[4]) if row[4] else {},
+                "created_at": row[5] or 0.0,
+            }
+            for row in r_rows
+        ]
+        return {"entities": entities, "relations": relations}
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()

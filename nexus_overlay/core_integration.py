@@ -14,6 +14,7 @@ All integration is non-blocking and follows the existing callback architecture.
 import asyncio
 import base64
 import enum as _enum
+import json
 import logging
 import os
 import tempfile
@@ -410,6 +411,81 @@ class OverlayIntegration:
             except Exception:
                 return {"type": "app_usage", "summary": []}
 
+        if action == "get_approvals":
+            try:
+                from dataclasses import asdict
+                from nexus_brain.approval_store import get_approval_store
+
+                pending = [asdict(a) for a in get_approval_store().list_pending()]
+                return {"type": "approval_requests", "actions": pending}
+            except Exception:
+                return {"type": "approval_requests", "actions": []}
+
+        if action.startswith("approval_decision:"):
+            raw_json = action[len("approval_decision:") :].strip()
+            try:
+                from dataclasses import asdict
+                from nexus_brain.approval_store import get_approval_store
+
+                data = json.loads(raw_json) if raw_json else {}
+                action_id = str(data.get("action_id") or "").strip()
+                decision = str(data.get("decision") or "").strip().lower()
+                edited_payload = data.get("payload")
+                store = get_approval_store()
+                if isinstance(edited_payload, dict) and action_id:
+                    store.update_payload(action_id, edited_payload)
+
+                if decision in ("approve", "approved", "yes", "always_allow", "always_approve"):
+                    approved = True
+                    remember = decision in ("always_allow", "always_approve")
+                elif decision in ("deny", "denied", "no", "reject"):
+                    approved = False
+                    remember = False
+                else:
+                    return {"type": "error", "message": f"Invalid approval decision: {decision}"}
+
+                updated = store.record_decision(action_id, approved, remember=remember)
+                pending = [asdict(a) for a in store.list_pending()]
+                return {
+                    "type": "approval_updated",
+                    "action_id": action_id,
+                    "decision": decision,
+                    "action": asdict(updated) if updated else None,
+                    "pending": pending,
+                }
+            except Exception as e:
+                logger.warning("approval_decision failed: %s", e)
+                return {"type": "error", "message": str(e)}
+
+        if action == "get_knowledge_graph":
+            entities = []
+            relations = []
+            due_items = []
+            try:
+                from nexus_memory.knowledge_graph import get_knowledge_graph
+
+                snap = get_knowledge_graph().snapshot(limit=40)
+                entities = snap.get("entities", [])
+                relations = snap.get("relations", [])
+            except Exception:
+                pass
+            try:
+                from nexus_brain.chief_of_staff import get_chief_of_staff
+
+                due = get_chief_of_staff().get_due(days_ahead=14)
+                due_items = due.get("items", []) if isinstance(due, dict) else []
+            except Exception:
+                pass
+            return {
+                "type": "knowledge_graph",
+                "entities": entities,
+                "relations": relations,
+                "due_items": due_items,
+            }
+
+        if action.startswith("toggle_stealth"):
+            return {"type": "stealth_requested", "action": action}
+
     async def _handle_mic_toggle(self, action: str) -> None:
         """Handle mic toggle/start/stop from overlay UI."""
         if self._tts_engine and self._tts_engine.is_speaking():
@@ -614,6 +690,16 @@ class OverlayIntegration:
         tool_name = getattr(event, "tool_name", "")
         if tool_name:
             self._ws_server.send_tool_event(tool_name, "running")
+            sources = [{"kind": "tool", "name": tool_name, "status": "reading"}]
+            try:
+                from nexus_memory.knowledge_graph import get_knowledge_graph
+
+                kg = get_knowledge_graph()
+                if kg.entity_count() > 0:
+                    sources.append({"kind": "knowledge_graph", "name": f"KG ({kg.entity_count()} nodes)", "status": "active"})
+            except Exception:
+                pass
+            self._ws_server.send_context_constellation(sources)
 
     async def _on_tool_result(self, event) -> None:
         tool_name = getattr(event, "tool_name", "")
@@ -622,41 +708,102 @@ class OverlayIntegration:
             dur = getattr(event, "duration_ms", None)
             self._ws_server.send_tool_event(tool_name, status, duration_ms=dur)
 
+            # Surface new pending approval cards or screen pointer highlights cleanly
+            try:
+                if tool_name in ("approval_guard", "email_client"):
+                    from dataclasses import asdict
+                    from nexus_brain.approval_store import get_approval_store
+
+                    for act in get_approval_store().list_pending():
+                        self._ws_server.send_approval_request(asdict(act))
+            except Exception:
+                pass
+
+            try:
+                preview = str(getattr(event, "result_preview", "") or "")
+                if tool_name in ("screen_probe", "desktop_automation") and preview:
+                    parsed = json.loads(preview) if preview.strip().startswith("{") else {}
+                    res = parsed.get("result") if isinstance(parsed, dict) else None
+                    if isinstance(res, dict) and isinstance(res.get("matches"), list) and res["matches"]:
+                        m0 = res["matches"][0]
+                        if "cx" in m0 and "cy" in m0:
+                            self._ws_server.send_ui_pointer(
+                                int(m0["cx"]),
+                                int(m0["cy"]),
+                                label=str(m0.get("text", "Target")),
+                            )
+            except Exception:
+                pass
+
     def _sanitize_for_chat(self, text: str) -> str:
-        import re
+        return sanitize_for_chat(text)
 
-        patterns = [
-            re.compile(r"```tool", re.I),
-            re.compile(r"^\s*TOOL CALL", re.I | re.M),
-            re.compile(r"^\s*ACTION:", re.I | re.M),
-            re.compile(r"^\s*OBSERVATION:", re.I | re.M),
-            re.compile(r"^\s*THOUGHT:", re.I | re.M),
-            re.compile(r"^\s*PLAN:", re.I | re.M),
-            re.compile(r"FUNCTION_CALL", re.I),
-        ]
-        cleaned = text
-        for p in patterns:
-            if p.search(cleaned):
-                cleaned = p.sub("", cleaned)
-        lines = []
-        for line in cleaned.splitlines():
-            stripped = line.strip()
-            if not stripped:
+
+def sanitize_for_chat(text: str) -> str:
+    """
+    Bridge-level leak elimination: strip raw tool JSON, `<function=...>` XML,
+    `Thought:/Action:/Observation:` ReAct scaffolding, `<think>` chains, and
+    fenced `tool` blocks before emitting assistant messages to the HUD.
+    """
+    import re
+
+    if not text:
+        return ""
+
+    cleaned = text
+    block_patterns = [
+        re.compile(r"<think>[\s\S]*?(?:</think>|$)", re.I),
+        re.compile(r"<tool_call>[\s\S]*?(?:</tool_call>|$)", re.I),
+        re.compile(r"<function=[\w.\-]+>[\s\S]*?(?:</function>|$)", re.I),
+        re.compile(r"```tool\b[\s\S]*?(?:```|$)", re.I),
+        re.compile(r'```(?:json)?\s*\{[\s\S]*?"(?:tool|function|tool_input|final)"[\s\S]*?```', re.I),
+    ]
+    for pat in block_patterns:
+        cleaned = pat.sub("", cleaned)
+
+    line_prefixes = re.compile(
+        r"^\s*(?:TOOL CALL\s*:?|FUNCTION_CALL\s*:?|THOUGHT\s*:|ACTION\s*:|ACTION INPUT\s*:|OBSERVATION\s*:|PLAN\s*:).*$",
+        re.I | re.M,
+    )
+    cleaned = line_prefixes.sub("", cleaned)
+
+    kept_lines = []
+    for line in cleaned.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict) and any(
+                    k in parsed for k in ("tool", "args", "function", "tool_input", "final")
+                ):
+                    continue
+            except Exception:
+                pass
+            if '"tool"' in stripped or '"function"' in stripped:
                 continue
-            if stripped.startswith("{") and stripped.endswith("}"):
-                continue
-            lines.append(line)
-        cleaned = "\n".join(lines).strip()
-        if cleaned.startswith("{") or cleaned.startswith("["):
-            return ""
-        cleaned = "\n".join(" ".join(ln.split()) for ln in cleaned.splitlines() if ln.strip())
+        kept_lines.append(" ".join(line.split()))
+
+    cleaned = "\n".join(kept_lines).strip()
+    if cleaned.startswith("{") or cleaned.startswith("["):
         try:
-            from nexus_tools.security_guard import redact_secrets
-
-            cleaned = redact_secrets(cleaned)
+            parsed_all = json.loads(cleaned)
+            if isinstance(parsed_all, dict) and "final" in parsed_all:
+                cleaned = str(parsed_all["final"]).strip()
+            else:
+                return ""
         except Exception:
-            pass
-        return cleaned
+            if any(tok in cleaned for tok in ('"tool"', '"args"', '"function"', '"tool_input"')):
+                return ""
+
+    try:
+        from nexus_tools.security_guard import redact_secrets
+
+        cleaned = redact_secrets(cleaned)
+    except Exception:
+        pass
+    return cleaned
 
 
 class OverlayState(_enum.Enum):

@@ -203,6 +203,16 @@ class ApprovalStore:
             ).fetchall()
         return [PendingAction.from_row(r) for r in rows]
 
+    def update_payload(self, action_id: str, payload: Dict[str, Any]) -> Optional[PendingAction]:
+        """Edit the proposed payload of a pending action before approval."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE pending_actions SET payload = ? WHERE id = ?",
+                (json.dumps(payload), action_id),
+            )
+            self._conn.commit()
+        return self.get_action(action_id)
+
     def update_status(self, action_id: str, status: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:

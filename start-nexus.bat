@@ -1,61 +1,48 @@
 @echo off
-REM NEXUS AI v4.0 — Startup Script
-REM Uses venv Python (or packaged NexusAI.exe) and supports native or Docker Ollama.
-
+REM NEXUS AI v4.0 — Silent Launcher (uses pythonw.exe by default so no console flashes)
 setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
-echo ============================================================
-echo  NEXUS AI v4.0 — Startup Script
-echo ============================================================
-echo.
-
-REM Pick Python interpreter or packaged exe
+set "PYW_CMD="
 set "PY_CMD="
-if exist "venv\Scripts\python.exe" (
-    set "PY_CMD=venv\Scripts\python.exe"
-) else (
-    where python >nul 2>&1
-    if not errorlevel 1 (
-        set "PY_CMD=python"
+if exist "venv\Scripts\pythonw.exe" set "PYW_CMD=venv\Scripts\pythonw.exe"
+if exist "venv\Scripts\python.exe" set "PY_CMD=venv\Scripts\python.exe"
+if not defined PY_CMD (
+    where pythonw >nul 2>&1 && set "PYW_CMD=pythonw"
+    where python >nul 2>&1 && set "PY_CMD=python"
+)
+
+set "CONSOL_MODE=0"
+if /I "%~1"=="--console" (
+    set "CONSOL_MODE=1"
+    shift
+)
+
+if exist "dist\NexusAI\NexusAI.exe" (
+    if "%CONSOL_MODE%"=="0" (
+        start "" /B "dist\NexusAI\NexusAI.exe" %*
+        exit /b 0
+    ) else (
+        "dist\NexusAI\NexusAI.exe" %*
+        exit /b %errorlevel%
     )
 )
 
-REM Optional: start Ollama Docker container only if Docker is already running
-docker ps >nul 2>&1
-if not errorlevel 1 (
-    echo Docker detected — checking Ollama container...
-    docker ps | find "ollama" >nul 2>&1
-    if errorlevel 1 (
-        docker start ollama >nul 2>&1
-        if errorlevel 1 (
-            docker run -d --name ollama -p 11434:11434 -v ollama:/root/.ollama ollama/ollama:latest >nul 2>&1
-        )
-        timeout /t 3 /nobreak >nul
-    )
-) else (
-    echo Docker not running — NEXUS will use native Ollama or Groq fallback.
+if "%CONSOL_MODE%"=="1" if defined PY_CMD (
+    "%PY_CMD%" main.py --ui-mode web %*
+    exit /b %errorlevel%
 )
 
-REM Load .env.ollama only if present
-if exist ".env.ollama" (
-    for /f "tokens=*" %%A in ('type .env.ollama ^| findstr /v "^#" ^| findstr "="') do set "%%A"
+if defined PYW_CMD (
+    start "" /B "%PYW_CMD%" -m nexus_ui.tray_launcher %*
+    exit /b 0
 )
 
 if defined PY_CMD (
-    echo Launching NEXUS AI via %PY_CMD%...
-    "%PY_CMD%" main.py %*
-) else if exist "dist\NexusAI\NexusAI.exe" (
-    echo Launching packaged dist\NexusAI\NexusAI.exe...
-    "dist\NexusAI\NexusAI.exe" %*
-) else (
-    echo ERROR: Neither Python/venv nor dist\NexusAI\NexusAI.exe was found.
-    pause
-    exit /b 1
+    start "" /B "%PY_CMD%" main.py --ui-mode web %*
+    exit /b 0
 )
 
-if errorlevel 1 (
-    echo.
-    echo NEXUS AI exited with error code %errorlevel%.
-    pause
-)
+echo ERROR: Neither Python/venv nor dist\NexusAI\NexusAI.exe was found.
+pause
+exit /b 1

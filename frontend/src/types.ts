@@ -53,12 +53,91 @@ export interface ModelInfo {
   provider: string
 }
 
+export interface PendingApproval {
+  id: string
+  action_type: string
+  description: string
+  payload: Record<string, any>
+  permission_key: string
+  tier: string
+  status: string
+  created_at?: string
+  expires_at?: string
+}
+
+export interface ConstellationSource {
+  kind: string
+  name: string
+  status?: string
+}
+
+export interface KnowledgeEntity {
+  id: string
+  type: string
+  name: string
+  properties?: Record<string, any>
+}
+
+export interface KnowledgeRelation {
+  source: string
+  target: string
+  type: string
+}
+
+export interface DueItem {
+  title: string
+  due_date: string
+  course_or_project?: string
+  is_exam?: boolean
+}
+
+export interface UiPointerTarget {
+  x: number
+  y: number
+  label?: string
+  width?: number
+  height?: number
+  duration_ms?: number
+}
+
 export interface WsMessageCoreToUi {
-  type: 'state' | 'audio' | 'message' | 'config' | 'pong' | 'response' | 'error' | 'tool_event' | 'models' | 'model_changed'
+  type:
+    | 'state'
+    | 'audio'
+    | 'message'
+    | 'config'
+    | 'pong'
+    | 'response'
+    | 'error'
+    | 'tool_event'
+    | 'models'
+    | 'model_changed'
+    | 'approval_request'
+    | 'approval_requests'
+    | 'approval_updated'
+    | 'context_constellation'
+    | 'knowledge_graph'
+    | 'ui_pointer'
   [key: string]: any
 }
 
 export interface WsMessageUiToCore {
-  type: 'user_input' | 'ping' | 'mic_toggle' | 'mic_start' | 'mic_stop' | 'stop_speaking' | 'voice_input' | 'speak_text' | 'get_models' | 'set_model'
+  type:
+    | 'user_input'
+    | 'ping'
+    | 'mic_toggle'
+    | 'mic_start'
+    | 'mic_stop'
+    | 'stop_speaking'
+    | 'voice_input'
+    | 'speak_text'
+    | 'get_models'
+    | 'set_model'
+    | 'get_actions'
+    | 'get_app_usage'
+    | 'get_approvals'
+    | 'approval_decision'
+    | 'get_knowledge_graph'
+    | 'toggle_stealth'
   [key: string]: any
 }

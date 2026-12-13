@@ -19,6 +19,8 @@ from email.mime.base import MIMEBase
 from email import encoders
 from pathlib import Path
 from typing import Optional, List
+from urllib.parse import urlencode
+import webbrowser
 
 logger = logging.getLogger("nexus.tool.email_client")
 
@@ -89,7 +91,7 @@ def email_client(
     check their inbox, read recent/unread emails, or send an email with attachments.
     
     Args:
-        action: "send", "draft", or "read"
+        action: "send", "draft", "gmail_draft" (zero-OAuth Gmail compose link), or "read"
         to: Recipient email address (for "send"/"draft"; supports "me" for self).
         subject: Email subject line.
         body: Email body text.
@@ -118,12 +120,14 @@ def email_client(
             return _send_email(to, subject, body, smtp_server, smtp_port, username, password, attachment_paths)
         elif action == "draft":
             return _queue_email_draft(to, subject, body, username, attachment_paths)
+        elif action == "gmail_draft":
+            return _open_gmail_draft(to, subject, body, username)
         elif action == "read":
             return _read_emails(imap_server, imap_port, username, password, max_emails, folder, unread_only=unread_only)
         else:
             return json.dumps({
                 "success": False, "result": None,
-                "error": f"Unknown action: '{action}'. Valid: send, draft, read"
+                "error": f"Unknown action: '{action}'. Valid: send, draft, gmail_draft, read"
             })
     except Exception as e:
         logger.error(f"email_client error: {e}", exc_info=True)
@@ -133,12 +137,51 @@ def email_client(
         })
 
 
+def build_gmail_compose_url(to: str = "", subject: str = "", body: str = "") -> str:
+    """Build a Zero-OAuth pre-filled Gmail web compose URL."""
+    params = {"view": "cm", "fs": "1"}
+    if to:
+        params["to"] = to
+    if subject:
+        params["su"] = subject
+    if body:
+        params["body"] = body[:2000]
+    return f"https://mail.google.com/mail/?{urlencode(params)}"
+
+
+def _open_gmail_draft(to, subject, body, username, *, open_browser: bool = True):
+    """Zero-OAuth Gmail Draft fallback: opens a pre-filled Gmail compose tab."""
+    resolved_to, err = _resolve_recipient(to, username)
+    if err:
+        return json.dumps({"success": False, "result": None, "error": err})
+    compose_url = build_gmail_compose_url(to=resolved_to, subject=subject, body=body)
+    opened = False
+    if open_browser:
+        try:
+            opened = bool(webbrowser.open(compose_url))
+        except Exception:
+            opened = False
+    return json.dumps({
+        "success": True,
+        "result": {
+            "to": resolved_to,
+            "subject": subject,
+            "compose_url": compose_url,
+            "opened_in_browser": opened,
+            "mode": "zero_oauth_gmail_draft",
+        },
+        "error": None,
+        "metadata": {"zero_oauth_fallback": True, "compose_url": compose_url},
+    })
+
+
 def _queue_email_draft(to, subject, body, username, attachment_paths):
-    """Queue an email draft into ApprovalStore for human approval before sending."""
+    """Queue an email draft into ApprovalStore for human approval (plus Zero-OAuth compose URL)."""
     resolved_to, err = _resolve_recipient(to, username)
     if err:
         return json.dumps({"success": False, "result": None, "error": err})
     from nexus_brain.approval_store import get_approval_store
+    compose_url = build_gmail_compose_url(to=resolved_to, subject=subject, body=body)
     pending = get_approval_store().queue_action(
         action_type="email_draft",
         description=f"Send email to {resolved_to}: {subject[:60]}",
@@ -147,6 +190,7 @@ def _queue_email_draft(to, subject, body, username, attachment_paths):
             "subject": subject,
             "body": body[:2000],
             "attachments": attachment_paths or [],
+            "compose_url": compose_url,
         },
         permission_key=f"email.send.{resolved_to}",
         tier="medium",
@@ -159,21 +203,32 @@ def _queue_email_draft(to, subject, body, username, attachment_paths):
             "to": resolved_to,
             "subject": subject,
             "summary": pending.description,
+            "compose_url": compose_url,
         },
         "error": None,
-        "metadata": {"queued_for_approval": True, "action_id": pending.id},
+        "metadata": {
+            "queued_for_approval": True,
+            "action_id": pending.id,
+            "compose_url": compose_url,
+        },
     })
 
 
 def _send_email(to, subject, body, smtp_server, smtp_port, username, password, attachment_paths):
-    """Send an email via SMTP."""
+    """Send an email via SMTP (or provide Zero-OAuth Gmail Compose fallback when creds absent)."""
     resolved_to, err = _resolve_recipient(to, username)
     if err:
         return json.dumps({"success": False, "result": None, "error": err})
     if not username or not password:
+        compose_url = build_gmail_compose_url(to=resolved_to, subject=subject, body=body)
         return json.dumps({
-            "success": False, "result": None,
-            "error": "Recipient (to), username, and password are required"
+            "success": False,
+            "result": {"compose_url": compose_url},
+            "error": (
+                "SMTP/OAuth credentials not configured. "
+                f"Zero-OAuth Gmail Draft compose URL ready: {compose_url}"
+            ),
+            "metadata": {"zero_oauth_fallback": True, "compose_url": compose_url},
         })
     to = resolved_to
     
