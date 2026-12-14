@@ -275,6 +275,12 @@ class OverlayWebSocketServer:
             )
         )
 
+    def send_stealth_command(self, enabled: bool) -> bool:
+        """Broadcast a cross-process stealth command (`set_stealth`) to the pywebview frontend."""
+        return self._enqueue(
+            json.dumps({"type": "set_stealth", "enabled": bool(enabled), "timestamp": time.time()})
+        )
+
     def send_tool_event(
         self, tool: str, status: str, duration_ms: Optional[float] = None
     ) -> None:
@@ -630,6 +636,22 @@ class OverlayWebSocketServer:
                         await self._send_to_client(websocket, res)
                 except Exception as e:
                     logger.error("Toggle stealth callback error: %s", e)
+
+        elif msg_type == "stealth_result":
+            if self._control_callback:
+                try:
+                    payload_json = json.dumps(
+                        {
+                            "supported": bool(data.get("supported", False)),
+                            "enabled": bool(data.get("enabled", False)),
+                            "reason": data.get("reason"),
+                        }
+                    )
+                    res = await self._control_callback(f"stealth_result:{payload_json}")
+                    if res is not None:
+                        await self._send_to_client(websocket, res)
+                except Exception as e:
+                    logger.error("Stealth result callback error: %s", e)
 
         elif msg_type == "get_config":
             # Client requesting config - already sent on connect via injection

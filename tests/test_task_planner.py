@@ -37,10 +37,13 @@ class TestTaskPlannerInit:
         assert planner._max_parallel >= 1
 
     def test_ui_automation_lock_exists(self):
-        """Test that UI_AUTOMATION_LOCK is an asyncio Lock."""
+        """Test that UI_AUTOMATION_LOCK is the unified cross-thread/cross-loop SharedUILock."""
         from nexus_brain.task_planner import UI_AUTOMATION_LOCK
-        import asyncio
-        assert isinstance(UI_AUTOMATION_LOCK, asyncio.Lock)
+        from nexus_tools.registry import SHARED_UI_LOCK, SharedUILock
+
+        assert UI_AUTOMATION_LOCK is SHARED_UI_LOCK
+        assert isinstance(UI_AUTOMATION_LOCK, SharedUILock)
+        assert hasattr(UI_AUTOMATION_LOCK, "__aenter__")
 
     def test_cpu_worker_pool(self):
         """Test that _get_cpu_pool returns a ThreadPoolExecutor."""

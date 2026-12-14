@@ -15,6 +15,7 @@ Key responsibilities:
 """
 
 import asyncio
+import contextvars
 import importlib
 import importlib.util
 import inspect
@@ -36,6 +37,78 @@ logger = logging.getLogger("nexus.registry")
 
 _UI_OPERATION_TOOLS: Set[str] = {"desktop_automation", "screen_probe", "window_manager"}
 _CONFIRM_KEYWORDS: Tuple[str, ...] = ("delete", "remove", "send", "email")
+
+
+_ASYNC_UI_LOCK_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "nexus_ui_lock_depth", default=0
+)
+
+
+class SharedUILock:
+    """
+    Cross-thread + cross-event-loop UI serialization lock.
+    Serializes concurrent UI operations across TaskPlanner, ToolRegistry, and
+    WebSocket server threads without `bound to a different event loop` errors,
+    while allowing safe re-entry within the same async task or OS thread.
+    """
+
+    def __init__(self) -> None:
+        self._raw = threading.Lock()
+        self._meta_lock = threading.Lock()
+        self._sync_owner: Optional[int] = None
+        self._sync_depth: int = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        tid = threading.get_ident()
+        with self._meta_lock:
+            if self._sync_owner == tid:
+                self._sync_depth += 1
+                return True
+        ok = self._raw.acquire(blocking, timeout) if timeout >= 0 else self._raw.acquire(blocking)
+        if ok:
+            with self._meta_lock:
+                self._sync_owner = tid
+                self._sync_depth = 1
+        return ok
+
+    def release(self) -> None:
+        with self._meta_lock:
+            if self._sync_depth > 1 and self._sync_owner == threading.get_ident():
+                self._sync_depth -= 1
+                return
+            self._sync_owner = None
+            self._sync_depth = 0
+        self._raw.release()
+
+    def locked(self) -> bool:
+        return self._raw.locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+    async def __aenter__(self):
+        depth = _ASYNC_UI_LOCK_DEPTH.get()
+        if depth > 0:
+            _ASYNC_UI_LOCK_DEPTH.set(depth + 1)
+            return self
+        await asyncio.to_thread(self._raw.acquire)
+        _ASYNC_UI_LOCK_DEPTH.set(1)
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        depth = _ASYNC_UI_LOCK_DEPTH.get()
+        if depth > 1:
+            _ASYNC_UI_LOCK_DEPTH.set(depth - 1)
+            return
+        _ASYNC_UI_LOCK_DEPTH.set(0)
+        self._raw.release()
+
+
+SHARED_UI_LOCK: SharedUILock = SharedUILock()
 
 
 def extract_tool_description(tool_func: Any) -> str:
@@ -205,8 +278,8 @@ class ToolRegistry(ServiceBase):
         self._watchdog_thread: Optional[threading.Thread] = None
         self._last_reload_times: Dict[str, float] = {}
         
-        # UI automation lock (shared with TaskPlanner)
-        self._ui_lock = asyncio.Lock()
+        # Unified UI automation lock shared with TaskPlanner & WebSocket threads
+        self._ui_lock = SHARED_UI_LOCK
         
         # Track tool sources for audit
         self._tool_sources: Dict[str, str] = {}

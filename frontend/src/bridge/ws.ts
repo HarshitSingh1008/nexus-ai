@@ -168,6 +168,10 @@ export class WsClient {
     return this.send({ type: 'toggle_stealth', enabled })
   }
 
+  sendStealthResult(result: { supported?: boolean; enabled?: boolean; reason?: string }): boolean {
+    return this.send({ type: 'stealth_result', ...result })
+  }
+
   close(): void {
     this.closedByUser = true
     if (this.reconnectTimer !== null) {

@@ -496,61 +496,93 @@ def _run_overlay_ui(orchestrator, overlay_integration, overlay_proc=None, dev: b
             overlay_proc.kill()
 
 
+def _start_background_loop(loop: asyncio.AbstractEventLoop):
+    """Run an asyncio event loop on a dedicated daemon thread until stopped."""
+    import threading
+
+    if loop.is_running():
+        return None
+    ready = threading.Event()
+
+    def _runner() -> None:
+        asyncio.set_event_loop(loop)
+        loop.call_soon(ready.set)
+        loop.run_forever()
+
+    thread = threading.Thread(target=_runner, daemon=True, name="nexus-agent-loop")
+    thread.start()
+    ready.wait(timeout=2.0)
+    return thread
+
+
+def _stop_background_loop(loop: asyncio.AbstractEventLoop, thread) -> None:
+    """Stop and close a background event loop started by _start_background_loop."""
+    if thread is None:
+        return
+    try:
+        if loop.is_running():
+            loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=2.0)
+        if not loop.is_running() and not loop.is_closed():
+            loop.close()
+    except Exception:
+        pass
+
+
 def _run_hud_ui(orchestrator, loop: asyncio.AbstractEventLoop):
     """Run the CustomTkinter JARVIS HUD with proper async integration."""
     from nexus_ui.custom_hud import build_hud, run_hud
 
-    hud = build_hud()
-
-    # Create async queues for event bus
-    output_queue = asyncio.Queue(maxsize=500)
-    progress_queue = asyncio.Queue(maxsize=200)
-
-    # Wire orchestrator queues to event bus
-    orchestrator.set_queues(output_queue, progress_queue)
-
-    # Wire HUD input callback to submit via orchestrator on the persistent loop
-    def on_user_input(text: str) -> None:
-        logger = logging.getLogger("nexus.boot")
-        logger.info("User input received (%d chars)", len(text))
-
-        # Schedule orchestrator.run on the persistent event loop
-        async def process():
-            try:
-                result = await orchestrator.run(text)
-                return result
-            except Exception as e:
-                logger.error("Orchestrator error: %s", e)
-                return {"final_response": f"Error: {e}"}
-
-        # Run on persistent loop (thread-safe)
-        future = asyncio.run_coroutine_threadsafe(process(), loop)
-        try:
-            future.result(timeout=60.0)
-        except Exception as e:
-            logger.error("Orchestrator future error: %s", e)
-
-        # The orchestrator now emits typed events directly to the event bus
-        # which the HUD subscribes to. No need to push to output_queue manually.
-
-    hud.set_input_callback(on_user_input)
-
-    # Set initial status
-    hud.set_status("Ready")
-
-    # Start the UI (this blocks)
-    run_hud(hud, headless=False)
-
-    # Cleanup
+    loop_thread = _start_background_loop(loop)
     try:
-        loop.call_soon_threadsafe(loop.stop)
-    except Exception:
-        pass
+        hud = build_hud()
+
+        # Create async queues for event bus
+        output_queue = asyncio.Queue(maxsize=500)
+        progress_queue = asyncio.Queue(maxsize=200)
+
+        # Wire orchestrator queues to event bus
+        orchestrator.set_queues(output_queue, progress_queue)
+
+        # Wire HUD input callback to submit via orchestrator on the persistent loop
+        def on_user_input(text: str) -> None:
+            logger = logging.getLogger("nexus.boot")
+            logger.info("User input received (%d chars)", len(text))
+
+            # Schedule orchestrator.run on the persistent event loop
+            async def process():
+                try:
+                    result = await orchestrator.run(text)
+                    return result
+                except Exception as e:
+                    logger.error("Orchestrator error: %s", e)
+                    return {"final_response": f"Error: {e}"}
+
+            # Run on persistent loop (thread-safe)
+            future = asyncio.run_coroutine_threadsafe(process(), loop)
+            try:
+                future.result(timeout=60.0)
+            except Exception as e:
+                logger.error("Orchestrator future error: %s", e)
+
+            # The orchestrator now emits typed events directly to the event bus
+            # which the HUD subscribes to. No need to push to output_queue manually.
+
+        hud.set_input_callback(on_user_input)
+
+        # Set initial status
+        hud.set_status("Ready")
+
+        # Start the UI (this blocks)
+        run_hud(hud, headless=False)
+    finally:
+        _stop_background_loop(loop, loop_thread)
 
 
 def _run_headless_ui(orchestrator, loop: asyncio.AbstractEventLoop):
     """Run in headless CLI mode using persistent event loop."""
     logger = logging.getLogger("nexus.boot")
+    loop_thread = _start_background_loop(loop)
 
     print("╔══════════════════════════════════════════════════════════╗")
     print("║  JARVIS v4.0 — Autonomous Desktop Omni-Agent           ║")
@@ -559,29 +591,32 @@ def _run_headless_ui(orchestrator, loop: asyncio.AbstractEventLoop):
     print()
     print("Type 'exit' to quit.\n")
 
-    while True:
-        try:
-            user_input = input("▶  ")
-        except (EOFError, KeyboardInterrupt):
-            print("\nGoodbye, Sir.")
-            break
+    try:
+        while True:
+            try:
+                user_input = input("▶  ")
+            except (EOFError, KeyboardInterrupt):
+                print("\nGoodbye, Sir.")
+                break
 
-        if user_input.lower() in ("exit", "quit"):
-            break
+            if user_input.lower() in ("exit", "quit"):
+                break
 
-        try:
-            future = asyncio.run_coroutine_threadsafe(
-                orchestrator.run(user_input), loop
-            )
-            result = future.result(timeout=60.0)
+            try:
+                future = asyncio.run_coroutine_threadsafe(
+                    orchestrator.run(user_input), loop
+                )
+                result = future.result(timeout=60.0)
 
-            if result and result.get("final_response"):
-                print(result["final_response"])
-            else:
-                print("No response was returned.")
-        except Exception as e:
-            logger.error("Orchestrator error: %s", e)
-            print(f"Error: {e}")
+                if result and result.get("final_response"):
+                    print(result["final_response"])
+                else:
+                    print("No response was returned.")
+            except Exception as e:
+                logger.error("Orchestrator error: %s", e)
+                print(f"Error: {e}")
+    finally:
+        _stop_background_loop(loop, loop_thread)
 
 
 if __name__ == "__main__":

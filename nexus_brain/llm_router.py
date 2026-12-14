@@ -253,41 +253,83 @@ class LLMRouter(TestableSingleton):
         self._online_check_cache = (now, online)
         return online
 
-    def _resolve_model(self, role: Optional[str] = None, model: Optional[str] = None) -> str:
-        """
-        Resolve primary model: cloud (>27B Groq) when online & configured, else local Ollama.
-        """
-        if model:
-            return model
-        if self._is_online_fast():
-            if role and role in self._cloud_role_models:
-                return self._cloud_role_models[role]
-            return self._settings.PLANNER_MODEL
-        if role and role in self._role_models:
-            return self._role_models[role]
-        return self._settings.OLLAMA_MODEL
+    def _get_runtime_routing_spec(self) -> tuple[str, List[str]]:
+        """Read routing_policy and normalized fallback_order from nexus.toml."""
+        default_order = ["ollama", "llamacpp", "groq", "nvidia_nim", "openrouter"]
+        try:
+            from nexus_config.runtime_spec import load_runtime_spec
 
-    def _get_model_order(self, role: Optional[str] = None) -> List[str]:
-        """
-        Return models in priority order.
+            intel = load_runtime_spec().intelligence
+            policy = str(getattr(intel, "routing_policy", "auto") or "auto").strip().lower()
+            raw_order = getattr(intel, "fallback_order", None) or default_order
+            norm = []
+            for p in raw_order:
+                tok = str(p).strip().lower()
+                if tok == "nvidia":
+                    tok = "nvidia_nim"
+                if tok and tok not in norm:
+                    norm.append(tok)
+            return policy, norm or default_order
+        except Exception:
+            return "auto", default_order
 
-        Online + GROQ_API_KEY: strictly cloud models (no local model used while connected).
-        Offline / no GROQ_API_KEY: local Ollama models.
-        """
-        if self._is_online_fast():
-            primary = self._resolve_model(role)
-            order = [primary]
-            for m in self._fallback_order:
-                if self._is_groq_model(m) and m not in order:
-                    order.append(m)
-            return order
+    def _ordered_cloud_models(self, role: Optional[str] = None) -> List[str]:
+        primary = (
+            self._cloud_role_models[role]
+            if (role and role in self._cloud_role_models)
+            else self._settings.PLANNER_MODEL
+        )
+        order = [primary]
+        for m in self._fallback_order:
+            if self._is_groq_model(m) and m not in order:
+                order.append(m)
+        return order
 
+    def _ordered_local_models(self, role: Optional[str] = None) -> List[str]:
         local_primary = self._role_models.get(role or "planner", self._settings.OLLAMA_MODEL)
         order = [local_primary]
         for m in (self._settings.OLLAMA_MODEL, self._settings.OLLAMA_INTENT_MODEL):
             if m and m not in order:
                 order.append(m)
         return order
+
+    def _resolve_model(self, role: Optional[str] = None, model: Optional[str] = None) -> str:
+        """
+        Resolve primary model honoring nexus.toml `routing_policy` and `fallback_order`.
+        """
+        if model:
+            return model
+        policy, fallback_order = self._get_runtime_routing_spec()
+        if policy == "local_only":
+            return self._ordered_local_models(role)[0]
+        if policy == "balanced" and role == "voice" and "ollama" in fallback_order:
+            return self._ordered_local_models(role)[0]
+        if policy in ("cloud_first", "auto", "balanced") and "groq" in fallback_order and self._is_online_fast():
+            return self._ordered_cloud_models(role)[0]
+        return self._ordered_local_models(role)[0]
+
+    def _get_model_order(self, role: Optional[str] = None) -> List[str]:
+        """
+        Return models in priority order honoring nexus.toml `routing_policy` & `fallback_order`.
+        """
+        policy, fallback_order = self._get_runtime_routing_spec()
+        if policy == "local_only":
+            return self._ordered_local_models(role) if "ollama" in fallback_order else self._get_lane_local_models(role)
+
+        online = self._is_online_fast()
+        has_groq = "groq" in fallback_order
+
+        if policy == "balanced" and role == "voice":
+            if "ollama" in fallback_order and self._is_ollama_reachable_fast():
+                return self._ordered_local_models(role)
+            if online and has_groq:
+                return self._ordered_cloud_models(role)
+            return self._ordered_local_models(role)
+
+        if policy in ("cloud_first", "auto", "balanced") and online and has_groq:
+            return self._ordered_cloud_models(role)
+
+        return self._ordered_local_models(role)
 
     def _is_ollama_reachable_fast(self, timeout: float = 0.4) -> bool:
         """Quickly probe Ollama /api/tags with short TTL caching."""
@@ -626,18 +668,30 @@ class LLMRouter(TestableSingleton):
                     logger.debug("Explicit extra cloud model %s failed: %s", explicit_model, exc)
             return None
 
+        policy, fallback_order = self._get_runtime_routing_spec()
+        if policy == "local_only":
+            return None
+
         keys = self._load_extra_cloud_keys()
-        candidates: List[tuple[str, str]] = []
+        available: Dict[str, tuple[str, str]] = {}
         if keys.get("OPENROUTER_API_KEY"):
-            candidates.append(("openrouter", "meta-llama/llama-3.3-70b-instruct:free"))
+            available["openrouter"] = ("openrouter", "meta-llama/llama-3.3-70b-instruct:free")
         if keys.get("NVIDIA_API_KEY"):
-            candidates.append(("nvidia", "nvidia/llama-3.3-nemotron-super-49b-v1"))
+            available["nvidia_nim"] = ("nvidia", "nvidia/llama-3.3-nemotron-super-49b-v1")
         if keys.get("OPENAI_API_KEY"):
-            candidates.append(("openai", "gpt-4o-mini"))
+            available["openai"] = ("openai", "gpt-4o-mini")
         if keys.get("GEMINI_API_KEY") or keys.get("GOOGLE_API_KEY"):
-            candidates.append(("google", "gemini-2.5-flash"))
+            available["google"] = ("google", "gemini-2.5-flash")
         if keys.get("ANTHROPIC_API_KEY"):
-            candidates.append(("anthropic", "claude-sonnet-4-5"))
+            available["anthropic"] = ("anthropic", "claude-sonnet-4-5")
+
+        candidates: List[tuple[str, str]] = []
+        for entry in fallback_order:
+            if entry in available and available[entry] not in candidates:
+                candidates.append(available[entry])
+        for pair in available.values():
+            if pair not in candidates:
+                candidates.append(pair)
 
         for prov, mdl in candidates:
             try:
@@ -683,14 +737,10 @@ class LLMRouter(TestableSingleton):
             max_tok = min(self._settings.LLM_MAX_TOKENS, adjust_tokens_for_model(comp.suggested_max_tokens, target_m))
         start = time.perf_counter()
 
-        # Respect local_only routing_policy from nexus.toml when prefer_provider not overridden
-        try:
-            from nexus_config.runtime_spec import load_runtime_spec
-
-            if prefer_provider is None and load_runtime_spec().intelligence.routing_policy == "local_only":
-                prefer_provider = "ollama"
-        except Exception:
-            pass
+        # Respect routing_policy & fallback_order from nexus.toml when prefer_provider not overridden
+        routing_policy, cfg_fallback_order = self._get_runtime_routing_spec()
+        if prefer_provider is None and routing_policy == "local_only":
+            prefer_provider = "ollama"
 
         # If caller explicitly named a non-Groq cloud model (OpenRouter/OpenAI/Anthropic/Gemini/NVIDIA/OmniRoute)
         if model and self._detect_extra_cloud_provider(model):
@@ -807,38 +857,40 @@ class LLMRouter(TestableSingleton):
             except PermissionError as priv_err:
                 last_error = str(priv_err)
 
-        # Resilient local failover chain (Ollama -> llama.cpp) if cloud failed (e.g. 429 / offline)
+        # Resilient local failover chain (honoring ollama vs llamacpp order in nexus.toml fallback_order)
         if prefer_provider != "groq":
-            for local_model in self._get_lane_local_models(resolved_role):
-                if local_model in model_order:
-                    continue
-                models_tried += 1
-                try:
-                    response = await self._call_ollama(
-                        model=local_model,
-                        messages=messages,
-                        temperature=temp,
-                        max_tokens=max_tok,
-                        response_format=response_format,
-                    )
-                    if response and response.content.strip():
-                        await self._record_success(local_model)
-                        response.duration_ms = (time.perf_counter() - start) * 1000
-                        response.role = resolved_role
-                        return response
-                except Exception as exc:
-                    last_error = str(exc)
-                    await self._record_failure(local_model)
-
-            # Final local fallback: llama.cpp OpenAI-compatible endpoint
-            try:
-                llama_res = await self._call_llamacpp(messages, temp, max_tok)
-                if llama_res and llama_res.content.strip():
-                    llama_res.duration_ms = (time.perf_counter() - start) * 1000
-                    llama_res.role = resolved_role
-                    return llama_res
-            except Exception as exc:
-                last_error = str(exc)
+            local_backends = [b for b in cfg_fallback_order if b in ("ollama", "llamacpp")] or ["ollama", "llamacpp"]
+            for backend in local_backends:
+                if backend == "ollama":
+                    for local_model in self._get_lane_local_models(resolved_role):
+                        if local_model in model_order:
+                            continue
+                        models_tried += 1
+                        try:
+                            response = await self._call_ollama(
+                                model=local_model,
+                                messages=messages,
+                                temperature=temp,
+                                max_tokens=max_tok,
+                                response_format=response_format,
+                            )
+                            if response and response.content.strip():
+                                await self._record_success(local_model)
+                                response.duration_ms = (time.perf_counter() - start) * 1000
+                                response.role = resolved_role
+                                return response
+                        except Exception as exc:
+                            last_error = str(exc)
+                            await self._record_failure(local_model)
+                elif backend == "llamacpp":
+                    try:
+                        llama_res = await self._call_llamacpp(messages, temp, max_tok)
+                        if llama_res and llama_res.content.strip():
+                            llama_res.duration_ms = (time.perf_counter() - start) * 1000
+                            llama_res.role = resolved_role
+                            return llama_res
+                    except Exception as exc:
+                        last_error = str(exc)
 
         duration = (time.perf_counter() - start) * 1000
         metrics.increment("llm.calls", 1, {**request_tags, "success": "false", "models_tried": str(models_tried)})

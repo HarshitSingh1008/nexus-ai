@@ -3,6 +3,7 @@ import { RingHUD } from './components/RingHUD'
 import { WsClient } from './bridge/ws'
 import { DEFAULT_STATES } from './config/hud.config'
 import type {
+  AuditActionEntry,
   ConstellationSource,
   DueItem,
   KnowledgeEntity,
@@ -26,8 +27,8 @@ declare global {
       api?: {
         minimize?: () => void
         close?: () => void
-        toggle_stealth?: (enabled?: boolean) => Promise<{ supported?: boolean; enabled?: boolean }>
-        get_stealth_status?: () => Promise<{ supported?: boolean; enabled?: boolean }>
+        toggle_stealth?: (enabled?: boolean) => Promise<{ supported?: boolean; enabled?: boolean; reason?: string }>
+        get_stealth_status?: () => Promise<{ supported?: boolean; enabled?: boolean; reason?: string }>
       }
     }
   }
@@ -44,7 +45,7 @@ export default function App() {
   const [paletteTab, setPaletteTab] = useState<'models' | 'actions' | 'usage'>('models')
   const [models, setModels] = useState<ModelInfo[]>([])
   const [currentModel, setCurrentModel] = useState('')
-  const [actionsLog, setActionsLog] = useState<Array<{ id?: number; action?: string; target?: string; status?: string; created_at?: string }>>([])
+  const [actionsLog, setActionsLog] = useState<AuditActionEntry[]>([])
   const [appUsage, setAppUsage] = useState<Array<{ app?: string; seconds?: number }>>([])
   const [stealthEnabled, setStealthEnabled] = useState(false)
   const [constellationSources, setConstellationSources] = useState<ConstellationSource[]>([])
@@ -170,6 +171,39 @@ export default function App() {
             }
             return [...prev.slice(-3), entry]
           })
+        } else if (data.type === 'set_stealth') {
+          const target = Boolean(data.enabled)
+          const api = window.pywebview?.api
+          if (api?.toggle_stealth) {
+            void api
+              .toggle_stealth(target)
+              .then((res) => {
+                const applied = Boolean(res?.enabled)
+                setStealthEnabled(applied)
+                client.sendStealthResult({
+                  supported: Boolean(res?.supported),
+                  enabled: applied,
+                  reason: res?.reason,
+                })
+              })
+              .catch((err) => {
+                client.sendStealthResult({
+                  supported: false,
+                  enabled: false,
+                  reason: String(err ?? 'toggle_stealth error'),
+                })
+              })
+          } else {
+            client.sendStealthResult({
+              supported: false,
+              enabled: false,
+              reason: 'pywebview native API unavailable',
+            })
+          }
+        } else if (data.type === 'stealth_status') {
+          if (typeof data.enabled === 'boolean' && data.applied !== false) {
+            setStealthEnabled(Boolean(data.enabled))
+          }
         } else if (data.type === 'models') {
           if (Array.isArray(data.models)) setModels(data.models)
           if (typeof data.current === 'string') setCurrentModel(data.current)
@@ -317,14 +351,23 @@ export default function App() {
       const api = window.pywebview?.api
       if (api?.toggle_stealth) {
         const res = await api.toggle_stealth(next)
-        setStealthEnabled(Boolean(res?.enabled ?? next))
+        const applied = Boolean(res?.enabled)
+        setStealthEnabled(applied)
+        wsRef.current?.sendStealthResult({
+          supported: Boolean(res?.supported),
+          enabled: applied,
+          reason: res?.reason,
+        })
         return
       }
-    } catch {
-      // Fall back to WS signal if native wrapper unavailable
+    } catch (err) {
+      wsRef.current?.sendStealthResult({
+        supported: false,
+        enabled: false,
+        reason: String(err ?? 'toggle_stealth failed'),
+      })
     }
     wsRef.current?.sendToggleStealth(next)
-    setStealthEnabled(next)
   }
 
   const handleApprovalDecision = (
@@ -1179,22 +1222,51 @@ export default function App() {
                 {actionsLog.length === 0 ? (
                   <div style={{ fontSize: '11px', color: 'rgba(224,247,255,0.5)' }}>No audited tool actions yet.</div>
                 ) : (
-                  actionsLog.slice(0, 15).map((a, idx) => (
-                    <div
-                      key={a.id ?? idx}
-                      style={{
-                        padding: '5px 8px',
-                        borderRadius: '8px',
-                        background: '#0a182b',
-                        border: '1px solid rgba(63,211,255,0.12)',
-                        fontSize: '10px',
-                        color: '#d6f4ff',
-                      }}
-                    >
-                      <span style={{ color: '#3fffb0', fontWeight: 600 }}>{a.action}</span>
-                      {a.target ? ` · ${a.target.slice(0, 42)}` : ''}
-                    </div>
-                  ))
+                  actionsLog.slice(0, 15).map((a, idx) => {
+                    const toolName = a.tool || 'unknown'
+                    const tsLabel =
+                      typeof a.ts === 'number'
+                        ? new Date(a.ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+                        : ''
+                    const rawRes = String(a.result ?? '')
+                    let isErr = false
+                    if (rawRes.trim().startsWith('{')) {
+                      try {
+                        const parsed = JSON.parse(rawRes)
+                        if (parsed && typeof parsed === 'object' && parsed.success === false) isErr = true
+                      } catch {
+                        // keep non-JSON fallback check
+                      }
+                    } else if (/^(error|failed|blocked)\b/i.test(rawRes.trim())) {
+                      isErr = true
+                    }
+                    const argsPreview = String(a.args ?? '').trim()
+                    return (
+                      <div
+                        key={`${a.ts ?? idx}-${idx}`}
+                        style={{
+                          padding: '5px 8px',
+                          borderRadius: '8px',
+                          background: '#0a182b',
+                          border: `1px solid ${isErr ? 'rgba(255,95,95,0.28)' : 'rgba(63,211,255,0.12)'}`,
+                          fontSize: '10px',
+                          color: '#d6f4ff',
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                          <span style={{ color: isErr ? '#ff8b8b' : '#3fffb0', fontWeight: 600 }}>{toolName}</span>
+                          <span style={{ fontSize: '9px', color: 'rgba(224,247,255,0.55)' }}>
+                            {isErr ? 'FAIL' : 'OK'}{tsLabel ? ` · ${tsLabel}` : ''}
+                          </span>
+                        </div>
+                        {argsPreview && argsPreview !== '{}' && (
+                          <div style={{ fontSize: '9px', color: 'rgba(224,247,255,0.68)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', marginTop: '2px' }}>
+                            {argsPreview.slice(0, 56)}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })
                 )}
               </div>
             )}

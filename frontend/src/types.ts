@@ -100,6 +100,14 @@ export interface UiPointerTarget {
   duration_ms?: number
 }
 
+export interface AuditActionEntry {
+  ts?: number
+  channel?: string
+  tool?: string
+  args?: string
+  result?: string
+}
+
 export interface WsMessageCoreToUi {
   type:
     | 'state'
@@ -112,12 +120,16 @@ export interface WsMessageCoreToUi {
     | 'tool_event'
     | 'models'
     | 'model_changed'
+    | 'actions_log'
+    | 'app_usage'
     | 'approval_request'
     | 'approval_requests'
     | 'approval_updated'
     | 'context_constellation'
     | 'knowledge_graph'
     | 'ui_pointer'
+    | 'set_stealth'
+    | 'stealth_status'
   [key: string]: any
 }
 
@@ -139,5 +151,6 @@ export interface WsMessageUiToCore {
     | 'approval_decision'
     | 'get_knowledge_graph'
     | 'toggle_stealth'
+    | 'stealth_result'
   [key: string]: any
 }

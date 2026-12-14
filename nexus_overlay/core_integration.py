@@ -513,7 +513,7 @@ class OverlayIntegration:
                 "due_items": due_items,
             }
 
-        if action.startswith("toggle_stealth"):
+        if action.startswith("toggle_stealth") or action.startswith("set_stealth"):
             raw_flag = action.split(":", 1)[1].strip().lower() if ":" in action else "true"
             enabled = raw_flag in ("1", "true", "yes", "on")
             applied = False
@@ -523,7 +523,37 @@ class OverlayIntegration:
                 applied = bool(set_stealth_mode(enabled))
             except Exception:
                 applied = False
-            return {"type": "stealth_status", "enabled": enabled, "applied": applied}
+            broadcast = False
+            ws = getattr(self, "_ws_server", None)
+            if ws is not None and hasattr(ws, "send_stealth_command"):
+                try:
+                    broadcast = bool(ws.send_stealth_command(enabled))
+                except Exception:
+                    broadcast = False
+            return {
+                "type": "stealth_status",
+                "enabled": enabled,
+                "applied": applied,
+                "broadcast": broadcast,
+            }
+
+        if action.startswith("stealth_result:"):
+            raw_json = action[len("stealth_result:") :].strip()
+            try:
+                parsed = json.loads(raw_json) if raw_json else {}
+            except Exception:
+                parsed = {}
+            supported = bool(parsed.get("supported", False))
+            enabled = bool(parsed.get("enabled", False))
+            reason = parsed.get("reason")
+            self._stealth_status = {"supported": supported, "enabled": enabled, "reason": reason}
+            return {
+                "type": "stealth_status",
+                "supported": supported,
+                "enabled": enabled,
+                "applied": bool(supported and enabled) if enabled else bool(supported),
+                "reason": reason,
+            }
 
     async def _handle_mic_toggle(self, action: str) -> None:
         """Handle mic toggle/start/stop from overlay UI."""

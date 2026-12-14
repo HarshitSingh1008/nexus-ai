@@ -186,7 +186,9 @@ def test_stealth_mode_helper_and_ws_toggle(monkeypatch):
     ws.set_control_callback(integ._handle_control)
 
     asyncio.run(ws._handle_incoming_message(None, json.dumps({"type": "toggle_stealth", "enabled": False})))
-    assert sent[-1] == {"type": "stealth_status", "enabled": False, "applied": True}
+    assert sent[-1]["type"] == "stealth_status"
+    assert sent[-1]["enabled"] is False
+    assert sent[-1]["applied"] is True
 
 
 def test_approval_store_update_payload_returns_bool_and_persists(tmp_path):

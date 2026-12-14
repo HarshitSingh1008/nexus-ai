@@ -33,6 +33,8 @@ OpenUltron/
 nus-desktop/
 nus-companion/
 nexus-ai.md
+nexus-ai-part*.md
+part*_test_output.txt
 
 # ── Editors / OS ──────────────────────────────────────────────────────────
 .idea/

@@ -22,16 +22,16 @@ from concurrent.futures import ThreadPoolExecutor
 
 from nexus_config.settings import get_settings
 from nexus_brain.agent_state import DAGNode
+from nexus_tools.registry import SHARED_UI_LOCK
 
 logger = logging.getLogger("nexus.task_planner")
 
 
 # ─── UI Automation Lock ───────────────────────────────────────────────────────
 
-# Global lock: ALL GUI operations must acquire this before executing.
-# This serializes mouse/keyboard/screenshot operations because PyAutoGUI
-# operates on global system state.
-UI_AUTOMATION_LOCK: asyncio.Lock = asyncio.Lock()
+# Global shared lock across TaskPlanner, ToolRegistry, and WS server threads:
+# ALL GUI operations must acquire this before executing.
+UI_AUTOMATION_LOCK = SHARED_UI_LOCK
 
 # Thread pool for CPU-bound tool calls (not I/O-bound)
 _CPU_WORKER_POOL: Optional[ThreadPoolExecutor] = None
