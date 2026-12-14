@@ -5,7 +5,9 @@ Serves the Vite-built frontend or connects to dev server.
 
 import argparse
 import ctypes
+import hashlib
 import logging
+import shutil
 import sys
 from pathlib import Path
 from typing import Optional, Tuple
@@ -199,6 +201,57 @@ class _WindowApi:
         }
 
 
+def _compute_dist_stamp(dist: Path) -> str:
+    """Compute a compact signature of built frontend assets to detect UI updates."""
+    h = hashlib.sha256()
+    if dist.exists():
+        files = sorted(p for p in dist.rglob("*") if p.is_file())
+        for p in files[:64]:
+            try:
+                st = p.stat()
+                rel = str(p.relative_to(dist)).replace("\\", "/")
+                h.update(f"{rel}:{st.st_size}:{st.st_mtime_ns};".encode("utf-8"))
+            except OSError:
+                continue
+    return h.hexdigest()[:16]
+
+
+def _bust_stale_webview_cache(dist: Path, storage_dir: Path) -> bool:
+    """Clear stale WebView2 cache automatically whenever frontend/dist changes."""
+    stamp_file = storage_dir / ".dist_stamp"
+    current = _compute_dist_stamp(dist)
+    prev = ""
+    try:
+        if stamp_file.exists():
+            prev = stamp_file.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        prev = ""
+    if prev == current:
+        return False
+
+    cache_subdirs = (
+        storage_dir / "EBWebView" / "Default" / "Cache",
+        storage_dir / "EBWebView" / "Default" / "Code Cache",
+        storage_dir / "EBWebView" / "Default" / "Service Worker",
+        storage_dir / "EBWebView" / "Default" / "GPUCache",
+    )
+    for sub in cache_subdirs:
+        if sub.exists():
+            shutil.rmtree(sub, ignore_errors=True)
+    # Also remove top-level stale cache entries while keeping Preferences/Cookies intact if valid
+    for entry in storage_dir.iterdir():
+        if entry.name == ".dist_stamp":
+            continue
+        if entry.is_dir() and "cache" in entry.name.lower():
+            shutil.rmtree(entry, ignore_errors=True)
+    try:
+        stamp_file.write_text(current, encoding="utf-8")
+    except OSError:
+        pass
+    logger.info("Cleared stale WebView2 cache for updated frontend/dist (%s)", current)
+    return True
+
+
 def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = None) -> int:
     if webview is None:
         raise RuntimeError("pywebview is required")
@@ -290,6 +343,7 @@ def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = 
 
     storage_dir = Path.home() / ".nexus_ai" / "overlay_storage"
     storage_dir.mkdir(parents=True, exist_ok=True)
+    _bust_stale_webview_cache(dist, storage_dir)
 
     webview.start(
         debug=debug,

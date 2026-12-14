@@ -335,3 +335,130 @@ class TestQuietMicCalibrationAndAutoGain:
         # Edge TTS should only be attempted once before circuit-breaker opens
         assert edge_calls == ["First sentence."]
         assert sapi_calls == ["First sentence.", "Second sentence."]
+
+    def test_mic_toggle_routes_to_capture_once_and_pauses_keyless_wake_word(self, monkeypatch):
+        import asyncio
+        from types import SimpleNamespace
+        from nexus_overlay.core_integration import OverlayIntegration
+
+        integ = OverlayIntegration.__new__(OverlayIntegration)
+        integ._tts_engine = None
+        integ._mic_toggling = False
+        integ._audio_tap = SimpleNamespace(push_mic_frame=lambda _f: None)
+        states = []
+        messages = []
+        integ.set_state = lambda s: states.append(s)
+        integ._ws_server = SimpleNamespace(
+            send_message=lambda role, txt, **kw: messages.append((role, txt))
+        )
+        integ._run_coro_threadsafe = lambda coro: coro.close() if hasattr(coro, "close") else None
+
+        wake_calls = []
+
+        class FakeKeylessWakeDaemon:
+            _keyless_mode = True
+
+            def is_listening(self):
+                return True
+
+            def trigger_manual(self):
+                wake_calls.append("trigger_manual")
+                raise AssertionError("trigger_manual must not hijack mic_toggle")
+
+            def pause(self):
+                wake_calls.append("pause")
+
+            def resume(self):
+                wake_calls.append("resume")
+
+        integ._wake_word_daemon = FakeKeylessWakeDaemon()
+
+        captured_callbacks = []
+
+        class FakeCapture:
+            last_error = None
+
+            def is_capturing(self):
+                return False
+
+            def ensure_started(self):
+                return True
+
+            def capture_once(self, callback, **kwargs):
+                captured_callbacks.append(callback)
+                return True
+
+        monkeypatch.setattr("nexus_audio.capture.get_audio_capture", lambda: FakeCapture())
+
+        asyncio.run(integ._handle_mic_toggle("mic_toggle"))
+        assert len(captured_callbacks) == 1
+        assert wake_calls == ["pause"]
+        assert "listening" in states
+
+        # Completing transcript resumes wake-word daemon
+        captured_callbacks[0]("")
+        assert wake_calls == ["pause", "resume"]
+
+    def test_keyless_wake_word_uses_shared_capture_not_sd_rec_and_yields_when_capturing(self, monkeypatch):
+        import struct
+        from types import SimpleNamespace
+        import sounddevice as sd
+        from nexus_audio.wake_word import WakeWordDaemon
+
+        # Guard: sounddevice.rec must never be called
+        monkeypatch.setattr(
+            sd,
+            "rec",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("sounddevice.rec must not be called")),
+        )
+
+        daemon = WakeWordDaemon.__new__(WakeWordDaemon)
+        daemon._settings = SimpleNamespace(WHISPER_MODEL_SIZE="tiny.en", WAKE_WORDS=["nexus"])
+        daemon._running = True
+        daemon._paused = False
+        daemon._state_lock = __import__("threading").Lock()
+        daemon._state = __import__("nexus_audio.wake_word", fromlist=["WakeWordState"]).WakeWordState.IDLE
+        daemon._callback = None
+        events = []
+        daemon._emit_event = lambda ev: events.append(ev)
+
+        # Quiet 0.0033 RMS PCM16 frame (480 samples)
+        vals = [108 if (i % 16) < 8 else -108 for i in range(480)]
+        quiet_frame = struct.pack("<" + "h" * 480, *vals)
+
+        cap_state = {"capturing": True, "calls": 0}
+
+        class FakeSharedCapture:
+            def ensure_started(self):
+                return True
+
+            def is_capturing(self):
+                cap_state["calls"] += 1
+                # Yield for first 2 checks while push-to-talk is active, then allow wake-word reads
+                if cap_state["calls"] <= 2:
+                    return True
+                return False
+
+            def get_frame(self, timeout=0.1):
+                return quiet_frame
+
+        class FakeWhisperModel:
+            def __init__(self, *a, **k):
+                pass
+
+            def transcribe(self, audio_f32, **k):
+                # Stop daemon after first transcription
+                daemon._running = False
+                return ([SimpleNamespace(text="hey nexus")], None)
+
+        class FakeTTS:
+            def is_speaking(self):
+                return False
+
+        monkeypatch.setattr("nexus_audio.capture.get_audio_capture", lambda: FakeSharedCapture())
+        monkeypatch.setattr("nexus_audio.tts_engine.get_tts_engine", lambda: FakeTTS())
+        monkeypatch.setattr("faster_whisper.WhisperModel", FakeWhisperModel)
+
+        daemon._keyless_detection_loop()
+        assert cap_state["calls"] >= 3
+        assert any(ev.type == "wake" and "nexus" in ev.text.lower() for ev in events)

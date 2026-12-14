@@ -14,6 +14,7 @@ by the ring overlay.
 """
 
 import asyncio
+from concurrent.futures import Future, ThreadPoolExecutor
 import logging
 import os
 import queue
@@ -22,7 +23,7 @@ import tempfile
 import threading
 import time
 from enum import Enum
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 from functools import lru_cache
 
 from nexus_config.settings import get_settings, APP_ROOT
@@ -186,8 +187,11 @@ class TTSEngine(ServiceBase):
         self._current_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
-        self._speech_queue: "queue.Queue[tuple[int, str, VoiceProfile]]" = queue.Queue()
+        self._speech_queue: "queue.Queue[Tuple[int, Optional[str], Optional[VoiceProfile], Optional[Future]]]" = queue.Queue()
         self._generation_id: int = 0
+        self._active_stream_gen: Optional[int] = None
+        self._presynth_pool: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="nexus-tts-pre")
+        self._current_presynth_future: Optional[Future] = None
         self._active_sapi_proc: Optional[Any] = None
         self._speaking_active: bool = False
         self._last_backend: str = "edge_tts"
@@ -357,10 +361,13 @@ class TTSEngine(ServiceBase):
         with self._lock:
             self._generation_id += 1
             gen_id = self._generation_id
+            self._active_stream_gen = None
             self._stop_event.clear()
             self._speaking_active = True
             for sent in sentences:
-                self._speech_queue.put((gen_id, sent, profile))
+                pre_fut = self._maybe_presynthesize(sent, profile)
+                self._speech_queue.put((gen_id, sent, profile, pre_fut))
+            self._speech_queue.put((gen_id, None, profile, None))  # end sentinel
 
         thread = threading.Thread(
             target=self._run_sentence_worker,
@@ -376,33 +383,117 @@ class TTSEngine(ServiceBase):
 
         return True
 
+    def _maybe_presynthesize(self, text: str, profile: VoiceProfile) -> Optional[Future]:
+        """Pre-synthesize MP3 in background while previous sentence plays (when Edge TTS is enabled)."""
+        if time.monotonic() < self._edge_disabled_until or not text:
+            return None
+        try:
+            return self._presynth_pool.submit(self._synthesize_edge_file, text, profile)
+        except Exception:
+            return None
+
+    def begin_sentence_stream(self, profile: Optional[VoiceProfile] = None) -> int:
+        """
+        Start a live sentence-streaming TTS session. Sentences enqueued via
+        `enqueue_sentence()` begin playing immediately while subsequent sentences synthesize.
+        Returns the stream generation ID, or 0 if TTS is disabled.
+        """
+        if not self._settings.ENABLE_TTS:
+            return 0
+        prof = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
+        self._stop_current()
+        with self._lock:
+            self._generation_id += 1
+            gen_id = self._generation_id
+            self._active_stream_gen = gen_id
+            self._stop_event.clear()
+            self._speaking_active = True
+
+        thread = threading.Thread(
+            target=self._run_sentence_worker,
+            args=(gen_id, True),
+            daemon=True,
+            name="nexus-tts-stream-playback",
+        )
+        thread.start()
+        self._current_thread = thread
+        logger.debug("Started streaming TTS session gen=%d (%s)", gen_id, prof.name)
+        return gen_id
+
+    def enqueue_sentence(
+        self,
+        text: str,
+        *,
+        gen_id: Optional[int] = None,
+        profile: Optional[VoiceProfile] = None,
+    ) -> bool:
+        """Queue a single spoken sentence immediately onto the active stream worker."""
+        if not self._settings.ENABLE_TTS:
+            return False
+        cleaned = clean_text_for_speech(text)
+        if not cleaned:
+            return False
+        prof = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
+        with self._lock:
+            target_gen = gen_id if gen_id is not None else (self._active_stream_gen or 0)
+            if target_gen <= 0 or target_gen != self._generation_id or self._stop_event.is_set():
+                return False
+            self._speaking_active = True
+            pre_fut = self._maybe_presynthesize(cleaned, prof)
+            self._speech_queue.put((target_gen, cleaned, prof, pre_fut))
+        return True
+
+    def end_sentence_stream(self, gen_id: Optional[int] = None, *, wait: bool = False) -> None:
+        """Signal that no more sentences will be enqueued for *gen_id*."""
+        with self._lock:
+            target_gen = gen_id if gen_id is not None else self._active_stream_gen
+            if target_gen and target_gen == self._generation_id:
+                self._speech_queue.put((target_gen, None, None, None))
+                if self._active_stream_gen == target_gen:
+                    self._active_stream_gen = None
+        if wait and self._current_thread is not None:
+            self._current_thread.join()
+
+    async def speak_sentence_stream(
+        self,
+        token_stream,
+        profile: Optional[VoiceProfile] = None,
+    ) -> str:
+        """
+        Stream LLM tokens, extract completed sentences incrementally (preserving abbreviations/decimals),
+        and enqueue each sentence immediately so Sentence 1 speaks while Sentence 2+ generate.
+        """
+        from nexus_audio.audio_processor import extract_ready_sentences
+
+        prof = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
+        gen_id = self.begin_sentence_stream(profile=prof)
+        buf = ""
+        full_chunks: List[str] = []
+        async for chunk in token_stream:
+            if not chunk:
+                continue
+            buf += chunk
+            full_chunks.append(chunk)
+            ready, buf = extract_ready_sentences(buf, min_chunk_chars=8, flush_all=False)
+            for sent in ready:
+                if gen_id:
+                    self.enqueue_sentence(sent, gen_id=gen_id, profile=prof)
+        if buf.strip():
+            tail_sents, _ = extract_ready_sentences(buf, min_chunk_chars=1, flush_all=True)
+            for sent in tail_sents:
+                if gen_id:
+                    self.enqueue_sentence(sent, gen_id=gen_id, profile=prof)
+        if gen_id:
+            self.end_sentence_stream(gen_id=gen_id, wait=False)
+        return "".join(full_chunks)
+
     async def say_stream(
         self,
         token_stream,
         profile: Optional[VoiceProfile] = None,
     ) -> str:
         """Stream LLM tokens sentence-by-sentence into TTS for minimal TTFA."""
-        profile = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
-        buf: List[str] = []
-        full_chunks: List[str] = []
-        async for chunk in token_stream:
-            if not chunk:
-                continue
-            buf.append(chunk)
-            full_chunks.append(chunk)
-            joined = "".join(buf)
-            if any(p in joined for p in (". ", "? ", "! ", "\n")):
-                from nexus_audio.audio_processor import split_sentences
-
-                parts = split_sentences(joined)
-                if len(parts) > 1:
-                    for complete in parts[:-1]:
-                        await self.say(complete, profile=profile, wait=True)
-                    buf = [parts[-1]]
-        tail = "".join(buf).strip()
-        if tail:
-            await self.say(tail, profile=profile, wait=True)
-        return "".join(full_chunks)
+        return await self.speak_sentence_stream(token_stream, profile=profile)
 
     def synthesize_to_bytes(
         self,
@@ -418,8 +509,7 @@ class TTSEngine(ServiceBase):
         prof = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
         temp_path = None
         if time.monotonic() < self._edge_disabled_until:
-            self._speak_sapi_offline(text)
-            return
+            return b"", "reply.mp3"
 
         try:
             temp_path = self._synthesize_edge_file(cleaned, prof)
@@ -430,16 +520,27 @@ class TTSEngine(ServiceBase):
             if temp_path:
                 self._cleanup_file(temp_path)
 
-    def _run_sentence_worker(self, gen_id: int) -> None:
+    def _run_sentence_worker(self, gen_id: int, blocking_wait: bool = False) -> None:
         try:
             while not self._stop_event.is_set() and gen_id == self._generation_id:
                 try:
-                    item_gen, sentence, prof = self._speech_queue.get_nowait()
+                    item = self._speech_queue.get(timeout=0.05 if blocking_wait else 0.0)
                 except queue.Empty:
+                    if blocking_wait:
+                        continue
                     break
+                item_gen, sentence, prof, pre_fut = item
                 if item_gen != self._generation_id or self._stop_event.is_set():
+                    if pre_fut is not None:
+                        pre_fut.cancel()
                     break
-                self._synthesize_and_play(sentence, prof, gen_id=gen_id)
+                if sentence is None:
+                    break
+                self._current_presynth_future = pre_fut
+                try:
+                    self._synthesize_and_play(sentence, prof, gen_id=gen_id)
+                finally:
+                    self._current_presynth_future = None
         finally:
             if gen_id == self._generation_id:
                 self._speaking_active = False
@@ -480,20 +581,34 @@ class TTSEngine(ServiceBase):
         )
 
     def _synthesize_and_play(
-        self, text: str, profile: VoiceProfile, *, gen_id: Optional[int] = None
+        self,
+        text: str,
+        profile: Optional[VoiceProfile],
+        *,
+        gen_id: Optional[int] = None,
     ) -> None:
         """Synthesize sentence via Edge TTS, with automatic offline SAPI5 fallback."""
+        pre_synth_future = getattr(self, "_current_presynth_future", None)
+        self._current_presynth_future = None
         if self._aborted(gen_id):
+            if pre_synth_future is not None:
+                pre_synth_future.cancel()
             return
 
+        prof = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
         temp_path = None
         if time.monotonic() < self._edge_disabled_until:
+            if pre_synth_future is not None:
+                pre_synth_future.cancel()
             self._speak_sapi_offline(text)
             return
 
         try:
-            style = VOICE_STYLES.get(profile, {})
-            temp_path = self._synthesize_edge_file(text, profile)
+            style = VOICE_STYLES.get(prof, {})
+            if pre_synth_future is not None:
+                temp_path = pre_synth_future.result()
+            else:
+                temp_path = self._synthesize_edge_file(text, prof)
             self._last_backend = "edge_tts"
 
             if self._aborted(gen_id):
@@ -742,9 +857,12 @@ class TTSEngine(ServiceBase):
         self._speaking_active = False
         with self._lock:
             self._generation_id += 1
+            self._active_stream_gen = None
             while not self._speech_queue.empty():
                 try:
-                    self._speech_queue.get_nowait()
+                    item = self._speech_queue.get_nowait()
+                    if isinstance(item, tuple) and len(item) >= 4 and item[3] is not None:
+                        item[3].cancel()
                 except queue.Empty:
                     break
         if self._active_sapi_proc is not None:

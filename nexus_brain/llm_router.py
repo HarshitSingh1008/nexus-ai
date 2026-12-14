@@ -726,7 +726,14 @@ class LLMRouter(TestableSingleton):
         )
         logger.debug("Handoff[llm_router.generate] role=%s msgs=%d user_chars=%d", role, len(messages), len(last_user))
         resolved_role = self.resolve_lane(role, query=last_user)
-        temp = temperature if temperature is not None else self._settings.LLM_TEMPERATURE
+        if temperature is not None:
+            temp = temperature
+        elif resolved_role in ("voice", "chat"):
+            from nexus_brain.persona import get_conversational_temperature
+
+            temp = get_conversational_temperature()
+        else:
+            temp = min(0.1, float(self._settings.LLM_TEMPERATURE))
         if max_tokens is not None:
             max_tok = max_tokens
         else:
@@ -932,7 +939,14 @@ class LLMRouter(TestableSingleton):
         )
         logger.debug("Handoff[llm_router.stream] role=%s msgs=%d user_chars=%d", role, len(messages), len(last_user))
         resolved_role = self.resolve_lane(role, query=last_user)
-        temp = temperature if temperature is not None else self._settings.LLM_TEMPERATURE
+        if temperature is not None:
+            temp = temperature
+        elif resolved_role in ("voice", "chat"):
+            from nexus_brain.persona import get_conversational_temperature
+
+            temp = get_conversational_temperature()
+        else:
+            temp = min(0.1, float(self._settings.LLM_TEMPERATURE))
         max_tok = max_tokens if max_tokens is not None else self._settings.LLM_MAX_TOKENS
 
         model_order = await asyncio.to_thread(self._get_model_order, resolved_role)

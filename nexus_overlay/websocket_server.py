@@ -223,6 +223,31 @@ class OverlayWebSocketServer:
             ).to_json()
         )
 
+    def send_subtitle_delta(self, text: str, *, reset: bool = False) -> None:
+        """Stream incremental spoken subtitle delta to the overlay (never raw tool leaks)."""
+        chunk = str(text or "")
+        if not chunk and not reset:
+            return
+        try:
+            from nexus_brain.orchestrator import contains_tool_leak
+            from nexus_tools.security_guard import redact_secrets
+
+            if contains_tool_leak(chunk):
+                return
+            chunk = redact_secrets(chunk)
+        except Exception:
+            pass
+        self._enqueue(
+            json.dumps(
+                {
+                    "type": "subtitle_delta",
+                    "text": chunk,
+                    "reset": bool(reset),
+                    "timestamp": time.time(),
+                }
+            )
+        )
+
     def send_approval_request(self, action: Dict[str, Any]) -> None:
         """Emit an interactive approval card request over the WebSocket bridge."""
         if not action:

@@ -113,6 +113,7 @@ export interface WsMessageCoreToUi {
     | 'state'
     | 'audio'
     | 'message'
+    | 'subtitle_delta'
     | 'config'
     | 'pong'
     | 'response'

@@ -8,8 +8,9 @@ Optimized for CPU-only operation on low-power hardware.
 
 import logging
 import math
+import re
 import struct
-from typing import Tuple, List
+from typing import Tuple, List, Optional
 
 logger = logging.getLogger("nexus.audio.processor")
 
@@ -238,28 +239,107 @@ def trim_silence(audio_data: bytes, threshold: float = SILENCE_THRESHOLD) -> byt
     return trimmed
 
 
-_SENTENCE_SPLIT_RE = __import__("re").compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])|\n+")
+_TITLE_ABBREV_PATTERN = (
+    r"(?:^|\s)(?:dr|mr|mrs|ms|prof|sr|jr|st|vs|eg|e\.g|ie|i\.e|u\.s|no|fig|approx)\.$"
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[\"'(A-Z0-9])|\n+")
+_TITLE_ABBREV_TAIL_RE = re.compile(_TITLE_ABBREV_PATTERN, re.I)
+_FLEX_ABBREV_TAIL_RE = re.compile(r"(?:^|\s)(?:a\.m|p\.m|etc)\.$", re.I)
+
+
+def extract_ready_sentences(
+    buffer: str,
+    *,
+    min_chunk_chars: int = 8,
+    flush_all: bool = False,
+) -> Tuple[List[str], str]:
+    """
+    Extract complete spoken sentences from a streaming buffer without splitting
+    abbreviations ('Dr.', 'e.g.') or decimals ('3.5'), returning `(ready, remainder)`.
+    """
+    if not buffer:
+        return [], ""
+
+    raw = buffer.replace("\r\n", "\n").replace("\r", "\n")
+    ready: List[str] = []
+    start = 0
+    n = len(raw)
+
+    i = 0
+    while i < n:
+        ch = raw[i]
+        boundary_end: Optional[int] = None
+
+        if ch == "\n":
+            j = i
+            while j < n and raw[j] == "\n":
+                j += 1
+            boundary_end = i
+            next_start = j
+        elif ch in ".!?":
+            next_ch = raw[i + 1] if i + 1 < n else ""
+            prev_ch = raw[i - 1] if i > 0 else ""
+            # Decimal mid-number like 3.5 -> skip
+            if ch == "." and prev_ch.isdigit() and next_ch.isdigit():
+                i += 1
+                continue
+            # Ellipsis '...' -> advance to end of dots
+            if ch == "." and next_ch == ".":
+                i += 1
+                continue
+            # Must be followed by whitespace (or end of buffer if flush_all) to split
+            if next_ch and next_ch in " \t\n":
+                next_start = i + 1
+                while next_start < n and raw[next_start] in " \t":
+                    next_start += 1
+                following_ch = raw[next_start] if next_start < n else ""
+                candidate = raw[start : i + 1].strip()
+                # Guard titles ('Dr. Smith'), flexible abbreviations before lowercase ('10 a.m. meeting'), and decimals ('3. ')
+                is_flex_mid = bool(following_ch and following_ch.islower() and _FLEX_ABBREV_TAIL_RE.search(candidate))
+                if ch == "." and (
+                    _TITLE_ABBREV_TAIL_RE.search(candidate)
+                    or is_flex_mid
+                    or (prev_ch.isdigit() and following_ch.isdigit())
+                ):
+                    i += 1
+                    continue
+                boundary_end = i + 1
+            elif flush_all and i == n - 1:
+                boundary_end = n
+                next_start = n
+
+        if boundary_end is not None:
+            piece = " ".join(raw[start:boundary_end].split())
+            if piece:
+                if ready and len(ready[-1]) < min_chunk_chars:
+                    ready[-1] = f"{ready[-1]} {piece}"
+                else:
+                    ready.append(piece)
+            start = next_start
+            i = start
+            continue
+        i += 1
+
+    remainder = raw[start:]
+    if flush_all:
+        tail = " ".join(remainder.split())
+        if tail:
+            if ready and len(ready[-1]) < min_chunk_chars:
+                ready[-1] = f"{ready[-1]} {tail}"
+            else:
+                ready.append(tail)
+        return ready, ""
+
+    return ready, remainder
 
 
 def split_sentences(text: str, min_chunk_chars: int = 12) -> List[str]:
     """
     Split text into spoken sentences for low-latency streaming TTS, preserving
-    short fragments by merging them with adjacent sentences.
+    abbreviations ('Dr.', '3.5') and short fragments by merging them with adjacent sentences.
     """
-    cleaned = " ".join((text or "").replace("\r", "\n").split())
-    if not cleaned:
-        return []
-    raw_parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(text.strip()) if p.strip()]
-    if not raw_parts:
-        return [cleaned]
-    merged: List[str] = []
-    for part in raw_parts:
-        compact = " ".join(part.split())
-        if merged and len(merged[-1]) < min_chunk_chars:
-            merged[-1] = f"{merged[-1]} {compact}"
-        else:
-            merged.append(compact)
-    return merged
+    ready, _ = extract_ready_sentences(text or "", min_chunk_chars=min_chunk_chars, flush_all=True)
+    return ready
 
 
 def detect_barge_in_frame(

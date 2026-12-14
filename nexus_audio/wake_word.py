@@ -143,6 +143,7 @@ class WakeWordDaemon(ServiceBase):
         # Result event
         self._wake_detected_event = threading.Event()
         self._keyless_mode = False
+        self._paused = False
         
         if not self._settings.ENABLE_WAKE_WORD:
             self._state = WakeWordState.DISABLED
@@ -214,11 +215,17 @@ class WakeWordDaemon(ServiceBase):
         logger.info("Wake word daemon started (words: %s)", self._settings.WAKE_WORDS)
 
     def _keyless_detection_loop(self) -> None:
-        """Keyless faster-whisper background wake-word loop (requires no Porcupine API key)."""
+        """
+        Keyless faster-whisper background wake-word loop (requires no Porcupine API key).
+        Reads exclusively from the shared AudioCapture stream (never opens a competing
+        sounddevice.rec() stream) and yields whenever push-to-talk or TTS is active.
+        """
         try:
             import numpy as np
-            import sounddevice as sd
             from faster_whisper import WhisperModel
+            from nexus_audio.audio_processor import SILENCE_THRESHOLD, calculate_rms, normalize_audio
+            from nexus_audio.capture import get_audio_capture
+            from nexus_audio.tts_engine import get_tts_engine
         except Exception as e:
             logger.info("Keyless wake-word dependencies/audio unavailable (%s); idling cleanly.", e)
             return
@@ -234,18 +241,53 @@ class WakeWordDaemon(ServiceBase):
             logger.info("Keyless wake-word Whisper load skipped: %s", e)
             return
 
+        capture = get_audio_capture()
+        tts = get_tts_engine()
         wake_words = [w.lower() for w in (self._settings.WAKE_WORDS or ["nexus", "hey nexus", "ultron"])]
+        target_bytes = int(2.2 * 16000) * 2  # ~2.2s PCM16 mono @ 16kHz
+        pcm_chunks: List[bytes] = []
+        buffered_bytes = 0
+
         self._set_state(WakeWordState.IDLE)
         while self._running:
             try:
-                audio = sd.rec(int(2.2 * 16000), samplerate=16000, channels=1, dtype="float32")
-                sd.wait()
-                rms = float(np.sqrt(np.mean(audio ** 2)))
-                if rms < 0.015:
+                if self._paused or capture.is_capturing() or tts.is_speaking():
+                    pcm_chunks.clear()
+                    buffered_bytes = 0
+                    time.sleep(0.05)
                     continue
-                segments, _ = model.transcribe(audio.flatten(), beam_size=1, language="en")
+
+                if not capture.ensure_started():
+                    time.sleep(0.5)
+                    continue
+
+                frame = capture.get_frame(timeout=0.1)
+                if not frame:
+                    continue
+
+                pcm_chunks.append(frame)
+                buffered_bytes += len(frame)
+                if buffered_bytes < target_bytes:
+                    continue
+
+                pcm_data = b"".join(pcm_chunks)
+                pcm_chunks.clear()
+                buffered_bytes = 0
+
+                if self._paused or capture.is_capturing() or tts.is_speaking():
+                    continue
+
+                rms = calculate_rms(pcm_data, sample_width=2)
+                if rms < SILENCE_THRESHOLD:
+                    continue
+
+                boosted = normalize_audio(pcm_data, target_rms=0.15, max_gain=20.0)
+                audio_f32 = np.frombuffer(boosted, dtype=np.int16).astype(np.float32) / 32768.0
+                segments, _ = model.transcribe(audio_f32, beam_size=1, language="en")
                 text = normalize_wake_transcript(" ".join(s.text for s in segments))
                 if is_whisper_hallucination(text):
+                    continue
+                if self._paused or capture.is_capturing():
                     continue
                 lower = text.lower()
                 if any(w in lower for w in wake_words):
@@ -253,7 +295,9 @@ class WakeWordDaemon(ServiceBase):
                     self._emit_event(WakeWordEvent(type="transcription", text=text, state=WakeWordState.IDLE))
             except Exception as loop_err:
                 logger.debug("Keyless wake loop paused: %s", loop_err)
-                time.sleep(1.0)
+                pcm_chunks.clear()
+                buffered_bytes = 0
+                time.sleep(0.5)
     
     async def _stop(self) -> None:
         """Stop wake word daemon."""
@@ -325,16 +369,25 @@ class WakeWordDaemon(ServiceBase):
         except Exception:
             pass
     
+    def pause(self) -> None:
+        """Pause wake-word detection while push-to-talk capture owns the mic."""
+        self._paused = True
+
+    def resume(self) -> None:
+        """Resume wake-word detection after push-to-talk capture completes."""
+        self._paused = False
+
     def trigger_manual(self) -> None:
         """
-        Manually trigger voice input (hotkey fallback).
-        
-        Called when the user presses Ctrl+Shift+N or clicks the mic button.
-        This bypasses wake word detection and starts recording immediately.
+        Manually trigger voice input (Porcupine hotkey fallback).
+        Safe no-op in keyless mode (push-to-talk uses AudioCapture.capture_once()).
         """
         if self._state == WakeWordState.DISABLED:
             return
-        
+        if self._keyless_mode or self._recorder is None:
+            logger.debug("Ignoring trigger_manual in keyless mode; use AudioCapture.capture_once()")
+            return
+
         logger.info("Manual wake triggered (hotkey)")
         self._start_recording()
     

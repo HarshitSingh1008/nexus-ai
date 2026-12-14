@@ -115,7 +115,7 @@ def system_monitor(
         metric: Options:
                 "summary" - Quick overview of key metrics (default)
                 "all" - CPU, RAM, disk, network metrics
-                "cpu" | "ram" | "disk" | "network" | "temperature"
+                "cpu" | "ram" | "disk" | "network" | "temperature" | "battery"
                 "app_usage" - Per-app usage minutes on Windows (privacy-safe, no titles)
                 "startup_apps" - Apps starting automatically with Windows
                 "temp_files" - Count and MB of temp files older than 24h
@@ -250,6 +250,22 @@ def system_monitor(
                 temps = {"error": "Temperature sensors not available on this system"}
             result["temperature"] = temps
         
+        if metric_norm in ("all", "battery"):
+            bat_info: Dict[str, Any] = {"available": False, "percent": None, "power_plugged": None}
+            try:
+                bat = psutil.sensors_battery()
+                if bat is not None:
+                    secs = getattr(bat, "secsleft", None)
+                    bat_info = {
+                        "available": True,
+                        "percent": round(float(bat.percent), 1),
+                        "power_plugged": bool(bat.power_plugged) if bat.power_plugged is not None else None,
+                        "secsleft_minutes": round(secs / 60) if isinstance(secs, (int, float)) and secs > 0 else None,
+                    }
+            except Exception:
+                pass
+            result["battery"] = bat_info
+
         if metric == "summary":
             # Only return key metrics
             result = {

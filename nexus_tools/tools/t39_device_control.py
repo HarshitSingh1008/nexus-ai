@@ -30,6 +30,7 @@ _MEDIA_VKS = {
     "previous": 0xB1,
     "stop": 0xB2,
     "mute": 0xAD,
+    "unmute": 0xAD,
     "volume_down": 0xAE,
     "volume_up": 0xAF,
 }
@@ -149,7 +150,7 @@ def device_control(
     Args:
         action: "media", "brightness", "lock_pc", "app_usage", "startup_apps",
                 "set_startup_app", "clean_temp_files", or "find_user_files".
-        media_action: For action="media": play_pause, next, previous, stop, mute, volume_up, volume_down, set_volume.
+        media_action: For action="media": play_pause, next, previous, stop, mute, unmute, volume_up, volume_down, set_volume.
         level: Volume or brightness level 0-100.
         name: App name (for set_startup_app) or filename keywords (for find_user_files).
         kind: File extension filter (e.g. "pdf", "docx") for find_user_files.

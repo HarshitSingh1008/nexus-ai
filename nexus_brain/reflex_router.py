@@ -28,20 +28,34 @@ _VERBS_CLAUSE = (
     r"(?:open|launch|start|search|google|look up|type|write|create|make|close|switch|"
     r"snap|move|take|go to|play|pause|mute|turn|add|remember|remind|what|help|show|"
     r"teach|walk me|guide me|explain|maximize|minimize|keep me off|block|let me back|"
-    r"lower|raise)"
+    r"lower|raise|dim|brighten|lock|set|unmute|check|skip)"
 )
 _CLAUSE_SPLIT_RE = re.compile(
     rf"\s*(?:[,.;!?]+\s+(?={_VERBS_CLAUSE}\b)|(?:,?\s*\band then\b|,?\s*\bthen\b|,?\s*\band\b)\s+(?={_VERBS_CLAUSE}\b))",
     re.I,
 )
 
+_COURTESY_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|hi|ok|okay|yo|please|pls|nexus|jarvis|can you|could you|would you|tell me|check)\s+)+",
+    re.I,
+)
+_COURTESY_SUFFIX_RE = re.compile(r"[\s,!?.]+(?:please|now|right now|for me)[\s,!?.]*$", re.I)
+
 QUICK_COMMANDS: Tuple[str, ...] = (
     "pause",
     "play",
     "next song",
+    "previous track",
     "turn the volume up",
     "turn the volume down",
     "mute",
+    "unmute",
+    "dim screen",
+    "lock my pc",
+    "what time is it",
+    "what's today's date",
+    "battery level",
+    "cpu usage",
     "take a screenshot",
     "new tab",
     "close tab",
@@ -242,6 +256,64 @@ class ReflexRouter:
         low = c.lower()
         if not c or len(c.split()) > 20:
             return None
+
+        # Normalize polite filler for clean single-intent commands (without stripping meaningful nouns)
+        stripped = _COURTESY_SUFFIX_RE.sub("", _COURTESY_PREFIX_RE.sub("", low)).strip(" ?!.,")
+
+        # 0. Local time / date (0.1ms instant desktop clock; avoid timezones/scheduled events)
+        if not re.search(r"\b(?:in|at|for|for the|meeting|event|due|timezone|alarm|timer|flight)\b", stripped):
+            if re.fullmatch(r"(?:what(?:'s| is)?\s+(?:the\s+|current\s+)?)?(?:time\s+and\s+date|date\s+and\s+time)(?:\s+(?:is\s+it|now|today))?", stripped):
+                return ReflexDecision("datetime", "__local_clock__", {"mode": "datetime"}, 0.96, c)
+            if re.fullmatch(r"(?:what\s+time\s+is\s+it|what(?:'s| is)\s+(?:the\s+)?(?:current\s+)?time(?:\s+right\s+now)?|(?:current\s+)?time(?:\s+now)?)", stripped):
+                return ReflexDecision("time_now", "__local_clock__", {"mode": "time"}, 0.96, c)
+            if re.fullmatch(r"(?:what(?:'s| is)\s+(?:today'?s\s+)?(?:date|day(?:\s+of\s+the\s+week)?)|today'?s\s+date|what\s+day\s+is\s+(?:it|today)|what\s+date\s+is\s+(?:it|today)|current\s+date)", stripped):
+                return ReflexDecision("date_today", "__local_clock__", {"mode": "date"}, 0.96, c)
+
+        # 1. Media & Volume (single-intent only; never hijack "play <specific song>" or "mute after ...")
+        m_vol = re.fullmatch(
+            r"(?:(?:set|turn|put|change|adjust)\s+(?:the\s+)?)?volume\s*(?:to|at|=)?\s*(\d{1,3})\s*%?",
+            stripped,
+        )
+        if m_vol:
+            lvl = max(0, min(int(m_vol.group(1)), 100))
+            return ReflexDecision("set_volume", "device_control", {"action": "media", "media_action": "set_volume", "level": lvl}, 0.96, c)
+        if re.fullmatch(r"(?:(?:turn\s+(?:the\s+)?|raise\s+|increase\s+|pump\s+)?volume\s+up|turn\s+up\s+(?:the\s+)?volume|increase\s+(?:the\s+)?volume|raise\s+(?:the\s+)?volume|louder)", stripped):
+            return ReflexDecision("volume_up", "device_control", {"action": "media", "media_action": "volume_up"}, 0.96, c)
+        if re.fullmatch(r"(?:(?:turn\s+(?:the\s+)?|lower\s+|decrease\s+)?volume\s+down|turn\s+down\s+(?:the\s+)?volume|decrease\s+(?:the\s+)?volume|lower\s+(?:the\s+)?volume|quieter|softer)", stripped):
+            return ReflexDecision("volume_down", "device_control", {"action": "media", "media_action": "volume_down"}, 0.96, c)
+        if re.fullmatch(r"unmute(?:\s+(?:the\s+)?(?:audio|sound|volume|mic))?", stripped):
+            return ReflexDecision("unmute", "device_control", {"action": "media", "media_action": "unmute"}, 0.96, c)
+        if re.fullmatch(r"mute(?:\s+(?:the\s+)?(?:audio|sound|volume|pc|computer|it))?", stripped):
+            return ReflexDecision("mute", "device_control", {"action": "media", "media_action": "mute"}, 0.96, c)
+        if re.fullmatch(r"(?:pause|play|resume)(?:\s+(?:the\s+)?(?:music|audio|song|track|video|media|playback))?", stripped):
+            return ReflexDecision("play_pause", "device_control", {"action": "media", "media_action": "play_pause"}, 0.95, c)
+        if re.fullmatch(r"(?:next\s+(?:song|track)|skip(?:\s+(?:this\s+)?(?:song|track))?)", stripped):
+            return ReflexDecision("next_track", "device_control", {"action": "media", "media_action": "next"}, 0.95, c)
+        if re.fullmatch(r"(?:previous|prev|last)\s+(?:song|track)", stripped):
+            return ReflexDecision("prev_track", "device_control", {"action": "media", "media_action": "previous"}, 0.95, c)
+
+        # 2. Screen Brightness
+        m_bright = re.fullmatch(
+            r"(?:(?:set|turn|adjust|change)\s+(?:the\s+)?(?:screen\s+)?)?brightness\s*(?:to|at|=)?\s*(\d{1,3})\s*%?",
+            stripped,
+        )
+        if m_bright:
+            lvl = max(0, min(int(m_bright.group(1)), 100))
+            return ReflexDecision("brightness_set", "device_control", {"action": "brightness", "level": lvl}, 0.95, c)
+        if re.fullmatch(r"(?:dim\s+(?:the\s+)?(?:screen|display)|(?:lower|decrease)\s+(?:the\s+)?(?:screen\s+)?brightness|brightness\s+down)", stripped):
+            return ReflexDecision("brightness_dim", "device_control", {"action": "brightness", "level": 30}, 0.94, c)
+        if re.fullmatch(r"(?:brighten\s+(?:the\s+)?(?:screen|display)|(?:increase|raise)\s+(?:the\s+)?(?:screen\s+)?brightness|brightness\s+up)", stripped):
+            return ReflexDecision("brightness_up", "device_control", {"action": "brightness", "level": 85}, 0.94, c)
+
+        # 3. Lock PC
+        if re.fullmatch(r"lock\s+(?:my\s+|the\s+)?(?:pc|computer|screen|workstation|laptop|windows)", stripped):
+            return ReflexDecision("lock_pc", "device_control", {"action": "lock_pc"}, 0.96, c)
+
+        # 4. Quick system check (battery, CPU)
+        if re.fullmatch(r"(?:(?:what(?:'s| is)\s+(?:my\s+|the\s+)?|check\s+(?:my\s+|the\s+)?)?battery(?:\s+level|\s+percentage|\s+status)?|how\s+much\s+battery(?:\s+(?:do\s+i\s+have|is\s+left))?)", stripped):
+            return ReflexDecision("battery_level", "system_monitor", {"metric": "battery"}, 0.95, c)
+        if re.fullmatch(r"(?:(?:what(?:'s| is)\s+(?:my\s+|the\s+)?|check\s+(?:my\s+|the\s+)?)?cpu(?:\s+usage|\s+load)?)", stripped):
+            return ReflexDecision("cpu_usage", "system_monitor", {"metric": "cpu"}, 0.95, c)
 
         # Focus guard shortcuts
         if re.search(r"\b(?:keep me off|block|no more)\b.*\b(?:reels|instagram|tiktok|shorts|twitter|x|socials?)\b", low) or re.search(r"\b(?:ok\s+)?let me back\b", low):

@@ -66,6 +66,13 @@ adaptive_playbook_enabled = true
 eval_gated_promotion = true
 min_trace_frequency = 3
 
+[persona]
+name = "NEXUS"
+style = "witty_warm"
+humor_level = 0.7
+warmth_level = 0.8
+jester_banter = true
+
 [privacy]
 local_first = true
 scrub_secrets_before_cloud = true

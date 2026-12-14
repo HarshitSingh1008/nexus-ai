@@ -148,6 +148,18 @@ class LearningSpec(BaseModel):
     min_trace_frequency: int = Field(3, ge=1, le=50)
 
 
+class PersonaSpec(BaseModel):
+    """Living spoken persona configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field("NEXUS", min_length=1)
+    style: str = Field("witty_warm", min_length=1)
+    humor_level: float = Field(0.7, ge=0.0, le=1.0)
+    warmth_level: float = Field(0.8, ge=0.0, le=1.0)
+    jester_banter: bool = True
+
+
 class PrivacySpec(BaseModel):
     """Privacy-first and secret/vision boundary controls."""
 
@@ -170,6 +182,7 @@ class NexusRuntimeSpec(BaseModel):
     agents: AgentsSpec = Field(default_factory=AgentsSpec)
     tools_and_memory: ToolsAndMemorySpec = Field(default_factory=ToolsAndMemorySpec)
     learning: LearningSpec = Field(default_factory=LearningSpec)
+    persona: PersonaSpec = Field(default_factory=PersonaSpec)
     privacy: PrivacySpec = Field(default_factory=PrivacySpec)
 
 
@@ -250,6 +263,7 @@ def render_runtime_toml(
     _emit_section("tools_and_memory.audio", spec.tools_and_memory.audio.model_dump())
     _emit_section("tools_and_memory.ui", spec.tools_and_memory.ui.model_dump())
     _emit_section("learning", spec.learning.model_dump())
+    _emit_section("persona", spec.persona.model_dump())
     _emit_section("privacy", spec.privacy.model_dump())
     return "\n".join(lines).rstrip() + "\n"
 

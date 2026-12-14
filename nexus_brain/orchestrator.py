@@ -42,7 +42,14 @@ from nexus_tools.registry import (
     get_tool_registry,
     is_tool_output_success,
 )
+from nexus_audio.audio_processor import extract_ready_sentences
 from nexus_audio.tts_engine import get_tts_engine
+from nexus_brain.persona import (
+    build_voice_persona_prompt,
+    format_fast_reply,
+    get_conversational_temperature,
+    get_planning_temperature,
+)
 
 logger = logging.getLogger("nexus.orchestrator")
 
@@ -166,13 +173,12 @@ CHAT_ONLY_PATTERNS = [
 _COMPILED_CHAT_ONLY = [re.compile(p, re.IGNORECASE) for p in CHAT_ONLY_PATTERNS]
 
 # Response AI system prompt (Chat-Only path)
-RESPONSE_AI_SYSTEM_PROMPT = """You are NEXUS AI's response voice, an autonomous Windows desktop assistant.
-Reply in natural, concise English.
-Never claim to be developed by Alibaba Group, Tongyi Lab, OpenAI, or another third-party lab.
-If asked what AI model you are using, directly state the active model name and backend from the runtime info below.
-Never mention tools, function names, JSON, internal steps, or technical details.
-Never use markdown formatting unless the user asks for it.
-Be helpful, direct, and conversational."""
+RESPONSE_AI_SYSTEM_PROMPT = (
+    build_voice_persona_prompt("chat")
+    + "\nNever claim to be developed by Alibaba Group, Tongyi Lab, OpenAI, or another third-party lab.\n"
+    + "If asked what AI model you are using, directly state the active model name and backend from the runtime info below.\n"
+    + "Never mention tools, function names, JSON, internal steps, or technical details."
+)
 
 
 def route_request(
@@ -203,10 +209,12 @@ def route_request(
             return RouteTier.DETERMINISTIC, tool_name, args
 
     try:
-        from nexus_brain.reflex_router import ReflexRouter
+        from nexus_brain.reflex_router import ReflexRouter, split_clauses
 
+        clauses = split_clauses(user_input)
         reflex_hits = ReflexRouter().route(user_input)
-        if len(reflex_hits) == 1:
+        # Only take deterministic fast path for clean single-intent commands (never hijack compound multi-step tasks)
+        if len(clauses) <= 1 and len(reflex_hits) == 1:
             hit = reflex_hits[0]
             args = dict(hit.tool_args)
             if hit.tool_name == "open_application" and "app_name" in args and "name" not in args:
@@ -240,11 +248,10 @@ TOOL_FAILURE_TEMPLATES = {
 
 # ─── System Prompt ────────────────────────────────────────────────────────────
 
-SYSTEM_PROMPT = """You are NEXUS AI, an autonomous Windows desktop omni-agent.
-Reason independently and adapt to any request.
-RESPONSE FORMAT: Keep every final reply very short (<= 60 words). For lists, steps, or explanations, use short bullet points ("- ", max 5 bullets, 1 brief line each). Never write long paragraphs.
-
-TOOLS & SELF-HEALING:
+SYSTEM_PROMPT = (
+    build_voice_persona_prompt("planner")
+    + "\nReason independently and adapt to any request.\n\n"
+    + """TOOLS & SELF-HEALING:
 - Fast OS & file tasks: Prefer `file_manager` (search/read/write/list) or `run_system_command` (e.g. `powershell` `-Command` for finding files across drives, creating Start Menu `.lnk` shortcuts, `explorer /select,<path>`) BEFORE clicking around in GUI windows.
 - Screen vision: `screen_probe` (`see` for active window, UI controls with cx/cy coordinates, and live OCR text; `find_text` for clickable coordinates).
 - Desktop & apps: `open_application`, `window_manager`, `desktop_automation` (`click`, `type`, `paste`, `hotkey`, `scroll`, `wait`, `screenshot`). Never repeat the same UI action >2 times without switching strategy.
@@ -252,7 +259,8 @@ TOOLS & SELF-HEALING:
 - Code & memory: `python_interpreter` (use `python_interpreter`, never `python`), `clipboard_manager`, `local_vector_db`, `system_monitor`, `process_manager`.
 - Self-healing: If no built-in tool fits a task or a tool fails due to a missing capability, call `capability_synthesizer` to forge and register a new Python tool, then invoke it with `run_specialized_tool` (or use `python_interpreter`).
 - Specialized tools (`chief_of_staff`, `focus_guard`, `walkthrough`, `pdf_reader`, `document_builder`, `email_client`, `calendar_manager`, `git_operations`, `code_editor_control`, `image_processor`, `data_analyzer`, `db_query`, `apply_patch`, `scheduler`, `skill_manager`, `mcp_bridge`, `notification_sender`, `workflow_macro`, `web_manager`, `think`, `knowledge_memory`, `device_control`, `approval_guard`, `security_recon`): invoke via `run_specialized_tool`.
-- Only use tools when needed; keep final replies short, crisp, and free of internal tool JSON."""
+- Only use tools when needed; keep final spoken replies warm, natural, crisp, and completely free of internal tool JSON."""
+)
 
 
 # ─── Agent Orchestrator ──────────────────────────────────────────────────────
@@ -534,7 +542,8 @@ class AgentOrchestrator:
             llm = ChatGroq(
                 model=planner_model,
                 api_key=groq_key,
-                temperature=0,
+                temperature=0.2,
+                streaming=True,
                 max_tokens=safe_max_tok,
             )
             self._agent_executor_val = create_react_agent(
@@ -653,6 +662,12 @@ class AgentOrchestrator:
             tracer.set_routed_intent(state.get("intent", "general"))
             tracer.end_request()
 
+            # Fire-and-forget durable fact extraction for meaningful non-deterministic turns
+            if tier is not RouteTier.DETERMINISTIC and len(cleaned_input) >= 8:
+                final_txt = str(state.get("final_response") or "").strip()
+                if final_txt and "couldn't reach" not in final_txt.lower():
+                    self._schedule_fact_extraction(cleaned_input, final_txt)
+
             return state
 
         finally:
@@ -661,51 +676,205 @@ class AgentOrchestrator:
 
     # ── Helper Methods ──────────────────────────────────────────────────────
 
+    def _build_persistent_memory_block(self, query: str, max_tokens: int = 250) -> str:
+        """
+        Load a compact persistent memory snippet (capped at ~250 tokens) from
+        UserProfileStore (`recall` + `USER.md`) and KnowledgeGraphMemory search hits.
+        """
+        sections: List[str] = []
+        try:
+            from nexus_memory.user_profile import get_user_profile
+
+            profile = get_user_profile()
+            facts = profile.recall(limit=8)
+            if facts:
+                sections.append("Remembered user facts: " + "; ".join(str(f) for f in facts[:8]))
+            md_text = (profile.read_profile() or "").strip()
+            if md_text:
+                md_lines = [
+                    ln.strip("- ").strip()
+                    for ln in md_text.splitlines()
+                    if ln.strip() and not ln.strip().startswith("#")
+                ]
+                if md_lines:
+                    sections.append("User profile: " + "; ".join(md_lines[:6]))
+        except Exception as exc:
+            logger.debug("UserProfileStore recall skipped: %s", exc)
+
+        try:
+            q_terms = [w for w in re.findall(r"[A-Za-z0-9_]{3,}", query or "") if len(w) >= 3]
+            if q_terms:
+                from nexus_memory.knowledge_graph import get_knowledge_graph
+
+                kg = get_knowledge_graph()
+                hits: List[str] = []
+                seen_ids = set()
+                for term in q_terms[:3]:
+                    for item in kg.search(term, top_k=3):
+                        eid = item.get("key") or item.get("entity_id")
+                        if eid in seen_ids:
+                            continue
+                        seen_ids.add(eid)
+                        meta = item.get("metadata") or {}
+                        name = meta.get("name") or item.get("name") or eid
+                        etype = meta.get("entity_type") or item.get("entity_type") or "concept"
+                        summary = item.get("content") or (item.get("properties") or {}).get("content") or ""
+                        label = f"{name} ({etype})"
+                        hits.append(f"{label}: {str(summary)[:80]}" if summary else label)
+                        if len(hits) >= 4:
+                            break
+                    if len(hits) >= 4:
+                        break
+                if hits:
+                    sections.append("Knowledge graph context: " + "; ".join(hits))
+        except Exception as exc:
+            logger.debug("KnowledgeGraphMemory search skipped: %s", exc)
+
+        if not sections:
+            return ""
+
+        block = "\n".join(sections)
+        max_chars = max(200, int(max_tokens) * 4)
+        if len(block) > max_chars:
+            block = block[: max_chars - 3].rstrip() + "..."
+        return f"\n\n[Persistent Memory]\n{block}"
+
+    def _schedule_fact_extraction(self, user_input: str, final_response: str) -> None:
+        """Fire non-blocking durable fact extraction after response/TTS start."""
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._extract_and_store_facts(user_input, final_response))
+        except RuntimeError:
+            pass
+
+    async def _extract_and_store_facts(self, user_input: str, final_response: str) -> None:
+        """Extract durable non-secret user facts in background and store in UserProfileStore."""
+        try:
+            from nexus_memory.fact_extractor import FactExtractor
+            from nexus_memory.user_profile import get_user_profile
+            from nexus_tools.security_guard import looks_secret
+
+            facts = await FactExtractor().extract_async(user_input, final_response)
+            if not facts:
+                return
+            profile = get_user_profile()
+            for fact in facts:
+                if fact and not looks_secret(fact):
+                    profile.remember(fact)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.debug("Background fact extraction error: %s", exc)
+
     async def _run_chat_only_path(
         self, state: NexusState, request_id: str, tracer
     ) -> None:
-        """Fast path: stream response AI directly, no tools, no memory."""
+        """Fast path: stream response AI + sentence-streaming TTS with persistent memory."""
         await emit_ui_state(UIState.THINKING, "Generating response...", request_id)
         tracer.mark("llm_request_sent")
 
+        user_msg = str(state.get("user_input", "")).strip()
+        if not user_msg:
+            raise ValueError("Handoff[orchestrator->llm_router] refused empty user message")
+
+        memory_block = self._build_persistent_memory_block(user_msg, max_tokens=250)
+        system_prompt = (
+            build_voice_persona_prompt("chat")
+            + "\nNever claim to be developed by Alibaba Group, Tongyi Lab, OpenAI, or another third-party lab."
+            + "\nIf asked what AI model you are using, directly state the active model name and backend from the runtime info below."
+            + "\nNever mention tools, function names, JSON, internal steps, or technical details."
+            + self._build_runtime_identity_note()
+            + memory_block
+        )
+
         messages = [
-            {
-                "role": "system",
-                "content": RESPONSE_AI_SYSTEM_PROMPT + self._build_runtime_identity_note(),
-            },
+            {"role": "system", "content": system_prompt},
         ]
         for msg in (state.get("conversation_history") or [])[-8:]:
             if isinstance(msg, dict) and msg.get("role") in ("user", "assistant") and msg.get("content"):
                 messages.append({"role": msg["role"], "content": str(msg["content"])})
-        user_msg = str(state.get("user_input", "")).strip()
-        if not user_msg:
-            raise ValueError("Handoff[orchestrator->llm_router] refused empty user message")
         messages.append({"role": "user", "content": user_msg})
         logger.debug("Handoff[chat_only->llm_router] req=%s msgs=%d", request_id, len(messages))
 
         first_token = True
         full_content = ""
+        sentence_buf = ""
+        engine = getattr(self, "_tts_engine", None) or get_tts_engine()
+        self._tts_engine = engine
+        tts_stream_gen = 0
+        if getattr(self._settings, "ENABLE_TTS", True) and callable(getattr(engine, "begin_sentence_stream", None)):
+            candidate_gen = engine.begin_sentence_stream()
+            if isinstance(candidate_gen, int) and not isinstance(candidate_gen, bool) and candidate_gen > 0:
+                tts_stream_gen = candidate_gen
+        enqueued_any_tts = False
+        stream_ended = False
+        stream_failed = False
 
-        async for token in self._llm_router.stream(
-            messages,
-            role="voice",
-            temperature=0.3,
-            max_tokens=500,
-        ):
-            if first_token:
-                tracer.mark("first_token")
-                first_token = False
-            if token and not contains_tool_leak(token):
-                await emit_ui_text_delta(request_id, token, is_first=first_token)
-            full_content += token
+        try:
+            async for token in self._llm_router.stream(
+                messages,
+                role="voice",
+                temperature=get_conversational_temperature(),
+                max_tokens=500,
+            ):
+                is_first_emit = first_token
+                if first_token:
+                    tracer.mark("first_token")
+                    first_token = False
+                full_content += token
+                if token and not contains_tool_leak(token):
+                    await emit_ui_text_delta(request_id, token, is_first=is_first_emit)
+                    sentence_buf += token
+                    if tts_stream_gen:
+                        ready, sentence_buf = extract_ready_sentences(sentence_buf, min_chunk_chars=8, flush_all=False)
+                        for sent in ready:
+                            clean_sent = sanitize_assistant_output(
+                                self._scrub_model_identity_leaks(sent, user_msg)
+                            )
+                            if clean_sent and engine.enqueue_sentence(clean_sent, gen_id=tts_stream_gen):
+                                if not enqueued_any_tts:
+                                    await emit_ui_state(UIState.SPEAKING, "Speaking...", request_id)
+                                enqueued_any_tts = True
+        except Exception:
+            stream_failed = True
+            raise
+        finally:
+            if tts_stream_gen and stream_failed:
+                if callable(getattr(engine, "_stop_current", None)):
+                    engine._stop_current()
+                elif callable(getattr(engine, "end_sentence_stream", None)):
+                    engine.end_sentence_stream(gen_id=tts_stream_gen, wait=False)
+                stream_ended = True
 
         clean_final = sanitize_assistant_output(
             self._scrub_model_identity_leaks(full_content, user_msg)
         )
         tracer.mark("ui_rendered")
         await emit_ui_text_final(request_id, clean_final, intent="chat")
-        await self._speak_response(clean_final)
-        await emit_ui_state(UIState.IDLE, "Ready", request_id)
+
+        if tts_stream_gen:
+            try:
+                if sentence_buf.strip():
+                    tail_clean = sanitize_assistant_output(
+                        self._scrub_model_identity_leaks(sentence_buf, user_msg)
+                    )
+                    if tail_clean and engine.enqueue_sentence(tail_clean, gen_id=tts_stream_gen):
+                        enqueued_any_tts = True
+                elif not enqueued_any_tts and clean_final:
+                    if engine.enqueue_sentence(clean_final, gen_id=tts_stream_gen):
+                        enqueued_any_tts = True
+            finally:
+                if not stream_ended:
+                    engine.end_sentence_stream(gen_id=tts_stream_gen, wait=False)
+                    stream_ended = True
+        elif clean_final:
+            await self._speak_response(clean_final)
+
+        if not (
+            enqueued_any_tts
+            or (engine and callable(getattr(engine, "is_speaking", None)) and engine.is_speaking())
+        ):
+            await emit_ui_state(UIState.IDLE, "Ready", request_id)
 
         # Update state
         state["final_response"] = clean_final
@@ -720,9 +889,21 @@ class AgentOrchestrator:
         tool_name: str,
         tool_args: Dict[str, Any],
     ) -> None:
-        """Fast path: direct tool execution with verification, no planner LLM."""
+        """Fast path: direct tool execution with verification and lively spoken reply (0 LLM calls)."""
         await emit_ui_state(UIState.THINKING, f"Executing {tool_name}...", request_id)
         tracer.mark("tool_started")
+
+        if tool_name == "__local_clock__":
+            response = format_fast_reply("__local_clock__", tool_args, success=True)
+            tracer.mark("tool_verified")
+            await emit_ui_text_delta(request_id, response, is_first=True)
+            await emit_ui_text_final(request_id, response, intent="deterministic")
+            await self._speak_response(response)
+            await emit_ui_state(UIState.IDLE, "Ready", request_id)
+            state["final_response"] = response
+            state["intent"] = "simple_command"
+            state["llm_calls"] = 0
+            return
 
         # Execute tool with verification
         tool_result = await self._execute_tool_verified(
@@ -731,22 +912,23 @@ class AgentOrchestrator:
 
         tracer.mark("tool_verified")
 
-        # Generate response from template (no second LLM call)
-        if tool_result.success and tool_result.verified:
-            template = TOOL_SUCCESS_TEMPLATES.get(tool_name, "Done.")
-            response = template.format(
-                name=tool_args.get("name", ""), result=tool_result.result or ""
+        if tool_result.success and (
+            tool_result.verified
+            or (
+                tool_name != "open_application"
+                and tool_result.error is None
+                and "verified" not in str(tool_result.verification_detail or "").lower()
             )
-        elif tool_result.success and tool_name != "open_application" and tool_result.error is None and "verified" not in str(tool_result.verification_detail or "").lower():
-            # Tools that don't emit a 'verified' key shouldn't be flagged failed unless verified=False explicitly failed verification
-            template = TOOL_SUCCESS_TEMPLATES.get(tool_name, "Done.")
-            response = template.format(
-                name=tool_args.get("name", ""), result=tool_result.result or ""
+        ):
+            response = format_fast_reply(
+                tool_name, tool_args, tool_result.result, success=True
             )
         else:
-            template = TOOL_FAILURE_TEMPLATES.get(tool_name, "Action failed: {error}")
-            response = template.format(
-                name=tool_args.get("name", ""),
+            response = format_fast_reply(
+                tool_name,
+                tool_args,
+                tool_result.result,
+                success=False,
                 error=tool_result.error or tool_result.result or "Verification failed",
             )
 
@@ -864,45 +1046,99 @@ class AgentOrchestrator:
         await emit_ui_state(UIState.THINKING, "Processing...", request_id)
         tracer.mark("llm_request_sent")
 
+        tts_stream_gen = 0
+        stream_ended = False
         try:
             full_content = ""
+            last_emitted = ""
+            sentence_buf = ""
             first_token = True
             llm_calls = 0
 
+            engine = getattr(self, "_tts_engine", None) or get_tts_engine()
+            self._tts_engine = engine
+            if getattr(self._settings, "ENABLE_TTS", True) and callable(getattr(engine, "begin_sentence_stream", None)):
+                candidate_gen = engine.begin_sentence_stream()
+                if isinstance(candidate_gen, int) and not isinstance(candidate_gen, bool) and candidate_gen > 0:
+                    tts_stream_gen = candidate_gen
+            enqueued_any_tts = False
+
+            mem_block = self._build_persistent_memory_block(user_input, max_tokens=250).strip()
+            turn_text = f"{mem_block}\n\nUser request: {user_input}" if mem_block else user_input
+            planner_input = [("user", turn_text)]
+
+            use_messages_mode = hasattr(self._agent_executor, "get_graph")
+            chosen_mode = "messages" if use_messages_mode else "values"
+
             async for chunk in self._agent_executor.astream(
-                {"messages": [("user", user_input)]},
+                {"messages": planner_input},
                 config={
                     "configurable": {"thread_id": state["session_id"]},
                     "recursion_limit": 80,
                 },
-                stream_mode="values",
+                stream_mode=chosen_mode,
             ):
-                messages = chunk.get("messages", [])
-                if messages:
-                    last_msg = messages[-1]
-                    msg_type = getattr(last_msg, "type", None)
-                    # Skip user echo, tool outputs, system msgs, and intermediate tool-calling turns
-                    if msg_type in ("human", "tool", "system"):
+                delta = ""
+                if isinstance(chunk, tuple) and len(chunk) == 2:
+                    msg_chunk, _meta = chunk
+                    msg_type = getattr(msg_chunk, "type", "")
+                    if msg_type in ("human", "tool", "system", "ToolMessage"):
                         continue
-                    if getattr(last_msg, "tool_calls", None):
-                        llm_calls += 1
+                    if getattr(msg_chunk, "tool_calls", None) or getattr(msg_chunk, "tool_call_chunks", None):
+                        if getattr(msg_chunk, "tool_calls", None):
+                            llm_calls += 1
                         continue
-                    if hasattr(last_msg, "content") and last_msg.content:
-                        content = str(last_msg.content)
-                        if content and not contains_tool_leak(content) and not content.lstrip().startswith("{"):
-                            if first_token:
-                                tracer.mark("first_token")
-                                first_token = False
+                    token_txt = str(getattr(msg_chunk, "content", "") or "")
+                    if token_txt and not contains_tool_leak(token_txt) and not full_content and token_txt.lstrip().startswith("{"):
+                        continue
+                    if token_txt and not contains_tool_leak(token_txt):
+                        delta = token_txt
+                        full_content += token_txt
+                        if first_token:
+                            tracer.mark("first_token")
+                elif isinstance(chunk, dict):
+                    messages = chunk.get("messages", [])
+                    if messages:
+                        last_msg = messages[-1]
+                        msg_type = getattr(last_msg, "type", None)
+                        # Skip user echo, tool outputs, system msgs, and intermediate tool-calling turns
+                        if msg_type in ("human", "tool", "system"):
+                            continue
+                        if getattr(last_msg, "tool_calls", None):
+                            llm_calls += 1
+                            continue
+                        if hasattr(last_msg, "content") and last_msg.content:
+                            content = str(last_msg.content)
+                            if content and not contains_tool_leak(content) and not content.lstrip().startswith("{"):
+                                if msg_type == "ai":
+                                    delta = content[len(last_emitted):] if content.startswith(last_emitted) else content
+                                    last_emitted = content
+                                    full_content = content
+                                    llm_calls += 1
+                                else:
+                                    # Compatibility for SimpleNamespace chunks in unit tests
+                                    delta = content
+                                    full_content += content
 
-                            await emit_ui_text_delta(
-                                request_id, content, is_first=first_token
+                if delta:
+                    is_first_emit = first_token
+                    if first_token:
+                        tracer.mark("first_token")
+                        first_token = False
+                    await emit_ui_text_delta(
+                        request_id, delta, is_first=is_first_emit
+                    )
+                    sentence_buf += delta
+                    if tts_stream_gen:
+                        ready, sentence_buf = extract_ready_sentences(sentence_buf, min_chunk_chars=8, flush_all=False)
+                        for sent in ready:
+                            clean_sent = sanitize_assistant_output(
+                                self._scrub_model_identity_leaks(sent, user_input)
                             )
-                            if msg_type == "ai":
-                                full_content = content
-                                llm_calls += 1
-                            else:
-                                # Compatibility for SimpleNamespace chunks in unit tests
-                                full_content += content
+                            if clean_sent and engine.enqueue_sentence(clean_sent, gen_id=tts_stream_gen):
+                                if not enqueued_any_tts:
+                                    await emit_ui_state(UIState.SPEAKING, "Speaking...", request_id)
+                                enqueued_any_tts = True
 
             if not full_content:
                 full_content = "Task completed."
@@ -911,8 +1147,28 @@ class AgentOrchestrator:
             ) or "Task completed."
 
             await emit_ui_text_final(request_id, full_content, intent="general")
-            await self._speak_response(full_content)
-            await emit_ui_state(UIState.IDLE, "Ready", request_id)
+            if tts_stream_gen:
+                try:
+                    if sentence_buf.strip():
+                        tail_clean = sanitize_assistant_output(
+                            self._scrub_model_identity_leaks(sentence_buf, user_input)
+                        )
+                        if tail_clean and engine.enqueue_sentence(tail_clean, gen_id=tts_stream_gen):
+                            enqueued_any_tts = True
+                    elif not enqueued_any_tts and full_content:
+                        if engine.enqueue_sentence(full_content, gen_id=tts_stream_gen):
+                            enqueued_any_tts = True
+                finally:
+                    engine.end_sentence_stream(gen_id=tts_stream_gen, wait=False)
+                    stream_ended = True
+            else:
+                await self._speak_response(full_content)
+
+            if not (
+                enqueued_any_tts
+                or (engine and callable(getattr(engine, "is_speaking", None)) and engine.is_speaking())
+            ):
+                await emit_ui_state(UIState.IDLE, "Ready", request_id)
 
             return {
                 "final_response": full_content,
@@ -920,11 +1176,20 @@ class AgentOrchestrator:
                 "llm_calls": max(1, llm_calls),
             }
         except Exception as e:
+            if tts_stream_gen and not stream_ended:
+                if callable(getattr(engine, "_stop_current", None)):
+                    engine._stop_current()
+                elif callable(getattr(engine, "end_sentence_stream", None)):
+                    engine.end_sentence_stream(gen_id=tts_stream_gen, wait=False)
+                stream_ended = True
             logger.warning(
                 "LangGraph planner failed (%s) — falling back to local ReAct loop",
                 e,
             )
             return await self._run_local_react_path(state, request_id, tracer, user_input)
+        finally:
+            if tts_stream_gen and not stream_ended:
+                engine.end_sentence_stream(gen_id=tts_stream_gen, wait=False)
 
     async def _run_local_react_path(
         self,
@@ -953,10 +1218,11 @@ class AgentOrchestrator:
             top_k = 6
         tools_prompt = registry.format_for_prompt(query=user_input, top_k=top_k)
 
+        memory_block = self._build_persistent_memory_block(user_input, max_tokens=250)
         sys_prompt = (
-            "You are NEXUS AI, an autonomous Windows desktop omni-agent.\n"
-            f"{self._build_runtime_identity_note().strip()}\n\n"
-            "Keep every final reply very short (<= 60 words) using short bullet points ('- ', max 5 bullets, 1 brief line each); no long paragraphs.\n"
+            f"{build_voice_persona_prompt('planner')}\n"
+            f"{self._build_runtime_identity_note().strip()}"
+            f"{memory_block}\n\n"
             "Prefer fast programmatic tools (file_manager, run_system_command powershell, open_application) before clicking around in GUI windows.\n"
             "To see the user's screen, call screen_probe with action='see' or action='find_text'.\n"
             "To automate desktop UI, use window_manager + desktop_automation (click, type, paste, hotkey, wait).\n"
@@ -967,8 +1233,8 @@ class AgentOrchestrator:
             "To invoke a tool, respond ONLY with JSON:\n"
             '{"tool": "<tool_name>", "args": {<arguments>}}\n'
             "When you have the final answer for the user, respond ONLY with JSON:\n"
-            '{"final": "<clear helpful answer>"}\n'
-            "Or respond in plain text if no tools are needed."
+            '{"final": "<warm, concise spoken answer — plain text, no markdown, no bullets unless asked>"}\n'
+            "Or respond in plain spoken text if no tools are needed."
         )
 
         messages: List[Dict[str, str]] = [
@@ -996,7 +1262,7 @@ class AgentOrchestrator:
             resp = await self._llm_router.generate(
                 messages=windowed,
                 role="planner",
-                temperature=0.1,
+                temperature=get_planning_temperature(),
                 max_tokens=2048,
             )
             llm_calls += 1

@@ -156,7 +156,7 @@ def working_memory():
 def _isolate_production_dbs(tmp_path, monkeypatch):
     """Prevent tests from writing into live ~/.nexus_ai/db SQLite files."""
     from nexus_brain import approval_store
-    from nexus_memory import knowledge_graph
+    from nexus_memory import knowledge_graph, user_profile
     from nexus_tools import security_guard
 
     db_root = tmp_path / "nexus_test_db"
@@ -164,6 +164,7 @@ def _isolate_production_dbs(tmp_path, monkeypatch):
 
     monkeypatch.setattr(approval_store, "APP_ROOT", db_root)
     monkeypatch.setattr(knowledge_graph, "APP_ROOT", db_root)
+    monkeypatch.setattr(user_profile, "APP_ROOT", db_root)
     monkeypatch.setattr(security_guard, "_ACTION_DB_PATH", db_root / "actions.db")
     monkeypatch.setattr(
         security_guard,
@@ -172,12 +173,17 @@ def _isolate_production_dbs(tmp_path, monkeypatch):
     )
     approval_store.get_approval_store.cache_clear()
     knowledge_graph.get_knowledge_graph.cache_clear()
+    user_profile.get_user_profile.cache_clear()
     try:
         yield
     finally:
-        for fn in (approval_store.get_approval_store, knowledge_graph.get_knowledge_graph):
+        for fn in (
+            approval_store.get_approval_store,
+            knowledge_graph.get_knowledge_graph,
+            user_profile.get_user_profile,
+        ):
             try:
-                if hasattr(fn, "cache_info") and fn.cache_info().currsize > 0:
+                if hasattr(fn, "cache_info") and fn.cache_info().currsize > 0 and hasattr(fn(), "close"):
                     fn().close()
             except Exception:
                 pass

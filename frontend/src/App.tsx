@@ -205,6 +205,14 @@ export default function App() {
           if (Array.isArray(data.summary)) setAppUsage(data.summary)
         } else if (data.type === 'model_changed' && data.model) {
           setCurrentModel(data.model)
+        } else if (data.type === 'subtitle_delta') {
+          const delta = typeof data.text === 'string' ? data.text : ''
+          if (data.reset) {
+            setSubtitle(delta)
+            setStatusNote('')
+          } else if (delta) {
+            setSubtitle((prev) => prev + delta)
+          }
         } else if (data.type === 'message') {
           const text = typeof data.text === 'string' ? data.text.trim() : ''
           if (!text) return

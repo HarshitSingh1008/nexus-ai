@@ -106,7 +106,9 @@ class OverlayIntegration:
         if not getattr(self, "_bus_subscribed", False):
             try:
                 bus = get_event_bus()
+                bus.subscribe(EventType.ASSISTANT_TEXT_DELTA, self._on_assistant_delta)
                 bus.subscribe(EventType.ASSISTANT_TEXT_FINAL, self._on_assistant_final)
+                bus.subscribe(EventType.UI_STATE_CHANGE, self._on_ui_state_change)
                 bus.subscribe(EventType.USER_MESSAGE, self._on_user_message)
                 bus.subscribe(EventType.TOOL_CALL, self._on_tool_call)
                 bus.subscribe(EventType.TOOL_RESULT, self._on_tool_result)
@@ -308,6 +310,28 @@ class OverlayIntegration:
                 return ok
 
             self._tts_engine.say = wrapped_say
+
+            original_begin = getattr(self._tts_engine, "begin_sentence_stream", None)
+            if callable(original_begin):
+                def wrapped_begin(*args, **kwargs):
+                    gen_id = original_begin(*args, **kwargs)
+                    if gen_id:
+                        self._speaking_started_at = time.monotonic()
+                    return gen_id
+
+                self._tts_engine.begin_sentence_stream = wrapped_begin
+
+            original_enqueue = getattr(self._tts_engine, "enqueue_sentence", None)
+            if callable(original_enqueue):
+                def wrapped_enqueue(*args, **kwargs):
+                    ok = original_enqueue(*args, **kwargs)
+                    if ok:
+                        self._speaking_started_at = time.monotonic()
+                        self.set_state("speaking")
+                    return ok
+
+                self._tts_engine.enqueue_sentence = wrapped_enqueue
+
             try:
                 self._tts_engine._nexus_overlay_hooked = True
             except Exception:
@@ -583,7 +607,7 @@ class OverlayIntegration:
 
     async def _handle_mic_toggle(self, action: str) -> None:
         """Handle mic toggle/start/stop from overlay UI."""
-        if self._mic_toggling:
+        if getattr(self, "_mic_toggling", False):
             return
         self._mic_toggling = True
         try:
@@ -597,15 +621,7 @@ class OverlayIntegration:
             if action == "mic_stop":
                 return
 
-        if (
-            self._wake_word_daemon
-            and self._wake_word_daemon.is_listening()
-            and action in ("mic_toggle", "mic_start")
-        ):
-            self._wake_word_daemon.trigger_manual()
-            return
-
-        # Push-to-talk via shared AudioCapture (works even without Porcupine)
+        # Push-to-talk always uses shared AudioCapture (adaptive calibration, AGC, VAD, Groq STT)
         try:
             from nexus_audio.capture import get_audio_capture
 
@@ -618,17 +634,34 @@ class OverlayIntegration:
             self.set_state("idle")
             return
 
+        def _pause_wake_word() -> None:
+            if self._wake_word_daemon:
+                pause_fn = getattr(self._wake_word_daemon, "pause", None)
+                if callable(pause_fn):
+                    try:
+                        pause_fn()
+                    except Exception:
+                        pass
+
+        def _resume_wake_word() -> None:
+            if self._wake_word_daemon:
+                resume_fn = getattr(self._wake_word_daemon, "resume", None)
+                if callable(resume_fn):
+                    try:
+                        resume_fn()
+                    except Exception:
+                        pass
+
         if capture.is_capturing() or action == "mic_stop":
             capture.stop_capture()
+            _resume_wake_word()
             self.set_state("idle")
             return
 
-        # Instant visual feedback on tap #1 even if PortAudio is still opening
-        self.set_state("listening")
-        self._ws_server.send_message("system", "Listening…")
-
+        _pause_wake_word()
         started = await asyncio.to_thread(capture.ensure_started)
         if not started:
+            _resume_wake_word()
             reason = getattr(capture, "last_error", None) or "Check audio device permissions."
             self._ws_server.send_message(
                 "system",
@@ -644,24 +677,27 @@ class OverlayIntegration:
             self._ws_server.send_message("system", "Transcribing…")
 
         def on_transcript(transcript: str) -> None:
-            cleaned = (transcript or "").strip()
-            if cleaned:
-                self.set_state("thinking")
-                self._ws_server.send_message("user", cleaned, source="voice")
-                self._run_coro_threadsafe(
-                    self._process_text_input(cleaned, input_type="voice")
-                )
-            elif getattr(capture, "last_error", None):
-                err_reason = str(capture.last_error)
-                self.set_state("error")
-                self._ws_server.send_message(
-                    "system", f"Microphone error: {err_reason}"
-                )
-                if hasattr(self._ws_server, "_enqueue"):
-                    self._ws_server._enqueue(json.dumps({"type": "mic_fallback", "reason": err_reason}))
-            else:
-                self.set_state("idle")
-                self._ws_server.send_message("system", "No speech detected.")
+            try:
+                cleaned = (transcript or "").strip()
+                if cleaned:
+                    self.set_state("thinking")
+                    self._ws_server.send_message("user", cleaned, source="voice")
+                    self._run_coro_threadsafe(
+                        self._process_text_input(cleaned, input_type="voice")
+                    )
+                elif getattr(capture, "last_error", None):
+                    err_reason = str(capture.last_error)
+                    self.set_state("error")
+                    self._ws_server.send_message(
+                        "system", f"Microphone error: {err_reason}"
+                    )
+                    if hasattr(self._ws_server, "_enqueue"):
+                        self._ws_server._enqueue(json.dumps({"type": "mic_fallback", "reason": err_reason}))
+                else:
+                    self.set_state("idle")
+                    self._ws_server.send_message("system", "No speech detected.")
+            finally:
+                _resume_wake_word()
 
         session_ok = capture.capture_once(
             callback=on_transcript,
@@ -675,11 +711,13 @@ class OverlayIntegration:
             self.set_state("listening")
             self._ws_server.send_message("system", "Listening…")
         elif getattr(capture, "last_error", None):
+            _resume_wake_word()
             err_reason = str(capture.last_error)
             self.set_state("error")
             if hasattr(self._ws_server, "_enqueue"):
                 self._ws_server._enqueue(json.dumps({"type": "mic_fallback", "reason": err_reason}))
         else:
+            _resume_wake_word()
             self.set_state("idle")
 
     async def _handle_voice_input(self, audio_b64: str, audio_fmt: str) -> str:
@@ -814,6 +852,41 @@ class OverlayIntegration:
             self._ws_server.send_message("system", f"Request failed: {e}")
             self.set_state("error")
             return ""
+
+    async def _on_assistant_delta(self, event) -> None:
+        text = str(getattr(event, "content", "") or "")
+        is_first = bool(getattr(event, "is_first", False))
+        if not text and not is_first:
+            return
+        try:
+            from nexus_brain.orchestrator import contains_tool_leak
+
+            if contains_tool_leak(text):
+                return
+        except Exception:
+            pass
+        if hasattr(self._ws_server, "send_subtitle_delta"):
+            self._ws_server.send_subtitle_delta(text, reset=is_first)
+
+    async def _on_ui_state_change(self, event) -> None:
+        raw_state = getattr(event, "state", None)
+        val = raw_state.value if hasattr(raw_state, "value") else str(raw_state or "").lower()
+        if val == "speaking":
+            self._speaking_started_at = time.monotonic()
+            self.set_state("speaking")
+        elif val == "thinking":
+            self.set_state("thinking")
+        elif val == "listening":
+            self.set_state("listening")
+        elif val == "error":
+            self.set_state("error")
+        elif val == "idle":
+            if not (
+                self._tts_engine
+                and callable(getattr(self._tts_engine, "is_speaking", None))
+                and self._tts_engine.is_speaking()
+            ):
+                self.set_state("idle")
 
     async def _on_assistant_final(self, event: AssistantTextFinal) -> None:
         text = (getattr(event, "content", "") or "").strip()
