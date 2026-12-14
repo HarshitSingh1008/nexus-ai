@@ -313,3 +313,25 @@ class TestQuietMicCalibrationAndAutoGain:
         assert level >= 0.3
         assert len(bins) == mgr._bins
         assert mgr._should_send("mic", level, bins, 0.0, None) is True
+
+    def test_edge_tts_circuit_breaker_skips_repeated_failures(self, monkeypatch):
+        from nexus_audio.tts_engine import TTSEngine, VoiceProfile
+
+        engine = TTSEngine()
+        edge_calls = []
+        sapi_calls = []
+
+        def failing_edge(text, prof):
+            edge_calls.append(text)
+            raise RuntimeError("403 Invalid response status")
+
+        monkeypatch.setattr(engine, "_synthesize_edge_file", failing_edge)
+        monkeypatch.setattr(engine, "_speak_sapi_offline", lambda text: sapi_calls.append(text))
+
+        prof = VoiceProfile.from_name(engine._settings.DEFAULT_TTS_VOICE)
+        engine._synthesize_and_play("First sentence.", prof)
+        engine._synthesize_and_play("Second sentence.", prof)
+
+        # Edge TTS should only be attempted once before circuit-breaker opens
+        assert edge_calls == ["First sentence."]
+        assert sapi_calls == ["First sentence.", "Second sentence."]

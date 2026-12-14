@@ -302,6 +302,9 @@ export default function App() {
       return
     }
 
+    if (state === 'idle' || state === 'error') {
+      setStatusNote('Listening…')
+    }
     const sent = client.sendMicToggle()
     if (!sent) {
       await startBrowserRecordingFallback()

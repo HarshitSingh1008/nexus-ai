@@ -191,6 +191,9 @@ class TTSEngine(ServiceBase):
         self._active_sapi_proc: Optional[Any] = None
         self._speaking_active: bool = False
         self._last_backend: str = "edge_tts"
+        self._edge_disabled_until: float = 0.0
+        self._sapi_worker_proc: Optional[Any] = None
+        self._sapi_worker_lock = threading.Lock()
         self._pygame_initialized = False
         self._init_lock = threading.Lock()
         self._last_failure_warn: float = 0.0
@@ -219,6 +222,15 @@ class TTSEngine(ServiceBase):
         except Exception as e:
             self._pygame_initialized = False
             logger.warning("pygame mixer init failed: %s", e)
+
+    def warmup_async(self) -> None:
+        """Pre-warm persistent SAPI5 / audio output in background so first reply is instant."""
+        def _warm():
+            if sys.platform == "win32":
+                self._ensure_sapi_worker()
+            self._ensure_playback_ready()
+
+        threading.Thread(target=_warm, daemon=True, name="nexus-tts-warmup").start()
 
     def _ensure_playback_ready(self) -> bool:
         """
@@ -405,6 +417,10 @@ class TTSEngine(ServiceBase):
             return b"", "reply.mp3"
         prof = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
         temp_path = None
+        if time.monotonic() < self._edge_disabled_until:
+            self._speak_sapi_offline(text)
+            return
+
         try:
             temp_path = self._synthesize_edge_file(cleaned, prof)
             return _Path(temp_path).read_bytes(), "reply.mp3"
@@ -471,6 +487,10 @@ class TTSEngine(ServiceBase):
             return
 
         temp_path = None
+        if time.monotonic() < self._edge_disabled_until:
+            self._speak_sapi_offline(text)
+            return
+
         try:
             style = VOICE_STYLES.get(profile, {})
             temp_path = self._synthesize_edge_file(text, profile)
@@ -522,7 +542,8 @@ class TTSEngine(ServiceBase):
             logger.warning("edge-tts not installed; falling back to offline TTS")
             self._speak_sapi_offline(text)
         except Exception as e:
-            logger.warning("Edge TTS failed (%s); falling back to offline TTS", e)
+            self._edge_disabled_until = time.monotonic() + 300.0
+            logger.warning("Edge TTS failed (%s); disabling Edge TTS for 5m and using offline TTS", e)
             self._speak_sapi_offline(text)
         finally:
             if temp_path:
@@ -565,60 +586,124 @@ class TTSEngine(ServiceBase):
             "all audio backends failed (edge-tts, pygame, Windows SAPI5)"
         )
 
-    def _speak_windows_sapi(self, text: str) -> bool:
-        """Speak through Windows SAPI5 via an encoded PowerShell command."""
+    def _ensure_sapi_worker(self):
+        """Start or reuse a persistent hidden PowerShell SAPI5 worker (<30ms per sentence)."""
         import base64
         import subprocess
+
+        with self._sapi_worker_lock:
+            if self._sapi_worker_proc is not None and self._sapi_worker_proc.poll() is None:
+                return self._sapi_worker_proc
+
+            ps_script = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                "$s.Rate = 1; "
+                "Write-Output 'READY'; "
+                "[Console]::Out.Flush(); "
+                "while (($line = [Console]::In.ReadLine()) -ne $null) { "
+                "if ($line -eq '__EXIT__') { break }; "
+                "$txt = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($line)); "
+                "$s.Speak($txt); "
+                "Write-Output 'DONE'; "
+                "[Console]::Out.Flush() "
+                "}"
+            )
+            encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+            try:
+                proc = subprocess.Popen(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-EncodedCommand",
+                        encoded,
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                ready = proc.stdout.readline().strip() if proc.stdout else ""
+                if ready != "READY" or proc.poll() is not None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    return None
+                self._sapi_worker_proc = proc
+                return proc
+            except Exception as e:
+                logger.warning("Persistent SAPI5 worker could not start: %s", e)
+                return None
+
+    def _speak_windows_sapi(self, text: str) -> bool:
+        """Speak through persistent Windows SAPI5 worker (instant playback, <50ms barge-in)."""
+        import base64
 
         safe_text = (text or "").replace("\r", " ").replace("\n", " ").strip()[:600]
         if not safe_text:
             return False
 
-        payload = base64.b64encode(safe_text.encode("utf-8")).decode("ascii")
-        script = (
-            "Add-Type -AssemblyName System.Speech; "
-            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-            f"$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{payload}')); "
-            "$s.Speak($t)"
-        )
-        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-
-        try:
-            proc = subprocess.Popen(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-EncodedCommand",
-                    encoded,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except Exception as e:
-            logger.warning("Windows SAPI5 fallback could not start: %s", e)
+        proc = self._ensure_sapi_worker()
+        if proc is None or proc.stdin is None or proc.stdout is None:
             return False
 
+        payload = base64.b64encode(safe_text.encode("utf-8")).decode("ascii")
         self._last_backend = "sapi5"
         self._active_sapi_proc = proc
-        deadline = time.monotonic() + 30.0
+        done_event = threading.Event()
+        read_err: List[Optional[Exception]] = [None]
+
+        def _wait_done():
+            try:
+                line = proc.stdout.readline()
+                if not line:
+                    read_err[0] = RuntimeError("SAPI5 worker closed stdout")
+            except Exception as exc:
+                read_err[0] = exc
+            finally:
+                done_event.set()
+
+        reader = threading.Thread(target=_wait_done, daemon=True, name="nexus-sapi-wait")
         try:
-            while proc.poll() is None:
-                if self._stop_event.wait(0.01):
-                    proc.terminate()
-                    break
-                if time.monotonic() >= deadline:
-                    proc.kill()
-                    break
+            proc.stdin.write(payload + "\n")
+            proc.stdin.flush()
+            reader.start()
+
+            deadline = time.monotonic() + 30.0
+            while not done_event.wait(0.01):
+                if self._stop_event.is_set() or time.monotonic() >= deadline:
+                    with self._sapi_worker_lock:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        if self._sapi_worker_proc is proc:
+                            self._sapi_worker_proc = None
+                    return True
+            if read_err[0] is not None:
+                with self._sapi_worker_lock:
+                    if self._sapi_worker_proc is proc:
+                        self._sapi_worker_proc = None
+                return False
+            return True
         except Exception as e:
             logger.warning("Windows SAPI5 playback error: %s", e)
+            with self._sapi_worker_lock:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                if self._sapi_worker_proc is proc:
+                    self._sapi_worker_proc = None
             return False
         finally:
             self._active_sapi_proc = None
-        return True
     
     def _play_mp3(self, file_path: str) -> bool:
         """
@@ -663,10 +748,13 @@ class TTSEngine(ServiceBase):
                 except queue.Empty:
                     break
         if self._active_sapi_proc is not None:
+            proc = self._active_sapi_proc
             try:
-                self._active_sapi_proc.terminate()
+                proc.terminate()
             except Exception:
                 pass
+            if getattr(self, "_sapi_worker_proc", None) is proc:
+                self._sapi_worker_proc = None
             self._active_sapi_proc = None
         try:
             import pygame

@@ -68,6 +68,7 @@ class OverlayIntegration:
         self._ready_event = threading.Event()
         self._bus_subscribed = False
         self._speaking_started_at: float = 0.0
+        self._mic_toggling: bool = False
 
     def initialize(
         self, orchestrator=None, wake_word_daemon=None, tts_engine=None
@@ -582,6 +583,15 @@ class OverlayIntegration:
 
     async def _handle_mic_toggle(self, action: str) -> None:
         """Handle mic toggle/start/stop from overlay UI."""
+        if self._mic_toggling:
+            return
+        self._mic_toggling = True
+        try:
+            await self._handle_mic_toggle_inner(action)
+        finally:
+            self._mic_toggling = False
+
+    async def _handle_mic_toggle_inner(self, action: str) -> None:
         if self._tts_engine and self._tts_engine.is_speaking():
             await self._handle_control("stop_speaking")
             if action == "mic_stop":
@@ -612,6 +622,10 @@ class OverlayIntegration:
             capture.stop_capture()
             self.set_state("idle")
             return
+
+        # Instant visual feedback on tap #1 even if PortAudio is still opening
+        self.set_state("listening")
+        self._ws_server.send_message("system", "Listening…")
 
         started = await asyncio.to_thread(capture.ensure_started)
         if not started:
@@ -652,8 +666,8 @@ class OverlayIntegration:
         session_ok = capture.capture_once(
             callback=on_transcript,
             max_duration=20.0,
-            silence_timeout=0.8,
-            min_speech_duration=0.3,
+            silence_timeout=0.55,
+            min_speech_duration=0.25,
             on_frame=self._audio_tap.push_mic_frame,
             on_transcribing=on_transcribing,
         )

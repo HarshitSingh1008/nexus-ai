@@ -298,10 +298,18 @@ def main():
     from nexus_audio.tts_engine import get_tts_engine
 
     tts_engine = get_tts_engine()
+    if settings.ENABLE_TTS:
+        tts_engine.warmup_async()
+    try:
+        from nexus_audio.capture import get_audio_capture
+
+        get_audio_capture().warmup_async()
+    except Exception:
+        pass
     if settings.ENABLE_WAKE_WORD or settings.ENABLE_TTS:
         logger.info("Initializing audio subsystem...")
         logger.info(
-            "Audio subsystem ready (TTS %s, on-demand playback init)",
+            "Audio subsystem ready (TTS %s, background pre-warm started)",
             "enabled" if settings.ENABLE_TTS else "disabled in settings",
         )
 

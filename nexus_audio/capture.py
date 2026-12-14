@@ -421,6 +421,14 @@ class AudioCapture(ServiceBase):
             logger.error("Failed to start audio capture stream: %s", e, exc_info=True)
             return False
 
+    def warmup_async(self) -> None:
+        """Pre-warm PortAudio input stream and Groq STT client in background."""
+        def _warm():
+            self.ensure_started()
+            _get_groq_stt_client()
+
+        threading.Thread(target=_warm, daemon=True, name="nexus-audio-warmup").start()
+
     def capture_once(
         self,
         callback: Callable[[str], None],
@@ -539,8 +547,8 @@ class _CaptureSession:
             capture._config.sample_rate * capture._config.pre_speech_buffer_ms / 1000
         ) // capture._config.blocksize
         
-        # Adaptive noise-floor calibration (~250ms baseline before speech detection)
-        self._calib_frames_target = max(4, int(0.25 * capture._config.sample_rate / max(1, capture._config.blocksize)))
+        # Adaptive noise-floor calibration (~120ms baseline before speech detection)
+        self._calib_frames_target = max(3, int(0.12 * capture._config.sample_rate / max(1, capture._config.blocksize)))
         self._calib_rms: List[float] = []
         self._noise_floor: float = 0.0008
         self._calibrated: bool = False
@@ -805,20 +813,41 @@ def _pcm16_to_wav_bytes(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
-def _transcribe_groq_bytes(audio_data: bytes, *, audio_format: str = "wav", is_pcm16: bool = False) -> Optional[str]:
+_CACHED_GROQ_STT: Dict[str, Any] = {}
+
+
+def _get_groq_stt_client():
+    """Return a cached Groq client with persistent HTTP/TLS connection pooling."""
     try:
-        import io
         from groq import Groq
 
         settings = get_settings()
-        if not settings.GROQ_API_KEY:
+        api_key = getattr(settings, "GROQ_API_KEY", None)
+        if not api_key:
+            return None
+        cached = _CACHED_GROQ_STT.get("client")
+        if cached is not None and _CACHED_GROQ_STT.get("key") == api_key:
+            return cached
+        client = Groq(api_key=api_key)
+        _CACHED_GROQ_STT["client"] = client
+        _CACHED_GROQ_STT["key"] = api_key
+        return client
+    except Exception:
+        return None
+
+
+def _transcribe_groq_bytes(audio_data: bytes, *, audio_format: str = "wav", is_pcm16: bool = False) -> Optional[str]:
+    try:
+        import io
+
+        client = _get_groq_stt_client()
+        if client is None:
             return None
 
         payload_bytes = _pcm16_to_wav_bytes(audio_data) if is_pcm16 else audio_data
         ext = "wav" if is_pcm16 else audio_format.lstrip(".")
         buf = io.BytesIO(payload_bytes)
         buf.name = f"audio.{ext}"
-        client = Groq(api_key=settings.GROQ_API_KEY)
         resp = client.audio.transcriptions.create(
             file=buf,
             model="whisper-large-v3-turbo",
