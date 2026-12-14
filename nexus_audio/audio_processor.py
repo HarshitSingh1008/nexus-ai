@@ -14,7 +14,7 @@ from typing import Tuple, List
 logger = logging.getLogger("nexus.audio.processor")
 
 
-SILENCE_THRESHOLD: float = 0.02
+SILENCE_THRESHOLD: float = 0.0025
 """RMS threshold below which audio is considered silence (0.0-1.0 scale)."""
 
 MIN_AUDIO_LENGTH_SECONDS: float = 0.3
@@ -149,42 +149,49 @@ def detect_speech_segments(
     return segments
 
 
-def normalize_audio(audio_data: bytes, target_rms: float = 0.3) -> bytes:
+def normalize_audio(audio_data: bytes, target_rms: float = 0.15, max_gain: float = 20.0) -> bytes:
     """
-    Normalize audio volume to target RMS level.
-    
+    Normalize audio volume to target RMS level with soft-clipped auto-gain.
+
     Args:
         audio_data: Raw PCM 16-bit audio bytes.
         target_rms: Target RMS level (0.0-1.0).
-    
+        max_gain: Maximum amplification factor for quiet microphones.
+
     Returns:
         Normalized PCM audio bytes.
     """
     if not audio_data:
         return audio_data
-    
+
     current_rms = calculate_rms(audio_data, sample_width=2)
-    if current_rms < 0.001:
-        return audio_data  # Too quiet to normalize
-    
+    if current_rms < 0.0004:
+        return audio_data  # Too quiet (pure noise floor) to normalize
+
     gain = target_rms / current_rms
-    # Clamp gain to prevent excessive amplification
-    gain = max(0.1, min(gain, 5.0))
-    
+    # Clamp gain to prevent excessive amplification of noise
+    gain = max(0.1, min(gain, max_gain))
+
     fmt = "<" + "h" * (len(audio_data) // 2)
     valid_bytes = audio_data[:len(audio_data) - len(audio_data) % 2]
-    
+
     try:
         samples = list(struct.unpack(fmt, valid_bytes))
     except struct.error:
         return audio_data
-    
+
     normalized = []
     for sample in samples:
-        new_sample = int(sample * gain)
-        new_sample = max(-32768, min(32767, new_sample))
+        scaled_norm = (sample * gain) / 32768.0
+        # Soft-clip peaks above 0.85 with tanh so boosted quiet speech never hard-clips
+        if abs(scaled_norm) > 0.85:
+            scaled_norm = math.copysign(
+                0.85 + 0.15 * math.tanh((abs(scaled_norm) - 0.85) / 0.15),
+                scaled_norm,
+            )
+        new_sample = max(-32768, min(32767, int(scaled_norm * 32767.0)))
         normalized.append(new_sample)
-    
+
     return struct.pack(fmt, *normalized)
 
 

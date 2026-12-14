@@ -20,6 +20,7 @@ from functools import lru_cache
 
 from nexus_config.settings import get_settings
 from nexus_brain.service_lifecycle import ServiceBase
+from nexus_audio.audio_processor import calculate_rms, normalize_audio
 
 logger = logging.getLogger("nexus.audio.capture")
 
@@ -43,13 +44,13 @@ class VadDetector:
         self.frame_size = int(sample_rate * frame_duration_ms / 1000)
         self.bytes_per_frame = self.frame_size * 2  # 16-bit mono
         
+        self._energy_threshold = 0.008
         if _WEBRTCAVAILABLE:
-            self._vad = webrtcvad.Vad(2)  # Aggressiveness 0-3
+            self._vad = webrtcvad.Vad(1)  # Aggressiveness 0-3 (1 handles quiet laptop mics reliably)
             self._mode = "webrtcvad"
         else:
             self._vad = None
             self._mode = "energy"
-            self._energy_threshold = 0.015
         
         logger.info(f"VAD initialized: {self._mode} (sr={sample_rate}, frame={frame_duration_ms}ms)")
     
@@ -145,6 +146,9 @@ class AudioCapture(ServiceBase):
         self._is_speaking_fn: Optional[Callable[[], bool]] = None
         self._barge_in_streak: int = 0
         self._barge_in_enabled: bool = True
+        self._speaking_since: Optional[float] = None
+        self._barge_grace_s: float = 0.0
+        self._live_barge_min_frames: int = 2
 
         # Device info & last failure diagnostics
         self._device_info: Optional[Dict] = None
@@ -170,11 +174,23 @@ class AudioCapture(ServiceBase):
         speaking = self._is_speaking_fn() if self._is_speaking_fn else False
         if not speaking:
             self._barge_in_streak = 0
+            self._speaking_since = None
             return False
 
-        from nexus_audio.audio_processor import detect_barge_in_frame
+        # Grace window: the microphone also hears our own speakers, so ignore
+        # the first frames of a new utterance instead of killing it at once.
+        now = time.monotonic()
+        if self._speaking_since is None:
+            self._speaking_since = now
+        if now - self._speaking_since < self._barge_grace_s:
+            self._barge_in_streak = 0
+            return False
 
-        speech_hit = self._vad.is_speech(frame_bytes) or detect_barge_in_frame(frame_bytes)
+        from nexus_audio.audio_processor import SILENCE_THRESHOLD, detect_barge_in_frame
+
+        speech_hit = self._vad.is_speech(frame_bytes) or detect_barge_in_frame(
+            frame_bytes, rms_threshold=SILENCE_THRESHOLD * 2.5
+        )
         if speech_hit:
             self._barge_in_streak += 1
             if self._barge_in_streak >= max(1, int(min_frames)):
@@ -269,15 +285,71 @@ class AudioCapture(ServiceBase):
         except Exception as e:
             logger.warning(f"Device {device_idx} may not support {self._config.sample_rate}Hz: {e}")
         
+        # A live mic needs a longer grace window and more sustained speech
+        # before it interrupts TTS, or speaker echo stops playback at once.
+        self._barge_grace_s = 0.4
+        self._live_barge_min_frames = 4
+
+        # Flush any stale pre-existing frames
+        while not self._frame_queue.empty():
+            try:
+                self._frame_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        target_sr = int(self._config.sample_rate)
+        stream_sr = target_sr
+        stream_block = int(self._config.blocksize)
+
+        # Build candidate (device_idx, sample_rate) pairs: preferred device at 16kHz,
+        # native sample rate fallback, then other available input devices.
+        candidates = [(device_idx, target_sr)]
+        native_sr = int(float(self._device_info.get("default_samplerate") or 0))
+        if native_sr and native_sr != target_sr:
+            candidates.append((device_idx, native_sr))
+        for dev in self.list_devices():
+            d_idx = dev["index"]
+            if d_idx != device_idx:
+                candidates.append((d_idx, target_sr))
+                d_sr = int(dev.get("sample_rate") or 0)
+                if d_sr and d_sr != target_sr:
+                    candidates.append((d_idx, d_sr))
+
+        chosen = None
+        for cand_idx, cand_sr in candidates:
+            try:
+                sd.check_input_settings(
+                    device=cand_idx,
+                    samplerate=cand_sr,
+                    channels=self._config.channels,
+                    dtype=self._config.dtype,
+                )
+                chosen = (cand_idx, cand_sr)
+                break
+            except Exception as e:
+                logger.debug("Input check skipped for dev=%s sr=%s: %s", cand_idx, cand_sr, e)
+
+        if chosen is not None:
+            device_idx, stream_sr = chosen
+            if stream_sr != target_sr:
+                stream_block = max(256, int(round(self._config.blocksize * stream_sr / target_sr)))
+
         # Start stream
         def audio_callback(indata, frames, time_info, status):
             if status:
                 logger.debug(f"Audio callback status: {status}")
             if self._running:
                 try:
-                    # Copy frame data (indata is numpy array)
-                    frame_bytes = indata.tobytes()
-                    self.check_frame_for_barge_in(frame_bytes)
+                    samples = indata.reshape(-1)
+                    if stream_sr != target_sr and len(samples) > 1:
+                        new_len = max(1, int(round(len(samples) * target_sr / stream_sr)))
+                        x_old = np.linspace(0.0, 1.0, num=len(samples), endpoint=False)
+                        x_new = np.linspace(0.0, 1.0, num=new_len, endpoint=False)
+                        samples = np.interp(x_new, x_old, samples.astype(np.float32)).astype(np.int16)
+                    frame_bytes = samples.tobytes()
+                    self.check_frame_for_barge_in(
+                        frame_bytes, min_frames=self._live_barge_min_frames
+                    )
                     self._frame_queue.put_nowait(frame_bytes)
                 except queue.Full:
                     # Drop oldest frame if queue full
@@ -286,19 +358,19 @@ class AudioCapture(ServiceBase):
                         self._frame_queue.put_nowait(frame_bytes)
                     except queue.Empty:
                         pass
-        
+
         self._stream = sd.InputStream(
             device=device_idx,
-            samplerate=self._config.sample_rate,
+            samplerate=stream_sr,
             channels=self._config.channels,
             dtype=self._config.dtype,
-            blocksize=self._config.blocksize,
+            blocksize=stream_block,
             callback=audio_callback,
         )
-        
+
         self._stream.start()
         self._running = True
-        logger.info(f"Audio stream started on device {device_idx} ({self._config.sample_rate}Hz)")
+        logger.info(f"Audio stream started on device {device_idx} ({stream_sr}Hz -> {target_sr}Hz)")
     
     def _stop_stream(self) -> None:
         """Stop the sounddevice input stream."""
@@ -356,6 +428,7 @@ class AudioCapture(ServiceBase):
         silence_timeout: float = 0.7,
         min_speech_duration: float = 0.3,
         on_frame: Optional[Callable[[bytes], None]] = None,
+        on_transcribing: Optional[Callable[[], None]] = None,
     ) -> bool:
         """
         Capture one utterance with VAD endpointing (push-to-talk).
@@ -381,6 +454,7 @@ class AudioCapture(ServiceBase):
                 min_speech_duration=min_speech_duration,
                 vad=self._vad,
                 on_frame=on_frame,
+                on_transcribing=on_transcribing,
             )
             self._capture_session = session
             session.start()
@@ -443,6 +517,7 @@ class _CaptureSession:
         min_speech_duration: float,
         vad: VadDetector,
         on_frame: Optional[Callable[[bytes], None]] = None,
+        on_transcribing: Optional[Callable[[], None]] = None,
     ):
         self.capture = capture
         self.callback = callback
@@ -451,6 +526,7 @@ class _CaptureSession:
         self.min_speech_duration = min_speech_duration
         self.vad = vad
         self.on_frame = on_frame
+        self.on_transcribing = on_transcribing
         
         self.active = False
         self._thread: Optional[threading.Thread] = None
@@ -463,7 +539,11 @@ class _CaptureSession:
             capture._config.sample_rate * capture._config.pre_speech_buffer_ms / 1000
         ) // capture._config.blocksize
         
-        # State
+        # Adaptive noise-floor calibration (~250ms baseline before speech detection)
+        self._calib_frames_target = max(4, int(0.25 * capture._config.sample_rate / max(1, capture._config.blocksize)))
+        self._calib_rms: List[float] = []
+        self._noise_floor: float = 0.0008
+        self._calibrated: bool = False
         self._speech_started = False
         self._finalized = False
         self._speech_start_time = 0.0
@@ -516,8 +596,34 @@ class _CaptureSession:
                         self.on_frame(frame)
                     except Exception:
                         pass
-                
-                is_speech = self.vad.is_speech(frame)
+
+                frame_rms = calculate_rms(frame, sample_width=2)
+
+                # Phase 1: ~250ms ambient noise-floor calibration
+                if not self._calibrated:
+                    self._calib_rms.append(frame_rms)
+                    self._pre_speech_buffer.append(frame)
+                    if len(self._pre_speech_buffer) > self._max_pre_speech_frames:
+                        self._pre_speech_buffer.pop(0)
+                    if len(self._calib_rms) >= self._calib_frames_target:
+                        sorted_rms = sorted(self._calib_rms)
+                        self._noise_floor = sorted_rms[len(sorted_rms) // 2]
+                        self._calibrated = True
+                        logger.info(
+                            "Mic noise floor calibrated: %.5f (start>=%.5f, stop>=%.5f)",
+                            self._noise_floor,
+                            max(self._noise_floor * 2.2, 0.0015),
+                            max(self._noise_floor * 1.4, 0.0010),
+                        )
+                    continue
+
+                start_thresh = max(self._noise_floor * 2.2, 0.0015)
+                stop_thresh = max(self._noise_floor * 1.4, 0.0010)
+                vad_speech = self.vad.is_speech(frame)
+                if not self._speech_started:
+                    is_speech = (frame_rms >= start_thresh) or (vad_speech and frame_rms >= stop_thresh)
+                else:
+                    is_speech = (frame_rms >= stop_thresh) or (vad_speech and frame_rms >= self._noise_floor * 1.1)
                 now = time.time()
                 
                 if is_speech:
@@ -590,6 +696,11 @@ class _CaptureSession:
         
         # Concatenate frames
         audio_data = b"".join(self._audio_buffer)
+        if self.on_transcribing:
+            try:
+                self.on_transcribing()
+            except Exception as cb_err:
+                logger.debug("on_transcribing callback error: %s", cb_err)
         
         # Run transcription in background to not block
         def transcribe_thread():
@@ -612,7 +723,8 @@ class _CaptureSession:
     
     def _transcribe_audio(self, audio_data: bytes) -> str:
         """Transcribe audio using configured online/local STT pipeline."""
-        return transcribe_audio_bytes(audio_data, audio_format="pcm16")
+        boosted = normalize_audio(audio_data, target_rms=0.15, max_gain=20.0)
+        return transcribe_audio_bytes(boosted, audio_format="pcm16")
 
     def _transcribe_groq(self, audio_data: bytes) -> Optional[str]:
         """Transcribe via Groq Whisper API."""

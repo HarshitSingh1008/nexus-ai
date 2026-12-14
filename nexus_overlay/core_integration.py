@@ -67,6 +67,7 @@ class OverlayIntegration:
         self._thread_id: str = "overlay-main"
         self._ready_event = threading.Event()
         self._bus_subscribed = False
+        self._speaking_started_at: float = 0.0
 
     def initialize(
         self, orchestrator=None, wake_word_daemon=None, tts_engine=None
@@ -282,25 +283,34 @@ class OverlayIntegration:
         logger.debug("Overlay: mic capture hooked (recorder.read wrapped)")
 
     def _hook_tts_engine(self) -> None:
-        """Register TTS audio-tap callback and wrap say() for speaking state."""
+        """Register TTS callbacks and wrap say() for speaking state."""
         if not self._tts_engine:
             return
         try:
-            from nexus_audio.tts_engine import set_tts_audio_tap_callback
+            from nexus_audio.tts_engine import (
+                set_tts_audio_tap_callback,
+                set_tts_failure_callback,
+            )
 
             set_tts_audio_tap_callback(self._tts_frame_pushed)
+            set_tts_failure_callback(self._on_tts_failure)
         except Exception as e:
-            logger.debug("Failed to register TTS audio tap callback: %s", e)
+            logger.warning("Failed to register TTS callbacks: %s", e)
 
         original_say = getattr(self._tts_engine, "say", None)
-        if callable(original_say):
+        if callable(original_say) and not getattr(self._tts_engine, "_nexus_overlay_hooked", False):
             async def wrapped_say(*args, **kwargs):
                 ok = await original_say(*args, **kwargs)
                 if ok:
+                    self._speaking_started_at = time.monotonic()
                     self.set_state("speaking")
                 return ok
 
             self._tts_engine.say = wrapped_say
+            try:
+                self._tts_engine._nexus_overlay_hooked = True
+            except Exception:
+                pass
 
         try:
             from nexus_audio.capture import get_audio_capture
@@ -313,8 +323,21 @@ class OverlayIntegration:
         except Exception as e:
             logger.debug("VAD barge-in registration skipped: %s", e)
 
+    def _on_tts_failure(self, message: str) -> None:
+        """Show a clear subtitle warning when every audio backend fails."""
+        text = f"Voice output unavailable: {message}"
+        logger.warning("TTS audio failure reported to HUD: %s", message)
+        try:
+            self._ws_server.send_message("system", text)
+        except Exception as e:
+            logger.warning("Could not broadcast TTS warning: %s", e)
+
     def _on_vad_barge_in(self) -> None:
         """Immediately cancel TTS and transition HUD straight to listening on speech."""
+        # Our own speakers feed the mic; ignore echo right after playback starts.
+        if time.monotonic() - self._speaking_started_at < 0.5:
+            logger.debug("Barge-in ignored (playback just started)")
+            return
         if self._tts_engine:
             barge_fn = getattr(self._tts_engine, "barge_in", None)
             if callable(barge_fn):
@@ -366,9 +389,11 @@ class OverlayIntegration:
             text = action[len("speak_text:"):].strip()
             if text and self._tts_engine:
                 try:
-                    await self._tts_engine.say(text)
+                    ok = await self._tts_engine.say(text)
+                    if ok is False:
+                        logger.warning("TTS replay did not speak (no audio backend)")
                 except Exception as e:
-                    logger.debug("TTS replay failed: %s", e)
+                    logger.warning("TTS replay failed: %s", e)
             return None
 
         if action == "get_models":
@@ -593,23 +618,33 @@ class OverlayIntegration:
             reason = getattr(capture, "last_error", None) or "Check audio device permissions."
             self._ws_server.send_message(
                 "system",
-                f"Could not open microphone: {reason}",
+                f"Could not open microphone ({reason}); switching to browser mic…",
             )
             self.set_state("error")
+            if hasattr(self._ws_server, "_enqueue"):
+                self._ws_server._enqueue(json.dumps({"type": "mic_fallback", "reason": reason}))
             return
+
+        def on_transcribing() -> None:
+            self.set_state("thinking")
+            self._ws_server.send_message("system", "Transcribing…")
 
         def on_transcript(transcript: str) -> None:
             cleaned = (transcript or "").strip()
             if cleaned:
                 self.set_state("thinking")
+                self._ws_server.send_message("user", cleaned, source="voice")
                 self._run_coro_threadsafe(
                     self._process_text_input(cleaned, input_type="voice")
                 )
             elif getattr(capture, "last_error", None):
+                err_reason = str(capture.last_error)
                 self.set_state("error")
                 self._ws_server.send_message(
-                    "system", f"Microphone error: {capture.last_error}"
+                    "system", f"Microphone error: {err_reason}"
                 )
+                if hasattr(self._ws_server, "_enqueue"):
+                    self._ws_server._enqueue(json.dumps({"type": "mic_fallback", "reason": err_reason}))
             else:
                 self.set_state("idle")
                 self._ws_server.send_message("system", "No speech detected.")
@@ -620,23 +655,30 @@ class OverlayIntegration:
             silence_timeout=0.8,
             min_speech_duration=0.3,
             on_frame=self._audio_tap.push_mic_frame,
+            on_transcribing=on_transcribing,
         )
         if session_ok:
             self.set_state("listening")
+            self._ws_server.send_message("system", "Listening…")
         elif getattr(capture, "last_error", None):
+            err_reason = str(capture.last_error)
             self.set_state("error")
+            if hasattr(self._ws_server, "_enqueue"):
+                self._ws_server._enqueue(json.dumps({"type": "mic_fallback", "reason": err_reason}))
         else:
             self.set_state("idle")
 
     async def _handle_voice_input(self, audio_b64: str, audio_fmt: str) -> str:
         """Handle base64-encoded voice audio uploaded from the browser fallback."""
         self.set_state("thinking")
+        self._ws_server.send_message("system", "Transcribing…")
         try:
             raw_bytes = base64.b64decode(audio_b64)
             text = await asyncio.to_thread(
                 self._transcribe_uploaded_audio, raw_bytes, audio_fmt
             )
             if text:
+                self._ws_server.send_message("user", text, source="voice")
                 return await self._process_text_input(text, input_type="voice")
             self._ws_server.send_message("system", "No speech detected.")
             self.set_state("idle")

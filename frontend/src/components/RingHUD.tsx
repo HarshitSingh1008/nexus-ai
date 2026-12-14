@@ -155,14 +155,19 @@ export function RingHUD(props: RingHUDProps) {
     const handleResize = () => {
       if (!container) return
       const rect = container.getBoundingClientRect()
-      const width = Math.max(1, rect.width)
-      const height = Math.max(1, rect.height)
-      camera.aspect = width / height
+      const width = Math.max(1, Math.floor(rect.width))
+      const height = Math.max(1, Math.floor(rect.height))
+      const aspect = width / height
+      camera.aspect = aspect
+      camera.position.z = aspect < 1 ? 6 / Math.max(0.55, aspect) : 6
       camera.updateProjectionMatrix()
-      renderer.setSize(width, height)
+      renderer.setSize(width, height, false)
       composer.setSize(width, height)
     }
     handleResize()
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null
+    resizeObserver?.observe(container)
     window.addEventListener('resize', handleResize)
 
     let rotation = 0
@@ -228,6 +233,7 @@ export function RingHUD(props: RingHUDProps) {
 
     return () => {
       cancelAnimationFrame(frameRef.current)
+      resizeObserver?.disconnect()
       window.removeEventListener('resize', handleResize)
       rings.forEach((m) => {
         m.geometry.dispose()
@@ -270,6 +276,7 @@ export function RingHUD(props: RingHUDProps) {
         position: 'relative',
         width: '100%',
         height: '100%',
+        overflow: 'hidden',
         cursor: 'pointer',
         outline: 'none',
         background: hovered
@@ -278,7 +285,10 @@ export function RingHUD(props: RingHUDProps) {
         transition: 'background 0.2s ease',
       }}
     >
-      <canvas ref={canvasRef} style={{ width: '100%', height: '100%', display: 'block' }} />
+      <canvas
+        ref={canvasRef}
+        style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', display: 'block' }}
+      />
       <svg
         style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', pointerEvents: 'none' }}
         viewBox="0 0 400 400"

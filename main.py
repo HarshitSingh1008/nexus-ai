@@ -293,9 +293,17 @@ def main():
         logger.warning("Memory subsystem initialized with in-memory fallback: %s", e)
 
     # ─── Step 10: Initialize Audio Subsystem ─────────────────────────────────
+    # One shared TTS engine for the orchestrator and the overlay, so every
+    # spoken reply uses the same working playback path.
+    from nexus_audio.tts_engine import get_tts_engine
+
+    tts_engine = get_tts_engine()
     if settings.ENABLE_WAKE_WORD or settings.ENABLE_TTS:
         logger.info("Initializing audio subsystem...")
-        logger.info("Audio subsystem ready (on-demand initialization)")
+        logger.info(
+            "Audio subsystem ready (TTS %s, on-demand playback init)",
+            "enabled" if settings.ENABLE_TTS else "disabled in settings",
+        )
 
     # ─── Step 11: Initialize Agent Orchestrator ──────────────────────────────
     logger.info("Initializing agent orchestrator...")
@@ -317,6 +325,7 @@ def main():
                 return f"Error executing {tool_name}: {str(e)}"
 
         orchestrator.set_tool_executor(tool_executor)
+        orchestrator.set_tts_engine(tts_engine)
         logger.info("Agent orchestrator ready")
     except Exception as e:
         logger.error("Agent orchestrator initialization failed: %s", e)
@@ -327,7 +336,6 @@ def main():
     try:
         from nexus_overlay.core_integration import get_overlay_integration
         from nexus_audio.wake_word import get_wake_word_daemon
-        from nexus_audio.tts_engine import get_tts_engine
 
         if overlay_integration is None:
             overlay_integration = get_overlay_integration()
@@ -336,7 +344,6 @@ def main():
             overlay_started = True
 
         wake_word_daemon = get_wake_word_daemon() if settings.ENABLE_WAKE_WORD else None
-        tts_engine = get_tts_engine() if settings.ENABLE_TTS else None
 
         overlay_integration.initialize(
             orchestrator=orchestrator,

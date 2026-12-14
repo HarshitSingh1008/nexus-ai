@@ -13,6 +13,10 @@ tools_dir = ROOT / 'nexus_tools' / 'tools'
 if tools_dir.exists():
     datas.append((str(tools_dir), 'nexus_tools/tools'))
 
+toml_file = ROOT / 'nexus.toml'
+if toml_file.exists():
+    datas.append((str(toml_file), '.'))
+
 datas += collect_data_files('chromadb')
 datas += collect_data_files('customtkinter')
 

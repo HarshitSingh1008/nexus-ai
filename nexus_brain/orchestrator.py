@@ -563,6 +563,11 @@ class AgentOrchestrator:
         """Set a custom tool executor (for testing)."""
         self._tool_executor = executor
 
+    def set_tts_engine(self, engine) -> None:
+        """Attach the shared TTS engine (the same instance the overlay uses)."""
+        if engine is not None:
+            self._tts_engine = engine
+
     async def run(
         self,
         user_input: str,
@@ -822,13 +827,20 @@ class AgentOrchestrator:
             )
 
     async def _speak_response(self, text: str) -> None:
-        """Speak the response using TTS engine."""
+        """Speak every assistant reply out loud (non-blocking)."""
         if not text or not text.strip():
             return
+        engine = getattr(self, "_tts_engine", None) or get_tts_engine()
+        self._tts_engine = engine
         try:
-            await self._tts_engine.say(text.strip())
+            spoken = await engine.say(text.strip())
         except Exception as e:
-            logger.warning(f"TTS failed: {e}")
+            logger.warning("TTS failed: %s", e)
+            return
+        if spoken is False:
+            logger.warning(
+                "TTS did not speak the reply (TTS disabled or no audio backend)"
+            )
 
     async def _run_planner_path(
         self,

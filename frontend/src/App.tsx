@@ -15,12 +15,6 @@ import type {
   UiPointerTarget,
 } from './types'
 
-interface Message {
-  id: string
-  role: 'user' | 'assistant' | 'system'
-  text: string
-}
-
 declare global {
   interface Window {
     pywebview?: {
@@ -39,7 +33,9 @@ export default function App() {
   const [connected, setConnected] = useState(false)
   const [audioLevel, setAudioLevel] = useState(0.2)
   const [audioBins, setAudioBins] = useState<number[]>(Array(40).fill(0.1))
-  const [messages, setMessages] = useState<Message[]>([])
+  const [subtitle, setSubtitle] = useState('')
+  const [heard, setHeard] = useState('')
+  const [statusNote, setStatusNote] = useState('')
   const [toolEvents, setToolEvents] = useState<ToolActivity[]>([])
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [paletteTab, setPaletteTab] = useState<'models' | 'actions' | 'usage'>('models')
@@ -58,28 +54,12 @@ export default function App() {
   const [kgRelations, setKgRelations] = useState<KnowledgeRelation[]>([])
   const [dueItems, setDueItems] = useState<DueItem[]>([])
   const [uiPointer, setUiPointer] = useState<UiPointerTarget | null>(null)
-  const [input, setInput] = useState('')
 
   const wsRef = useRef<WsClient | null>(null)
-  const messagesEndRef = useRef<HTMLDivElement | null>(null)
   const pointerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const mediaStreamRef = useRef<MediaStream | null>(null)
   const audioChunksRef = useRef<Blob[]>([])
-  const lastLocalUserMsgRef = useRef<{ text: string; ts: number } | null>(null)
-
-  const appendMessage = (role: Message['role'], text: string) => {
-    const clean = text.trim()
-    if (!clean) return
-    setMessages((prev) => [
-      ...prev.slice(-99),
-      { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, role, text: clean },
-    ])
-  }
-
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -118,7 +98,19 @@ export default function App() {
           setState(nextState)
           if (nextState === 'idle') {
             setConstellationSources([])
+            setStatusNote((prev) =>
+              prev === 'Listening…' || prev === 'Transcribing…' ? '' : prev
+            )
+          } else if (nextState === 'speaking') {
+            setStatusNote('')
           }
+        } else if (data.type === 'mic_fallback') {
+          setStatusNote(
+            data.reason
+              ? `Using browser mic (${String(data.reason).slice(0, 60)})`
+              : 'Using browser microphone…'
+          )
+          void startBrowserRecordingFallback()
         } else if (data.type === 'audio') {
           if (typeof data.level === 'number') setAudioLevel(data.level)
           if (Array.isArray(data.bins)) setAudioBins(data.bins)
@@ -214,18 +206,18 @@ export default function App() {
         } else if (data.type === 'model_changed' && data.model) {
           setCurrentModel(data.model)
         } else if (data.type === 'message') {
-          if (data.role && data.text) {
-            if (data.role === 'user') {
-              const last = lastLocalUserMsgRef.current
-              if (last && last.text === data.text.trim() && Date.now() - last.ts < 5000) {
-                lastLocalUserMsgRef.current = null
-                return
-              }
-            }
-            appendMessage(data.role, data.text)
+          const text = typeof data.text === 'string' ? data.text.trim() : ''
+          if (!text) return
+          if (data.role === 'user') {
+            setHeard(text)
+          } else if (data.role === 'assistant') {
+            setSubtitle(text)
+            setStatusNote('')
+          } else {
+            setStatusNote(text)
           }
         } else if (data.type === 'error' && data.message) {
-          appendMessage('system', data.message)
+          setStatusNote(String(data.message))
           setState('error')
         }
       },
@@ -256,7 +248,7 @@ export default function App() {
   const startBrowserRecordingFallback = async () => {
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
-        appendMessage('system', 'Microphone API not available in this view.')
+        setStatusNote('Microphone API not available in this view.')
         return
       }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
@@ -275,6 +267,7 @@ export default function App() {
           const result = typeof reader.result === 'string' ? reader.result : ''
           const base64 = result.split(',')[1]
           if (base64 && wsRef.current) {
+            setStatusNote('Transcribing…')
             wsRef.current.sendVoiceInput(base64, 'webm')
           }
         }
@@ -283,16 +276,17 @@ export default function App() {
         mediaStreamRef.current = null
       }
       recorder.start(100)
+      setStatusNote('Listening (browser mic)…')
       setState('listening')
     } catch {
-      appendMessage('system', 'Microphone access denied or unavailable.')
+      setStatusNote('Microphone access denied or unavailable.')
     }
   }
 
   const toggleMicOrAction = async () => {
     const client = wsRef.current
     if (!client || !client.isOpen()) {
-      appendMessage('system', 'Connecting to NEXUS core... please wait.')
+      setStatusNote('Connecting to NEXUS core... please wait.')
       client?.connect()
       return
     }
@@ -314,19 +308,21 @@ export default function App() {
     }
   }
 
-  const send = () => {
-    const text = input.trim()
-    if (!text) return
-    const client = wsRef.current
-    if (!client || !client.isOpen()) {
-      appendMessage('system', 'Not connected to NEXUS core yet.')
-      client?.connect()
+  const replaySubtitle = () => {
+    const text = subtitle.trim()
+    if (!text) {
+      setStatusNote('Nothing to replay yet.')
       return
     }
-    lastLocalUserMsgRef.current = { text, ts: Date.now() }
-    client.sendUserInput(text)
-    appendMessage('user', text)
-    setInput('')
+    if (!wsRef.current?.sendSpeakText(text)) {
+      setStatusNote('Not connected to NEXUS core yet.')
+      wsRef.current?.connect()
+    }
+  }
+
+  const clearSubtitle = () => {
+    setSubtitle('')
+    setStatusNote('')
   }
 
   const openPalette = () => {
@@ -379,7 +375,7 @@ export default function App() {
       try {
         customPayload = JSON.parse(editedPayloadText)
       } catch {
-        appendMessage('system', 'Edited payload must be valid JSON before approving.')
+        setStatusNote('Edited payload must be valid JSON before approving.')
         return
       }
     }
@@ -555,7 +551,7 @@ export default function App() {
       </div>
 
       {/* Interactive Ring HUD */}
-      <div style={{ flex: 1, position: 'relative', minHeight: '170px' }}>
+      <div style={{ flex: 1, position: 'relative', minHeight: '170px', overflow: 'hidden' }}>
         <RingHUD
           state={state}
           audioLevel={audioLevel}
@@ -595,6 +591,22 @@ export default function App() {
             </button>
           </div>
         )}
+      </div>
+
+      {/* Subtitle Stage: what Nexus heard + the latest spoken reply */}
+      <div className="subtitle-stage">
+        <div className="subtitle-heard">
+          {heard ? `You: "${heard}"` : 'Tap the ring or the mic to speak'}
+        </div>
+        <div className={`subtitle-box${isSpeaking ? ' subtitle-speaking' : ''}`}>
+          {subtitle ||
+            (isThinking
+              ? 'Thinking…'
+              : isListening
+              ? 'Listening…'
+              : 'Ask by voice — Nexus answers out loud here.')}
+        </div>
+        {statusNote && <div className="subtitle-status">{statusNote}</div>}
       </div>
 
       {/* Live Context Constellation (shown while consulting tools/memories/KG) */}
@@ -919,68 +931,9 @@ export default function App() {
         </div>
       )}
 
-      {/* Conversation + Input Area */}
-      <div
-        style={{
-          height: '180px',
-          flexShrink: 0,
-          display: 'flex',
-          flexDirection: 'column',
-          borderTop: '1px solid rgba(63,211,255,0.22)',
-          background: '#06101e',
-        }}
-      >
-        <div className="nexus-scroll" style={{ flex: 1, overflowY: 'auto', padding: '8px 12px' }}>
-          {messages.length === 0 ? (
-            <div style={{ fontSize: '12px', color: 'rgba(139, 233, 255, 0.55)', textAlign: 'center', marginTop: '18px' }}>
-              Click the ring or mic to speak, press Ctrl+K for commands, or type below.
-            </div>
-          ) : (
-            messages.map((m) => (
-              <div
-                key={m.id}
-                style={{
-                  marginBottom: '6px',
-                  fontSize: '13px',
-                  lineHeight: 1.4,
-                  textAlign: m.role === 'user' ? 'right' : m.role === 'system' ? 'center' : 'left',
-                  color: m.role === 'system' ? '#ffab3f' : '#e0f7ff',
-                  fontStyle: m.role === 'system' ? 'italic' : 'normal',
-                }}
-              >
-                {m.role !== 'system' && (
-                  <span style={{ color: m.role === 'user' ? '#8be9ff' : '#3fffb0', fontWeight: 600 }}>
-                    {m.role === 'user' ? 'YOU  ' : 'NEXUS  '}
-                  </span>
-                )}
-                <span style={{ whiteSpace: 'pre-wrap' }}>{m.text}</span>
-                {m.role === 'assistant' && (
-                  <button
-                    type="button"
-                    onClick={() => wsRef.current?.sendSpeakText(m.text)}
-                    title="Speak response"
-                    aria-label="Speak response"
-                    style={{
-                      marginLeft: '6px',
-                      border: 'none',
-                      background: 'transparent',
-                      color: 'rgba(63, 211, 255, 0.7)',
-                      cursor: 'pointer',
-                      fontSize: '11px',
-                      padding: '0 2px',
-                    }}
-                  >
-                    🔊
-                  </button>
-                )}
-              </div>
-            ))
-          )}
-          <div ref={messagesEndRef} />
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 12px', background: '#050c17' }}>
-          <button
+      {/* Centered Voice Dock */}
+      <div className="voice-dock">
+        <button
             type="button"
             onClick={toggleMicOrAction}
             title={
@@ -1029,50 +982,24 @@ export default function App() {
             )}
           </button>
 
-          <input
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') send()
-            }}
-            placeholder="Ask NEXUS anything..."
-            style={{
-              flex: 1,
-              height: '40px',
-              borderRadius: '20px',
-              border: '1px solid rgba(63,211,255,0.3)',
-              background: '#081426',
-              color: '#e0f7ff',
-              padding: '0 14px',
-              outline: 'none',
-              fontSize: '13px',
-            }}
-          />
-
-          <button
-            type="button"
-            onClick={send}
-            aria-label="Send message"
-            title="Send (Enter)"
-            style={{
-              width: '40px',
-              height: '40px',
-              flexShrink: 0,
-              borderRadius: '50%',
-              border: 'none',
-              background: 'linear-gradient(135deg,#3fd3ff,#3fffb0)',
-              color: '#050a14',
-              fontWeight: 700,
-              fontSize: '16px',
-              cursor: 'pointer',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            →
-          </button>
-        </div>
+        <button
+          type="button"
+          className="voice-btn"
+          onClick={replaySubtitle}
+          title="Replay the current subtitle"
+          aria-label="Replay subtitle"
+        >
+          🔊 Replay
+        </button>
+        <button
+          type="button"
+          className="voice-btn"
+          onClick={clearSubtitle}
+          title="Clear the subtitle"
+          aria-label="Clear subtitle"
+        >
+          Clear
+        </button>
       </div>
 
       {/* Ctrl+K Quick Command & Model Palette */}
@@ -1117,7 +1044,8 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
-                  setMessages([])
+                  setSubtitle('')
+                  setStatusNote('')
                   setToolEvents([])
                   setPaletteOpen(false)
                 }}
@@ -1132,7 +1060,7 @@ export default function App() {
                   fontSize: '12px',
                 }}
               >
-                Clear chat & tool log
+                Clear subtitle & tool log
               </button>
               <button
                 type="button"

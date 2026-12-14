@@ -216,3 +216,100 @@ class TestLockedTelegramVoiceLoop:
         assert appr_res["accepted"] is True
         assert store.get_action(act.id).status == "approved"
         store.close()
+
+
+class TestQuietMicCalibrationAndAutoGain:
+    def test_normalize_audio_boosts_quiet_mic_with_soft_clip(self):
+        import struct
+        import pytest
+        from nexus_audio.audio_processor import SILENCE_THRESHOLD, calculate_rms, normalize_audio
+
+        assert SILENCE_THRESHOLD == pytest.approx(0.0025)
+
+        # Synthesize ~0.0033 RMS speech-like PCM16 (peak ~153 / amplitude 153 -> RMS ~ 108 / 32768 ≈ 0.0033)
+        samples = [int(153 * (1 if (i % 20) < 10 else -1)) for i in range(1600)]
+        quiet_pcm = struct.pack("<" + "h" * len(samples), *samples)
+        raw_rms = calculate_rms(quiet_pcm)
+        assert 0.0028 <= raw_rms <= 0.0050
+
+        boosted = normalize_audio(quiet_pcm, target_rms=0.15, max_gain=20.0)
+        boosted_rms = calculate_rms(boosted)
+        assert boosted_rms >= 0.06  # 20x gain on ~0.0033 -> ~0.066..0.09
+        unpacked = struct.unpack("<" + "h" * len(samples), boosted)
+        assert all(-32768 <= s <= 32767 for s in unpacked)
+
+    def test_capture_session_adaptive_noise_floor_detects_quiet_speech(self, monkeypatch):
+        import queue
+        import struct
+        from nexus_audio.capture import AudioConfig, AudioCapture, VadDetector, _CaptureSession
+
+        cap = AudioCapture()
+        cap._config = AudioConfig(sample_rate=16000, blocksize=480)
+        vad = VadDetector(sample_rate=16000, frame_duration_ms=30)
+
+        def make_frame(amp: int) -> bytes:
+            vals = [amp if (i % 16) < 8 else -amp for i in range(480)]
+            return struct.pack("<" + "h" * 480, *vals)
+
+        ambient = make_frame(20)   # ~0.0006 RMS
+        speech = make_frame(108)   # ~0.0033 RMS
+
+        # Feed ~250ms (8 frames) ambient, ~0.45s (15 frames) quiet speech, then silence
+        frames = [ambient] * 10 + [speech] * 15 + [ambient] * 20
+        frame_iter = iter(frames)
+        monkeypatch.setattr(cap, "get_frame", lambda timeout=0.1: next(frame_iter, None))
+
+        transcribed_inputs = []
+        results = []
+
+        session = _CaptureSession(
+            capture=cap,
+            callback=lambda txt: results.append(txt),
+            max_duration=3.0,
+            silence_timeout=0.15,
+            min_speech_duration=0.05,
+            vad=vad,
+        )
+        monkeypatch.setattr(
+            "nexus_audio.capture.transcribe_audio_bytes",
+            lambda data, audio_format="pcm16": (transcribed_inputs.append(data) or "open notepad"),
+        )
+
+        # Force webrtcvad to return False so adaptive RMS threshold alone must catch quiet speech
+        monkeypatch.setattr(vad, "is_speech", lambda frame: False)
+
+        session.active = True
+        session._session_start_time = 0.0
+        import time
+        session._session_start_time = time.time()
+        session._run()
+        # Wait briefly for transcribe thread
+        deadline = time.time() + 2.0
+        while not results and time.time() < deadline:
+            time.sleep(0.02)
+
+        assert session._calibrated is True
+        assert results == ["open notepad"]
+        assert len(transcribed_inputs) == 1
+
+    def test_audio_tap_scales_quiet_mic_for_ring_hud(self):
+        import numpy as np
+        from nexus_overlay.audio_tap import AudioTapManager
+
+        class FakeWS:
+            def __init__(self):
+                self.sent = []
+
+            def send_audio(self, source, level, bins):
+                self.sent.append((source, level, bins))
+
+        ws = FakeWS()
+        mgr = AudioTapManager()
+        mgr._ws_server = ws
+        # 0.0033 RMS sine wave
+        t = np.arange(mgr._fft_size, dtype=np.float32)
+        sig = 0.0047 * np.sin(2.0 * np.pi * 440.0 * t / 16000.0)
+        level, bins = mgr._compute_fft(sig, source="mic")
+        assert level >= 0.3
+        assert len(bins) == mgr._bins
+        assert mgr._should_send("mic", level, bins, 0.0, None) is True

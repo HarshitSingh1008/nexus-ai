@@ -132,6 +132,16 @@ def set_tts_audio_tap_callback(callback: callable) -> None:
     _tts_audio_tap_callback = callback
 
 
+# Audio failure callback (set by the overlay so the HUD can show a warning)
+_tts_failure_callback: Optional[callable] = None
+
+
+def set_tts_failure_callback(callback: callable) -> None:
+    """Set the callback used when every TTS audio backend fails."""
+    global _tts_failure_callback
+    _tts_failure_callback = callback
+
+
 def _decode_mp3_to_pcm(mp3_path: str) -> Optional[bytes]:
     """
     Decode MP3 file to raw PCM bytes (16-bit, mono, 16kHz).
@@ -182,28 +192,61 @@ class TTSEngine(ServiceBase):
         self._speaking_active: bool = False
         self._last_backend: str = "edge_tts"
         self._pygame_initialized = False
+        self._init_lock = threading.Lock()
+        self._last_failure_warn: float = 0.0
         
         # Track temp files for cleanup
         self._temp_files: List[str] = []
         self._cleanup_thread: Optional[threading.Thread] = None
     
     def _init_pygame(self) -> None:
-        """Initialize pygame mixer for audio playback."""
+        """Initialize pygame mixer for audio playback (safe to call again)."""
+        if self._pygame_initialized:
+            return
         try:
             import pygame
-            pygame.mixer.pre_init(
-                frequency=self._settings.AUDIO_SAMPLE_RATE,
-                size=-16,
-                channels=1,
-                buffer=self._settings.AUDIO_BUFFER_SIZE,
-            )
-            pygame.mixer.init()
+            if not pygame.mixer.get_init():
+                pygame.mixer.pre_init(
+                    frequency=self._settings.AUDIO_SAMPLE_RATE,
+                    size=-16,
+                    channels=1,
+                    buffer=self._settings.AUDIO_BUFFER_SIZE,
+                )
+                pygame.mixer.init()
             self._pygame_initialized = True
-            logger.debug("pygame mixer initialized (rate=%dHz, buffer=%d)",
-                self._settings.AUDIO_SAMPLE_RATE, self._settings.AUDIO_BUFFER_SIZE)
+            logger.info("TTS audio output ready (pygame mixer, %dHz)",
+                self._settings.AUDIO_SAMPLE_RATE)
         except Exception as e:
             self._pygame_initialized = False
-            logger.warning("pygame mixer init failed: %s. TTS disabled.", e)
+            logger.warning("pygame mixer init failed: %s", e)
+
+    def _ensure_playback_ready(self) -> bool:
+        """
+        Lazily start the audio output path.
+
+        The live app never runs the service lifespan, so pygame mixer was never
+        initialised and every non-blocking say() played into nothing. Start it
+        on first use instead, from whichever thread speaks.
+        """
+        if self._pygame_initialized:
+            return True
+        with self._init_lock:
+            if not self._pygame_initialized:
+                self._init_pygame()
+            return self._pygame_initialized
+
+    def _report_audio_failure(self, message: str, *, once_per: float = 30.0) -> None:
+        """Log audio failures at WARNING and warn the HUD, never silently."""
+        now = time.monotonic()
+        if now - self._last_failure_warn >= once_per:
+            self._last_failure_warn = now
+            logger.warning("TTS audio output failed: %s", message)
+        callback = _tts_failure_callback
+        if callable(callback):
+            try:
+                callback(message)
+            except Exception as exc:
+                logger.warning("TTS failure callback error: %s", exc)
     
     # ── Service Lifecycle ───────────────────────────────────────────────────
     
@@ -414,11 +457,17 @@ class TTSEngine(ServiceBase):
             loop.close()
         return temp_path
 
+    def _aborted(self, gen_id: Optional[int]) -> bool:
+        """True when playback was stopped or replaced by a newer utterance."""
+        return self._stop_event.is_set() or (
+            gen_id is not None and gen_id != self._generation_id
+        )
+
     def _synthesize_and_play(
         self, text: str, profile: VoiceProfile, *, gen_id: Optional[int] = None
     ) -> None:
-        """Synthesize sentence via Edge TTS, with automatic offline pyttsx3/SAPI5 fallback."""
-        if self._stop_event.is_set() or (gen_id is not None and gen_id != self._generation_id):
+        """Synthesize sentence via Edge TTS, with automatic offline SAPI5 fallback."""
+        if self._aborted(gen_id):
             return
 
         temp_path = None
@@ -427,7 +476,7 @@ class TTSEngine(ServiceBase):
             temp_path = self._synthesize_edge_file(text, profile)
             self._last_backend = "edge_tts"
 
-            if self._stop_event.is_set() or (gen_id is not None and gen_id != self._generation_id):
+            if self._aborted(gen_id):
                 self._cleanup_file(temp_path)
                 temp_path = None
                 return
@@ -454,10 +503,20 @@ class TTSEngine(ServiceBase):
                     sd.wait()
                     return
                 except Exception as fx_err:
-                    logger.debug("Cyber FX sounddevice playback skipped (%s); using pygame", fx_err)
+                    logger.warning("Cyber FX playback failed (%s); using pygame", fx_err)
 
-            if self._pygame_initialized:
-                self._play_mp3(temp_path)
+            # The live app never starts the service lifespan, so make sure the
+            # speaker output exists before we try to play the clip.
+            if not self._ensure_playback_ready():
+                if self._aborted(gen_id):
+                    return
+                self._report_audio_failure("speaker output unavailable (pygame mixer)")
+                self._speak_sapi_offline(text)
+                return
+
+            if not self._play_mp3(temp_path) and not self._aborted(gen_id):
+                logger.warning("pygame could not play the TTS clip; using offline TTS fallback")
+                self._speak_sapi_offline(text)
 
         except ImportError:
             logger.warning("edge-tts not installed; falling back to offline TTS")
@@ -470,9 +529,26 @@ class TTSEngine(ServiceBase):
                 threading.Timer(MAX_TEMP_AGE, self._cleanup_file, args=[temp_path]).start()
 
     def _speak_sapi_offline(self, text: str) -> None:
-        """Offline TTS fallback (pyttsx3 if installed, else interruptible Windows SAPI5)."""
+        """
+        Offline TTS fallback that is safe from any thread.
+
+        Windows SAPI5 runs in a child PowerShell process, so it has no COM
+        apartment requirements and works from the TTS worker thread. pyttsx3
+        is only a secondary option because it needs COM on the calling thread.
+        """
         if self._stop_event.is_set():
             return
+
+        if sys.platform == "win32" and self._speak_windows_sapi(text):
+            return
+
+        try:
+            import pythoncom  # type: ignore
+
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+
         try:
             import pyttsx3
 
@@ -481,31 +557,55 @@ class TTSEngine(ServiceBase):
             engine.say(text)
             engine.runAndWait()
             return
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("pyttsx3 offline TTS unavailable: %s", e)
 
-        if sys.platform != "win32":
-            self._last_backend = "offline_noop"
-            return
+        self._last_backend = "offline_noop"
+        self._report_audio_failure(
+            "all audio backends failed (edge-tts, pygame, Windows SAPI5)"
+        )
 
-        self._last_backend = "sapi5"
+    def _speak_windows_sapi(self, text: str) -> bool:
+        """Speak through Windows SAPI5 via an encoded PowerShell command."""
+        import base64
+        import subprocess
+
+        safe_text = (text or "").replace("\r", " ").replace("\n", " ").strip()[:600]
+        if not safe_text:
+            return False
+
+        payload = base64.b64encode(safe_text.encode("utf-8")).decode("ascii")
+        script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            f"$t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{payload}')); "
+            "$s.Speak($t)"
+        )
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+
         try:
-            import subprocess
-
-            safe_text = text.replace("'", "''").replace("\n", " ")[:600]
-            ps_cmd = (
-                "Add-Type -AssemblyName System.Speech; "
-                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                f"$s.Speak('{safe_text}')"
-            )
             proc = subprocess.Popen(
-                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-EncodedCommand",
+                    encoded,
+                ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            self._active_sapi_proc = proc
-            deadline = time.monotonic() + 30.0
+        except Exception as e:
+            logger.warning("Windows SAPI5 fallback could not start: %s", e)
+            return False
+
+        self._last_backend = "sapi5"
+        self._active_sapi_proc = proc
+        deadline = time.monotonic() + 30.0
+        try:
             while proc.poll() is None:
                 if self._stop_event.wait(0.01):
                     proc.terminate()
@@ -513,39 +613,43 @@ class TTSEngine(ServiceBase):
                 if time.monotonic() >= deadline:
                     proc.kill()
                     break
-        except Exception as sapi_err:
-            logger.debug("Offline SAPI TTS fallback unavailable: %s", sapi_err)
+        except Exception as e:
+            logger.warning("Windows SAPI5 playback error: %s", e)
+            return False
         finally:
             self._active_sapi_proc = None
+        return True
     
-    def _play_mp3(self, file_path: str) -> None:
+    def _play_mp3(self, file_path: str) -> bool:
         """
         Play an MP3 file using pygame mixer.
-        
+
         Blocks until playback finishes or stop is requested.
+        Returns True when the clip played or playback was stopped on purpose,
+        and False when the mixer could not play it at all.
         """
-        if not self._pygame_initialized:
-            return
-        
+        if not self._pygame_initialized and not self._ensure_playback_ready():
+            return False
+
         try:
             import pygame
-            
+
             if self._stop_event.is_set():
-                return
-            
+                return True
+
             pygame.mixer.music.load(file_path)
             pygame.mixer.music.play()
-            
+
             # Wait for playback to finish (checking stop event)
             while pygame.mixer.music.get_busy():
                 if self._stop_event.wait(0.01):
                     pygame.mixer.music.stop()
                     break
-        
-        except pygame.error as e:
-            logger.debug("pygame playback error: %s", e)
+            return True
+
         except Exception as e:
-            logger.warning("Audio playback error: %s", e)
+            self._report_audio_failure(f"pygame playback error: {e}")
+            return False
     
     def _stop_current(self) -> None:
         """Stop any currently playing audio and flush pending queued sentences (<100ms)."""
@@ -583,16 +687,26 @@ class TTSEngine(ServiceBase):
         """Stop current speech and clear queue."""
         self._stop_current()
     
-    def _cleanup_file(self, file_path: Optional[str]) -> None:
-        """Remove a temp file if it exists."""
-        if file_path and os.path.exists(file_path):
-            try:
-                os.unlink(file_path)
-                with self._lock:
-                    if file_path in self._temp_files:
-                        self._temp_files.remove(file_path)
-            except Exception:
-                pass
+    def _cleanup_file(self, file_path: Optional[str], _attempts: int = 0) -> None:
+        """Remove a temp file, retrying while Windows still holds the handle."""
+        if not file_path:
+            return
+        if not os.path.exists(file_path):
+            with self._lock:
+                if file_path in self._temp_files:
+                    self._temp_files.remove(file_path)
+            return
+        try:
+            os.unlink(file_path)
+            with self._lock:
+                if file_path in self._temp_files:
+                    self._temp_files.remove(file_path)
+        except OSError:
+            # Windows keeps the MP3 locked while pygame reads it.
+            if _attempts < 5:
+                threading.Timer(
+                    5.0, self._cleanup_file, args=[file_path, _attempts + 1]
+                ).start()
     
     def _cleanup_loop(self) -> None:
         """Periodic cleanup of old temp files."""

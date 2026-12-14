@@ -69,6 +69,7 @@ class AudioTapManager:
         self._last_tts_level = 0.0
         self._last_mic_bins: Optional[List[float]] = None
         self._last_tts_bins: Optional[List[float]] = None
+        self._mic_rms_peak = 0.006
         
         # Callbacks for integration
         self._mic_frame_callback: Optional[Callable[[bytes], None]] = None
@@ -199,7 +200,7 @@ class AudioTapManager:
             audio_data = np.array(list(buffer)[-self._fft_size:], dtype=np.float32)
         
         # Compute FFT
-        level, bins = self._compute_fft(audio_data)
+        level, bins = self._compute_fft(audio_data, source=source)
         
         # Only send if changed significantly (reduce WebSocket traffic)
         if self._should_send(source, level, bins, last_level, last_bins):
@@ -213,7 +214,7 @@ class AudioTapManager:
                 self._last_tts_level = level
                 self._last_tts_bins = bins
     
-    def _compute_fft(self, audio_data: np.ndarray) -> tuple:
+    def _compute_fft(self, audio_data: np.ndarray, source: str = "tts") -> tuple:
         """
         Compute FFT magnitude bins from audio data.
         
@@ -233,8 +234,15 @@ class AudioTapManager:
             magnitude = magnitude / max_mag
         
         # Overall level (RMS of windowed signal)
-        level = float(np.sqrt(np.mean(windowed ** 2)))
-        level = min(1.0, level * 3.0)  # Scale for visibility
+        raw_rms = float(np.sqrt(np.mean(windowed ** 2)))
+        if source == "mic":
+            if raw_rms > self._mic_rms_peak:
+                self._mic_rms_peak = 0.7 * raw_rms + 0.3 * self._mic_rms_peak
+            else:
+                self._mic_rms_peak = max(0.004, self._mic_rms_peak * 0.995)
+            level = min(1.0, raw_rms / max(self._mic_rms_peak, 0.004))
+        else:
+            level = min(1.0, raw_rms * 3.0)  # Scale for visibility
         
         # Downsample to target bin count
         if len(magnitude) > self._bins:
@@ -264,7 +272,7 @@ class AudioTapManager:
                 return True
         
         # Always send if active (non-silent)
-        if level > 0.02:
+        if level > 0.015:
             return True
         
         return False
