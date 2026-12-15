@@ -127,6 +127,8 @@ class LiveSpec(BaseModel):
     affective_dialog: bool = False
     vision_enabled: bool = False
     google_search_grounding: bool = False
+    silence_stop_s: float = Field(0.8, gt=0.0)
+    no_speech_timeout_s: float = Field(6.0, gt=0.0)
 
 
 class UISpec(BaseModel):
@@ -154,16 +156,7 @@ class ToolsAndMemorySpec(BaseModel):
     ui: UISpec = Field(default_factory=UISpec)
 
 
-class LearningSpec(BaseModel):
-    """Fifth primitive: unified SKILL.md skill engine & eval-gated learning."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    skills_dir: str = Field("~/.nexus_ai/skills", min_length=1)
-    skill_discovery_enabled: bool = True
-    adaptive_playbook_enabled: bool = True
-    eval_gated_promotion: bool = True
-    min_trace_frequency: int = Field(3, ge=1, le=50)
 
 
 class PersonaSpec(BaseModel):
@@ -186,7 +179,6 @@ class PrivacySpec(BaseModel):
     local_first: bool = True
     scrub_secrets_before_cloud: bool = True
     vision_privacy_gate: Literal["block_cloud", "warn", "allow_local_only"] = "block_cloud"
-    telemetry_enabled: bool = True
     audit_log_max_bytes: int = Field(10485760, ge=65536)
 
 
@@ -199,7 +191,6 @@ class NexusRuntimeSpec(BaseModel):
     engine: EngineSpec = Field(default_factory=EngineSpec)
     agents: AgentsSpec = Field(default_factory=AgentsSpec)
     tools_and_memory: ToolsAndMemorySpec = Field(default_factory=ToolsAndMemorySpec)
-    learning: LearningSpec = Field(default_factory=LearningSpec)
     persona: PersonaSpec = Field(default_factory=PersonaSpec)
     privacy: PrivacySpec = Field(default_factory=PrivacySpec)
     live: LiveSpec = Field(default_factory=LiveSpec)
@@ -319,11 +310,5 @@ def describe_primitives(spec: Optional[NexusRuntimeSpec] = None) -> Dict[str, Di
             "stt_backend": cfg.tools_and_memory.audio.stt_backend,
             "tts_backend": cfg.tools_and_memory.audio.tts_backend,
             "ui_mode": cfg.tools_and_memory.ui.mode,
-        },
-        "Learning": {
-            "skills_dir": cfg.learning.skills_dir,
-            "skill_discovery_enabled": cfg.learning.skill_discovery_enabled,
-            "adaptive_playbook_enabled": cfg.learning.adaptive_playbook_enabled,
-            "eval_gated_promotion": cfg.learning.eval_gated_promotion,
         },
     }

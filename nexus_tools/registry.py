@@ -1,11 +1,11 @@
 """
 NEXUS AI v4.0 — Tool registry + plugin loader + watchdog.
 
-Central tool registry managing all 22 built-in tools and dynamically
+Central tool registry managing the 12 canonical built-in tools and dynamically
 loaded plugins. Supports hot-reload via watchdog file monitoring.
 
 Key responsibilities:
-  1. Register all 22 tools at boot
+  1. Register the 12 canonical tools at boot
   2. Load and register plugins from APP_ROOT/plugins/
   3. Watch for file changes and hot-reload plugins
   4. Provide tool listing for the LLM system prompt
@@ -68,6 +68,12 @@ _VALID_TOOL_ACTIONS: Dict[str, Tuple[str, ...]] = {
         "clipboard_write",
     ),
     "mcp_bridge": ("connect", "disconnect", "list", "call", "health"),
+}
+
+# Internal legacy callers resolve to a canonical tool without registering a
+# duplicate top-level name or inflating list_tools().
+_LEGACY_TOOL_ALIASES: Dict[str, Tuple[str, Dict[str, Any]]] = {
+    "system_monitor": ("device_control", {"action": "system_monitor"}),
 }
 
 
@@ -172,8 +178,8 @@ SHARED_UI_LOCK: SharedUILock = SharedUILock()
 
 def extract_tool_description(tool_func: Any) -> str:
     """
-    Extract a non-empty single-line description from a plain function or LangChain
-    StructuredTool/BaseTool (checking `.description`, `.func.__doc__`, then `.__doc__`).
+    Extract a non-empty single-line description from a plain callable
+    (checking `.description`, `.func.__doc__`, then `.__doc__`).
     """
     raw = ""
     desc_attr = getattr(tool_func, "description", None)
@@ -369,7 +375,7 @@ class ToolRegistry(ServiceBase):
         Register a tool function in the registry.
         
         Args:
-            tool_func: The tool function (preferably @tool-decorated from langchain).
+            tool_func: A plain Python callable with a docstring and type hints.
             source: "builtin" | "plugin" | "synthesized".
             metadata: Optional PluginMetadata. Generated if not provided.
         
@@ -383,7 +389,6 @@ class ToolRegistry(ServiceBase):
         if metadata and metadata.name:
             name = metadata.name
         else:
-            # For LangChain @tool decorated functions (StructuredTool), check name first
             name = getattr(tool_func, "name", None) or getattr(tool_func, "__name__", None)
         
         if not name:
@@ -461,8 +466,21 @@ class ToolRegistry(ServiceBase):
                 return True
             return False
     
+    @staticmethod
+    def _resolve_legacy_alias(
+        tool_name: str, tool_input: Dict[str, Any]
+    ) -> Tuple[str, Dict[str, Any]]:
+        """Resolve an internal legacy call without exposing another tool."""
+        alias = _LEGACY_TOOL_ALIASES.get(tool_name)
+        if alias is None:
+            return tool_name, tool_input
+        canonical, defaults = alias
+        merged = dict(defaults)
+        merged.update(tool_input)
+        return canonical, merged
+
     def get_tool(self, name: str) -> Optional[Callable]:
-        """Get a tool function by name."""
+        """Get a registered canonical or dynamic tool function by name."""
         with self._lock:
             return self._tools.get(name)
     
@@ -600,7 +618,16 @@ class ToolRegistry(ServiceBase):
         # Special internal commands
         if tool_name == "__list_tools__":
             return self.format_for_prompt()
-        
+
+        if not isinstance(tool_input, dict):
+            return json.dumps({
+                "success": False,
+                "result": None,
+                "error": "Tool input must be a JSON object.",
+                "expected_parameters": [],
+                "missing_required": [],
+            })
+        tool_name, tool_input = self._resolve_legacy_alias(tool_name, tool_input)
         tool_func = self.get_tool(tool_name)
         if tool_func is None:
             return json.dumps({
@@ -705,8 +732,7 @@ class ToolRegistry(ServiceBase):
         """
         Call a tool function with the given input.
         
-        Handles both sync and async tools, as well as @tool-decorated
-        LangChain tools vs plain functions.
+        Handles both synchronous and asynchronous plain Python callables.
         
         Args:
             tool_func: The tool callable.
@@ -715,16 +741,6 @@ class ToolRegistry(ServiceBase):
         Returns:
             Tool output as a string.
         """
-        # If it's a LangChain BaseTool, use its .invoke() method
-        if hasattr(tool_func, "invoke") and not inspect.iscoroutinefunction(tool_func.invoke):
-            return await asyncio.get_event_loop().run_in_executor(
-                None, lambda: tool_func.invoke(tool_input)
-            )
-        
-        # If it has an .ainvoke() method (async LangChain tool)
-        if hasattr(tool_func, "ainvoke"):
-            return await tool_func.ainvoke(tool_input)
-        
         # Plain async function
         if asyncio.iscoroutinefunction(tool_func):
             return await tool_func(**tool_input)
@@ -750,6 +766,9 @@ class ToolRegistry(ServiceBase):
         Returns:
             JSON string result.
         """
+        if not isinstance(tool_input, dict):
+            return json.dumps({"success": False, "error": "Tool input must be a JSON object."})
+        tool_name, tool_input = self._resolve_legacy_alias(tool_name, tool_input)
         tool_func = self.get_tool(tool_name)
         if tool_func is None:
             return json.dumps({
@@ -1132,119 +1151,49 @@ class ToolRegistry(ServiceBase):
             return loaded
 
     def _load_builtin_tools(self) -> int:
-        """
-        Load all built-in tools from nexus_tools.tools package.
-        
-        Each tool module should define a tool function decorated with @tool.
-        The function name should match the module's purpose.
-        
-        Returns:
-            Number of tools successfully loaded.
-        """
-        import nexus_tools.tools as tools_package
-        
-        tools_dir = Path(tools_package.__file__).parent
-        
+        """Register exactly the 12 canonical built-in tools, never helpers."""
+        builtin_specs = (
+            ("open_application", "nexus_tools.tools.t23_open_application", "open_application"),
+            ("window_manager", "nexus_tools.tools.t10_window_manager", "window_manager"),
+            ("desktop_automation", "nexus_tools.tools.t06_desktop_automation", "desktop_automation"),
+            ("screen_probe", "nexus_tools.tools.t32_screen_probe", "screen_probe"),
+            ("file_manager", "nexus_tools.tools.t02_file_manager", "file_manager"),
+            ("run_system_command", "nexus_tools.tools.t01_system_command", "run_system_command"),
+            ("python_interpreter", "nexus_tools.tools.t07_python_interpreter", "python_interpreter"),
+            ("web_tools", "nexus_tools.tools.t41_core_spine", "web_tools"),
+            ("device_control", "nexus_tools.tools.t39_device_control", "device_control"),
+            ("knowledge_memory", "nexus_tools.tools.t38_knowledge_graph", "knowledge_memory"),
+            ("personal_ops", "nexus_tools.tools.t41_core_spine", "personal_ops"),
+            ("mcp_bridge", "nexus_tools.tools.t27_mcp_bridge", "mcp_bridge"),
+        )
         count = 0
-        validation_errors = []
-        seen_in_pass: Dict[str, str] = {}
-        
-        for file_path in sorted(tools_dir.glob("t*.py")):
-            if file_path.stem == "__init__":
-                continue
-            
+        validation_errors: List[str] = []
+        for name, module_name, attr_name in builtin_specs:
             try:
-                module_name = f"nexus_tools.tools.{file_path.stem}"
-                spec = importlib.util.spec_from_file_location(module_name, file_path)
-                if spec is None or spec.loader is None:
+                module = importlib.import_module(module_name)
+                func = getattr(module, attr_name)
+                if not callable(func):
+                    raise TypeError(f"{attr_name} is not callable")
+                desc = extract_tool_description(func)
+                if not desc:
+                    validation_errors.append(f"{name}: empty description")
                     continue
-                
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
-                
-                # Find @tool-decorated functions
-                tools_found = 0
-                _non_tool_helpers = {"tool", "validate_tool_schema", "check_ssrf", "is_host_in_scope"}
-                for attr_name in dir(module):
-                    # Skip the @tool decorator and internal module helper functions
-                    if attr_name in _non_tool_helpers:
-                        continue
-                    
-                    attr = getattr(module, attr_name)
-                    
-                    # Skip typing imports (List, Dict, Optional, etc.) and pathlib Path
-                    if attr_name in ("Any", "Dict", "List", "Optional", "Path", "Callable", "Awaitable", "Tuple", "Set", "Literal"):
-                        continue
-                    
-                    # Skip imported helpers (e.g. dataclass, field, check_ssrf) — only register
-                    # tools actually defined in this module. For @tool StructuredTool objects,
-                    # check the wrapped .func.__module__ rather than StructuredTool.__module__.
-                    origin_obj = getattr(attr, "func", attr)
-                    attr_mod = getattr(origin_obj, "__module__", None)
-                    if attr_mod and attr_mod != module_name:
-                        continue
-
-                    # A tool must be callable and have either __name__ (function) or name (StructuredTool)
-                    has_name = hasattr(attr, "__name__") or hasattr(attr, "name")
-                    if not has_name or not callable(attr) or attr_name.startswith("_"):
-                        continue
-                    
-                    # Check if it's a function, a LangChain StructuredTool, or has invoke
-                    is_valid_tool = inspect.isfunction(attr) or hasattr(attr, "invoke")
-                    if not is_valid_tool:
-                        continue
-                    
-                    # Extract description from .description, .func.__doc__, or .__doc__
-                    desc = extract_tool_description(attr)
-                    if not desc:
-                        validation_errors.append(f"{attr_name}: empty description")
-                        continue
-                    
-                    if len(desc) > 200:
-                        validation_errors.append(f"{attr_name}: description too long ({len(desc)} chars)")
-                    
-                    reg_name = attr_name
-                    if reg_name in seen_in_pass:
-                        validation_errors.append(
-                            f"Duplicate builtin tool '{reg_name}' in {file_path.stem} "
-                            f"(already defined in {seen_in_pass[reg_name]})"
-                        )
-                        continue
-                    if reg_name in self._tools:
-                        existing_origin = getattr(self._tools[reg_name], "func", self._tools[reg_name])
-                        existing_mod = getattr(existing_origin, "__module__", None)
-                        existing_meta = self._metadata.get(reg_name)
-                        existing_source = existing_meta.source if existing_meta else "builtin"
-                        if existing_source == "builtin" and existing_mod and existing_mod != module_name:
-                            validation_errors.append(
-                                f"Duplicate builtin tool '{reg_name}' in {file_path.stem} "
-                                f"(conflicts with {existing_mod})"
-                            )
-                            continue
-                    seen_in_pass[reg_name] = file_path.stem
-
-                    logger.debug("Tool '%s' description: '%s' (type=%s)", reg_name, desc, type(attr).__name__)
-                    
-                    self.register(attr, source="builtin", metadata=PluginMetadata(
-                        name=reg_name,  # Force use of module-level variable name
+                self.register(
+                    func,
+                    source="builtin",
+                    metadata=PluginMetadata(
+                        name=name,
                         description=desc,
-                        source="builtin"
-                    ))
-                    tools_found += 1
-                
-                if tools_found == 0:
-                    logger.debug("No tools found in %s (stub file)", file_path.stem)
-                
-                count += tools_found
-            
-            except Exception as e:
-                logger.error("Failed to load tools from '%s': %s", file_path.stem, e, exc_info=True)
-                validation_errors.append(f"{file_path.stem}: module load error ({type(e).__name__}: {e})")
-        
-        # Run validation for tools that have validate_tool_schema function
+                        source="builtin",
+                    ),
+                )
+                count += 1
+            except Exception as exc:
+                logger.error("Failed to load canonical tool '%s': %s", name, exc, exc_info=True)
+                validation_errors.append(f"{name}: module load error ({type(exc).__name__}: {exc})")
+
         self._validate_tool_schemas(validation_errors)
-        
-        logger.info("Loaded %d built-in tools", count)
+        logger.info("Loaded %d canonical built-in tools", count)
         return count
     
     def _validate_tool_schemas(self, validation_errors: List[str]) -> None:

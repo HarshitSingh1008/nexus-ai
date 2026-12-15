@@ -68,8 +68,6 @@ _TOOL_SYNONYMS: Dict[str, str] = {
     "walkthrough": "walkthrough tutorial steps guide record replay app ui",
     "focus_guard": "focus pomodoro distraction block site unblock timer concentrate",
     "chief_of_staff": "brief morning capture vault todo task deadline notes priority",
-    "capability_synthesizer": "synthesize build create missing tool capability plugin",
-    "think": "think plan reason reflect analyze complex step",
     "knowledge_memory": "knowledge graph entity relation connect project person graph recall",
     "device_control": "volume mute unmute brightness dark mode light mode screenshot lock screen media",
     "approval_guard": "approval approve deny permission pending guard confirmation",

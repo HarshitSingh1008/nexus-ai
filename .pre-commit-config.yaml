@@ -17,12 +17,6 @@ repos:
         args: ["--maxkb=500"]
       - id: check-merge-conflict
       - id: detect-private-key
-        exclude: |
-          (?x)^(
-            extras/cloud_saas/tests/test_billing.py|
-            extras/cloud_saas/tests/test_license_issuer.py|
-            extras/cloud_saas/nexus_billing/license_manager.py
-          )$
 
   - repo: https://github.com/psf/black
     rev: 24.4.2

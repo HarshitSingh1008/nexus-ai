@@ -18,7 +18,6 @@ import subprocess
 import sys
 import time
 from typing import Optional, List, Dict, Any
-from langchain_core.tools import tool
 
 logger = logging.getLogger("nexus.tool.system_command")
 
@@ -73,7 +72,6 @@ def _unquote_token(token: str) -> str:
     return token
 
 
-@tool
 def run_system_command(
     command: str,
     args: Optional[List[str]] = None,

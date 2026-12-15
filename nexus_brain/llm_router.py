@@ -20,8 +20,6 @@ from typing import Optional, AsyncIterator, List, Dict, Any, Literal, Type, Type
 
 from nexus_config.settings import APP_ROOT, get_settings
 from nexus_config.audit_logger import get_audit_logger
-from nexus_brain.telemetry import get_metrics_collector
-from nexus_brain.testable_singleton import TestableSingleton
 
 try:
     from pydantic import BaseModel, ValidationError
@@ -133,7 +131,7 @@ class TokenBucket:
 
 # ─── Main LLM Router ──────────────────────────────────────────────────────────
 
-class LLMRouter(TestableSingleton):
+class LLMRouter:
     """
     Local-first LLM router with Ollama (primary) and Groq (optional fallback).
 
@@ -769,8 +767,6 @@ class LLMRouter(TestableSingleton):
                     duration_ms=(time.perf_counter() - start) * 1000,
                 )
 
-        # Telemetry
-        metrics = get_metrics_collector()
         request_tags = {"role": resolved_role, "prefer_provider": prefer_provider or "auto"}
 
         model_order = await asyncio.to_thread(self._get_model_order, resolved_role)
@@ -825,8 +821,6 @@ class LLMRouter(TestableSingleton):
                 duration = (time.perf_counter() - start) * 1000
                 response.duration_ms = duration
                 response.cost_usd = 0.0
-                metrics.increment("llm.calls", 1, {**request_tags, "model": model_name, "provider": response.provider, "success": "true"})
-                metrics.observe("llm.latency_ms", duration, {**request_tags, "model": model_name, "provider": response.provider})
                 return response
             except PermissionError as priv_err:
                 last_error = str(priv_err)
@@ -854,7 +848,6 @@ class LLMRouter(TestableSingleton):
                     self._ollama_down_until = time.monotonic() + self._settings.CIRCUIT_BREAKER_RESET_SECONDS
                     self._ollama_check_cache = (time.monotonic(), False)
                 logger.warning("%s failed: %s. Trying next model.", model_name, e)
-                metrics.increment("llm.calls", 1, {**request_tags, "model": model_name, "success": "false", "error": type(e).__name__})
 
         if prefer_provider != "ollama":
             try:
@@ -902,8 +895,6 @@ class LLMRouter(TestableSingleton):
                         last_error = str(exc)
 
         duration = (time.perf_counter() - start) * 1000
-        metrics.increment("llm.calls", 1, {**request_tags, "success": "false", "models_tried": str(models_tried)})
-        metrics.observe("llm.latency_ms", duration, {**request_tags, "success": "false"})
 
         return LLMResponse(
             content="",
@@ -1413,16 +1404,8 @@ def get_llm_router() -> LLMRouter:
 
     The router is initialized once and reused across all sessions.
     Client connections are lazy-initialized on first use.
-    
-    For testing, use SingletonMeta.reset(LLMRouter) or isolated_singletons(LLMRouter).
 
     Returns:
         LLMRouter: The singleton router instance.
     """
     return LLMRouter()
-
-
-# For backward compatibility
-def reset_llm_router():
-    from nexus_brain.testable_singleton import SingletonMeta
-    SingletonMeta.reset(LLMRouter)

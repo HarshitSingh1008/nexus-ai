@@ -8,7 +8,6 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import json
 import logging
 from typing import Any, Dict, List
-from langchain_core.tools import tool
 
 logger = logging.getLogger("nexus.tool.web_search")
 
@@ -127,7 +126,6 @@ def _race_ddgs_text(query: str, max_results: int) -> List[Dict[str, str]]:
     return []
 
 
-@tool
 def web_search(
     query: str,
     max_results: int = 5,

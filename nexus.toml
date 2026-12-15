@@ -28,7 +28,7 @@ approval_mode = "balanced"
 
 [tools_and_memory.tools]
 retrieval_top_k = 6
-always_on_tools = ["think", "file_manager", "run_system_command", "open_application", "web_search", "approval_guard"]
+always_on_tools = ["file_manager", "run_system_command", "open_application", "web_tools", "personal_ops", "device_control"]
 sandbox_enabled = true
 parallel_tool_workers = 3
 
@@ -62,13 +62,6 @@ stealth_mode = false
 serve_host = "127.0.0.1"
 serve_port = 8787
 
-[learning]
-skills_dir = "~/.nexus_ai/skills"
-skill_discovery_enabled = true
-adaptive_playbook_enabled = true
-eval_gated_promotion = true
-min_trace_frequency = 3
-
 [persona]
 name = "NEXUS"
 style = "witty_warm"
@@ -80,7 +73,6 @@ jester_banter = true
 local_first = true
 scrub_secrets_before_cloud = true
 vision_privacy_gate = "block_cloud"
-telemetry_enabled = true
 audit_log_max_bytes = 10485760
 
 [live]
@@ -92,3 +84,5 @@ thinking_level = "MINIMAL"
 affective_dialog = false
 vision_enabled = false
 google_search_grounding = false
+silence_stop_s = 0.8
+no_speech_timeout_s = 6.0

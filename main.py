@@ -7,14 +7,13 @@ Hardened boot sequence:
 2. Initialize configuration and logging
 3. Create runtime directories
 4. Run health check
-5. Show onboarding if first run
-6. Initialize tool registry
-7. Initialize memory subsystem
-8. Initialize audio subsystem
-9. Initialize agent orchestrator
-10. Start the UI (GUI or headless)
-11. Set up crash handler
-12. Enter main loop
+5. Initialize tool registry
+6. Initialize memory subsystem
+7. Initialize audio subsystem
+8. Initialize agent orchestrator
+9. Start the UI (GUI or headless)
+10. Set up crash handler
+11. Enter main loop
 """
 
 import sys
@@ -139,9 +138,6 @@ def main():
         "--health-only", action="store_true", help="Run health check and exit"
     )
     parser.add_argument(
-        "--onboarding", action="store_true", help="Force show onboarding wizard"
-    )
-    parser.add_argument(
         "--selftest", action="store_true", help="Run audio capture selftest and exit"
     )
     parser.add_argument(
@@ -218,15 +214,7 @@ def main():
     if health.degraded_subsystems:
         logger.info("Degraded subsystems: %s", ", ".join(health.degraded_subsystems))
 
-    # ─── Step 5: Show Onboarding if First Run ────────────────────────────────
-    from nexus_ui.onboarding import OnboardingWizard
-
-    wizard = OnboardingWizard()
-    if args.onboarding or wizard.is_first_run():
-        logger.info("First run detected — showing onboarding wizard")
-        wizard.run_gui()
-
-    # ─── Step 6: Set Up Crash Handler ─────────────────────────────────────────
+    # ─── Step 5: Set Up Crash Handler ─────────────────────────────────────────
     def global_exception_handler(exc_type, exc_value, exc_traceback):
         """Handle uncaught exceptions by writing a crash report."""
         from nexus_config.crash_reporter import write_crash_report

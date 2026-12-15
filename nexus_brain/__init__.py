@@ -1,4 +1,4 @@
-"""NEXUS AI v4.0 — Brain package public exports."""
+"""NEXUS AI v4.0 - Brain package public exports."""
 
 from __future__ import annotations
 
@@ -6,65 +6,34 @@ from typing import TYPE_CHECKING, Any
 
 __all__ = [
     "AgentOrchestrator",
-    "DAGNode",
     "EventBus",
     "EventType",
     "LLMRouter",
     "NexusState",
-    "SkillEngine",
-    "SkillExecutionResult",
-    "SkillSpec",
-    "SkillStepSpec",
     "UIState",
     "get_event_bus",
     "get_llm_router",
     "get_orchestrator",
-    "get_registered_singleton",
-    "get_singleton",
-    "get_skill_engine",
-    "make_initial_state",
-    "parse_skill_md",
-    "render_skill_md",
+    "create_initial_state",
 ]
 
 _EXPORT_MAP = {
     "AgentOrchestrator": ("nexus_brain.orchestrator", "AgentOrchestrator"),
     "get_orchestrator": ("nexus_brain.orchestrator", "get_orchestrator"),
-    "DAGNode": ("nexus_brain.agent_state", "DAGNode"),
-    "NexusState": ("nexus_brain.agent_state", "NexusState"),
-    "make_initial_state": ("nexus_brain.agent_state", "make_initial_state"),
+    "NexusState": ("nexus_brain.orchestrator", "NexusState"),
+    "create_initial_state": ("nexus_brain.orchestrator", "create_initial_state"),
     "EventBus": ("nexus_brain.events", "EventBus"),
     "EventType": ("nexus_brain.events", "EventType"),
     "UIState": ("nexus_brain.events", "UIState"),
     "get_event_bus": ("nexus_brain.events", "get_event_bus"),
     "LLMRouter": ("nexus_brain.llm_router", "LLMRouter"),
     "get_llm_router": ("nexus_brain.llm_router", "get_llm_router"),
-    "get_registered_singleton": ("nexus_brain.testable_singleton", "get_registered_singleton"),
-    "get_singleton": ("nexus_brain.testable_singleton", "get_singleton"),
-    "SkillEngine": ("nexus_brain.skill_engine", "SkillEngine"),
-    "SkillExecutionResult": ("nexus_brain.skill_engine", "SkillExecutionResult"),
-    "SkillSpec": ("nexus_brain.skill_engine", "SkillSpec"),
-    "SkillStepSpec": ("nexus_brain.skill_engine", "SkillStepSpec"),
-    "get_skill_engine": ("nexus_brain.skill_engine", "get_skill_engine"),
-    "parse_skill_md": ("nexus_brain.skill_engine", "parse_skill_md"),
-    "render_skill_md": ("nexus_brain.skill_engine", "render_skill_md"),
 }
 
 if TYPE_CHECKING:
-    from nexus_brain.agent_state import DAGNode, NexusState, make_initial_state
     from nexus_brain.events import EventBus, EventType, UIState, get_event_bus
     from nexus_brain.llm_router import LLMRouter, get_llm_router
-    from nexus_brain.orchestrator import AgentOrchestrator, get_orchestrator
-    from nexus_brain.skill_engine import (
-        SkillEngine,
-        SkillExecutionResult,
-        SkillSpec,
-        SkillStepSpec,
-        get_skill_engine,
-        parse_skill_md,
-        render_skill_md,
-    )
-    from nexus_brain.testable_singleton import get_registered_singleton, get_singleton
+    from nexus_brain.orchestrator import AgentOrchestrator, NexusState, create_initial_state, get_orchestrator
 
 
 def __getattr__(name: str) -> Any:

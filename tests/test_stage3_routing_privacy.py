@@ -20,7 +20,7 @@ class TestTopKToolRetrievalBenchmark:
 
         reg = ToolRegistry()
         loaded = reg.load_builtin_tools()
-        assert loaded >= 37
+        assert loaded == 12
 
         benchmark_cases = TOPK_BENCHMARK_CASES
         assert len(benchmark_cases) >= 25

@@ -31,9 +31,6 @@ jobs:
       - name: Run core & integration tests
         run: |
           pytest tests/ \
-            --ignore=tests/test_5000_complex_workflows.py \
-            --ignore=tests/test_ultra_complex_5000.py \
-            --ignore=tests/test_exhaustive_stress.py \
             -q
 
   frontend-build-and-typecheck:

@@ -15,7 +15,6 @@ import os
 import threading
 import time
 from typing import Optional, List, Dict, Any
-from langchain_core.tools import tool
 
 logger = logging.getLogger("nexus.tool.browser_ghost")
 
@@ -303,7 +302,6 @@ _INSPECT_JS = """() => {
 }"""
 
 
-@tool
 def browser_ghost(
     action: str,
     url: Optional[str] = None,

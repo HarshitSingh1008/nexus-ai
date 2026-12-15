@@ -21,10 +21,37 @@ from dataclasses import dataclass, field
 
 from nexus_config.settings import get_settings
 from nexus_config.audit_logger import get_audit_logger
-from nexus_brain.agent_state import (
-    NexusState,
-    make_initial_state,
-)
+from typing import TypedDict
+
+class NexusState(TypedDict, total=False):
+    user_input: str
+    session_id: str
+    input_type: str
+    route_tier: str
+    intent: str
+    plan: List[Dict[str, Any]]
+    tool_results: List[Dict[str, Any]]
+    response: str
+    error: Optional[str]
+    metadata: Dict[str, Any]
+
+
+def create_initial_state(user_input: str = "", session_id: str = "", input_type: str = "text", **kwargs: Any) -> NexusState:
+    state: NexusState = {
+        "user_input": user_input,
+        "session_id": session_id,
+        "input_type": input_type,
+        "route_tier": "",
+        "intent": "",
+        "plan": [],
+        "tool_results": [],
+        "response": "",
+        "error": None,
+        "metadata": {},
+    }
+    state.update(kwargs)
+    return state
+
 from nexus_brain.timing import get_tracer
 from nexus_brain.events import (
     get_event_bus,
@@ -386,7 +413,7 @@ class AgentOrchestrator:
         if not cleaned_input:
             logger.warning("Handoff[input->orchestrator] rejected empty user_input (req=%s, source=%s)", request_id, input_type)
             err_msg = "Please provide a message or command."
-            state = make_initial_state(user_input="", session_id=request_id, input_type=input_type)
+            state = create_initial_state(user_input="", session_id=request_id, input_type=input_type)
             state["route_tier"] = "error"
             state["final_response"] = err_msg
             state["intent"] = "error"
@@ -418,7 +445,7 @@ class AgentOrchestrator:
                 session_context.get("thread_id") if session_context else None
             ) or request_id
 
-            state = make_initial_state(
+            state = create_initial_state(
                 user_input=cleaned_input,
                 session_id=thread_id,
                 input_type=input_type,
@@ -1106,8 +1133,7 @@ class AgentOrchestrator:
             "Prefer fast programmatic tools (file_manager, run_system_command powershell, open_application) before clicking around in GUI windows.\n"
             "To see the user's screen, call screen_probe with action='see' or action='find_text'.\n"
             "To automate desktop UI, use window_manager + desktop_automation (click, type, paste, hotkey, wait).\n"
-            "To fill web forms or automate web pages, use browser_ghost (open/navigate -> inspect -> fill_form/type -> click).\n"
-            "If a needed capability or tool is missing, call capability_synthesizer to create and register it, then use it.\n\n"
+            "To fill web forms or automate web pages, use browser_ghost (open/navigate -> inspect -> fill_form/type -> click).\n\n"
             "Available tools:\n"
             f"{tools_prompt}\n\n"
             "To invoke a tool, respond ONLY with JSON:\n"
@@ -1131,8 +1157,6 @@ class AgentOrchestrator:
         final_answer = ""
         nudged = False
         used_tools: List[str] = []
-        synthesis_count = 0
-        MAX_SYNTHESIS_DEPTH = 3
 
         for _ in range(max_steps):
             windowed = guard.compress_context(
@@ -1190,18 +1214,6 @@ class AgentOrchestrator:
             if not tool_name:
                 final_answer = sanitize_assistant_output(self._scrub_model_identity_leaks(raw, user_input))
                 break
-            if tool_name == "capability_synthesizer":
-                synthesis_count += 1
-                if synthesis_count > MAX_SYNTHESIS_DEPTH:
-                    messages.append({"role": "assistant", "content": raw})
-                    messages.append({
-                        "role": "user",
-                        "content": (
-                            f"[LAW 1.1 Circuit Breaker] capability_synthesizer reached max depth/retries ({MAX_SYNTHESIS_DEPTH}). "
-                            "Stop synthesizing and provide your best final answer now."
-                        ),
-                    })
-                    continue
             used_tools.append(tool_name)
 
             verdict = guard.check_call(tool_name, json.dumps(tool_args, sort_keys=True))
@@ -1237,14 +1249,14 @@ class AgentOrchestrator:
                 await emit_tool_result(request_id, tool_name, ok, str(tool_out)[:500], dur_ms)
 
             obs = json.dumps(tool_out) if isinstance(tool_out, dict) else str(tool_out)
-            if not ok and tool_name != "capability_synthesizer":
+            if not ok:
                 try:
                     parsed_out = json.loads(obs)
                 except (json.JSONDecodeError, TypeError):
                     parsed_out = None
                 err_str = str(parsed_out.get("error") or obs) if isinstance(parsed_out, dict) else obs
                 if any(k in err_str for k in ("not found in registry", "ModuleNotFoundError", "ImportError", "No module named")):
-                    obs += "\n[Self-healing available: use capability_synthesizer or python_interpreter to adapt and resolve this gap.]"
+                    obs += "\n[Self-healing available: use python_interpreter to adapt and resolve this gap.]"
             if verdict.warned:
                 obs = f"[LoopGuard warning: {verdict.reason}]\n{obs}"
 
@@ -1257,19 +1269,6 @@ class AgentOrchestrator:
             final_answer = sanitize_assistant_output(
                 self._scrub_model_identity_leaks(final_answer, user_input)
             ) or "Task completed."
-
-        # Record lightweight strategy lesson into AdaptivePlaybook when multi-step tool run completes
-        if len(used_tools) >= 2:
-            try:
-                from nexus_brain.skill_discovery import AdaptivePlaybook
-
-                AdaptivePlaybook().record_lesson(
-                    f"Task '{user_input[:60]}' succeeded using {' -> '.join(used_tools[:4])}",
-                    helpful=("couldn't reach" not in final_answer.lower()),
-                    tag=used_tools[0],
-                )
-            except Exception as play_exc:
-                logger.warning("AdaptivePlaybook lesson recording failed: %s", play_exc, exc_info=True)
 
         await emit_ui_text_final(request_id, final_answer, intent="general")
         await self._speak_response(final_answer)

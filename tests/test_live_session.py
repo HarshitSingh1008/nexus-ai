@@ -82,6 +82,37 @@ class _FakeSession:
         self.closed = True
 
 
+class _TurnScopedSession(_FakeSession):
+    """Model the SDK iterator ending normally after each completed turn."""
+
+    def __init__(self):
+        super().__init__()
+        self.receive_calls = 0
+
+    async def receive(self):
+        self.receive_calls += 1
+        while True:
+            message = await self.inbox.get()
+            if message is None:
+                return
+            yield message
+            content = getattr(message, "server_content", None)
+            if getattr(content, "turn_complete", False):
+                return
+
+
+class _QueuedCapture(_FakeCapture):
+    def __init__(self):
+        self.live_queue = None
+
+    def subscribe_live_frames(self, loop, frame_queue):
+        self.live_queue = frame_queue
+
+    def unsubscribe_live_frames(self, frame_queue):
+        assert frame_queue is self.live_queue
+        self.live_queue = None
+
+
 class _FakeConnectCM:
     def __init__(self, session, error=None):
         self._session = session
@@ -151,10 +182,14 @@ def test_live_config_is_schema_clean():
     assert spec.thinking_level == "MINIMAL"
     assert spec.affective_dialog is False
     assert spec.vision_enabled is False
+    assert spec.silence_stop_s == 0.8
+    assert spec.no_speech_timeout_s == 6.0
     with pytest.raises(ValidationError):
         LiveSpec(unknown_field=True)
 
     cfg = LiveRuntimeConfig.from_spec(spec, api_key="test-key")
+    assert cfg.silence_stop_s == 0.8
+    assert cfg.no_speech_timeout_s == 6.0
     frame = build_live_connect_config(cfg).model_dump(exclude_none=True)
 
     assert frame["response_modalities"] == ["AUDIO"]
@@ -526,13 +561,13 @@ def test_powershell_command_string_is_split_and_safe(monkeypatch):
         "nexus_tools.tools.t01_system_command.subprocess.run", fake_run
     )
 
-    result = json.loads(run_system_command.func('powershell -Command "Write-Output ok"'))
+    result = json.loads(run_system_command('powershell -Command "Write-Output ok"'))
     assert result["success"] is True
     assert result["result"].strip() == "ok"
     assert seen["cmd"] == ["powershell", "-Command", "Write-Output ok"]
 
     blocked = json.loads(
-        run_system_command.func('powershell -Command "Write-Output ok; Remove-Item x"')
+        run_system_command('powershell -Command "Write-Output ok; Remove-Item x"')
     )
     assert blocked["success"] is False
     assert "metacharacter" in blocked["error"]
@@ -570,6 +605,39 @@ async def test_receive_loop_survives_turn_complete_across_turns():
     await live.stop()
 
 
+async def test_turn_scoped_receive_iterator_keeps_the_same_live_session():
+    session = _TurnScopedSession()
+    live, fake, connect, _client = _make_session(session=session)
+    live._schedule_memory_extraction = lambda: None
+    assert await live.start() is True
+    assert await live.toggle_activity() is True
+    await live.hold_activity("up")
+
+    session.inbox.put_nowait(
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                output_transcription=types.Transcription(text="Turn one."),
+                turn_complete=True,
+            )
+        )
+    )
+    for _ in range(50):
+        if session.receive_calls >= 2:
+            break
+        await asyncio.sleep(0.01)
+
+    assert live.connected is True
+    assert len(connect.models) == 1
+    assert await live.toggle_activity() is True
+    starts = [call for call in fake.realtime if "activity_start" in call]
+    assert len(starts) == 2
+    assert live._session is session
+    assert len(connect.models) == 1
+
+    await live.hold_activity("up")
+    await live.stop()
+
+
 # ── 7. Explicit activity detection + no audio_stream_end on release ───────────
 
 
@@ -595,18 +663,21 @@ async def test_activity_detection_disabled_and_hold_release_has_no_stream_end():
     await live.stop()
 
 
-async def test_setup_complete_gates_activity_start_until_ready():
-    live, fake, _connect, _client = _make_session()
+async def test_setup_is_ready_immediately_after_connect():
+    errors = []
+    live, fake, _connect, _client = _make_session(
+        callbacks=LiveSessionCallbacks(on_error=errors.append)
+    )
     assert await live.start() is True
+    assert live._setup_ready.is_set()
 
-    activity = asyncio.create_task(live.hold_activity("down"))
-    await asyncio.sleep(0.02)
-    assert not any("activity_start" in call for call in fake.realtime)
-
-    await live._handle_message(SimpleNamespace(setup_complete=True))
-    await asyncio.wait_for(activity, timeout=1)
+    started_at = time.perf_counter()
+    await asyncio.wait_for(live.hold_activity("down"), timeout=0.05)
+    elapsed = time.perf_counter() - started_at
+    assert elapsed < 0.05
     assert any("activity_start" in call for call in fake.realtime)
-
+    assert not any("setup_complete timed out" in error for error in errors)
+    await live._handle_message(SimpleNamespace(setup_complete=True))
     await live.hold_activity("up")
     await live.stop()
 
@@ -623,6 +694,94 @@ async def test_hold_to_talk_drains_stale_capture_frames_before_activity():
     assert live.activity_active is True
     assert capture._frame_queue.empty()
     await live.hold_activity("up")
+    await live.stop()
+
+
+async def test_click_to_talk_auto_stops_after_speech_then_silence():
+    capture = _QueuedCapture()
+    cfg = LiveRuntimeConfig(
+        api_key="test-key",
+        silence_stop_s=0.09,
+        no_speech_timeout_s=1.0,
+    )
+    live, fake, _connect, _client = _make_session(cfg=cfg, capture=capture)
+    speech = b"\x01\x00" * 480
+    silence = b"\x00" * 960
+    live._is_speech_frame = lambda frame: frame == speech
+    assert await live.start() is True
+    for _ in range(50):
+        if capture.live_queue is not None:
+            break
+        await asyncio.sleep(0.01)
+    assert capture.live_queue is not None
+
+    assert await live.toggle_activity() is True
+    for frame in [speech] * 5 + [silence] * 3:
+        capture.live_queue.put_nowait(frame)
+        await asyncio.sleep(0.005)
+
+    for _ in range(50):
+        if not live.activity_active:
+            break
+        await asyncio.sleep(0.01)
+    assert live.activity_active is False
+    assert len([call for call in fake.realtime if "activity_end" in call]) == 1
+    await live.stop()
+
+
+async def test_right_alt_hold_does_not_auto_stop_during_silence():
+    capture = _QueuedCapture()
+    cfg = LiveRuntimeConfig(
+        api_key="test-key",
+        silence_stop_s=0.06,
+        no_speech_timeout_s=0.06,
+    )
+    live, fake, _connect, _client = _make_session(cfg=cfg, capture=capture)
+    live._is_speech_frame = lambda _frame: False
+    assert await live.start() is True
+    for _ in range(50):
+        if capture.live_queue is not None:
+            break
+        await asyncio.sleep(0.01)
+    assert capture.live_queue is not None
+
+    await live.hold_activity("down", auto_stop=False)
+    for _ in range(8):
+        capture.live_queue.put_nowait(b"\x00" * 960)
+        await asyncio.sleep(0.005)
+    await asyncio.sleep(0.1)
+    assert live.activity_active is True
+    assert not any("activity_end" in call for call in fake.realtime)
+
+    await live.hold_activity("up")
+    assert any("activity_end" in call for call in fake.realtime)
+    await live.stop()
+
+
+async def test_click_to_talk_no_speech_timeout_returns_to_idle():
+    capture = _QueuedCapture()
+    cfg = LiveRuntimeConfig(api_key="test-key", no_speech_timeout_s=0.06)
+    states = []
+    live, fake, _connect, _client = _make_session(
+        cfg=cfg,
+        capture=capture,
+        callbacks=LiveSessionCallbacks(on_state=states.append),
+    )
+    assert await live.start() is True
+    for _ in range(50):
+        if capture.live_queue is not None:
+            break
+        await asyncio.sleep(0.01)
+    assert capture.live_queue is not None
+
+    assert await live.toggle_activity() is True
+    for _ in range(50):
+        if not live.activity_active:
+            break
+        await asyncio.sleep(0.01)
+    assert live.activity_active is False
+    assert states[-1] == "idle"
+    assert any("activity_end" in call for call in fake.realtime)
     await live.stop()
 
 

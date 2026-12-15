@@ -34,7 +34,7 @@ jobs:
 
       - name: Run Bandit SAST on desktop runtime
         run: |
-          bandit -r nexus nexus_audio nexus_brain nexus_cli nexus_config nexus_memory nexus_overlay nexus_plugins nexus_tools nexus_ui main.py -ll -ii
+          bandit -r nexus nexus_audio nexus_brain nexus_cli nexus_config nexus_memory nexus_overlay nexus_tools nexus_ui main.py -ll -ii
 
       - name: Audit Python dependencies (pip-audit)
         run: |

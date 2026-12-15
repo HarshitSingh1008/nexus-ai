@@ -15,7 +15,6 @@ import sys
 import time
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Tuple
-from langchain_core.tools import tool
 
 logger = logging.getLogger("nexus.tool.open_application")
 
@@ -373,7 +372,6 @@ def _launch_via_shell_start(app_name: str) -> bool:
 
 # ─── Main Tool ────────────────────────────────────────────────────────────────
 
-@tool
 def open_application(name: str) -> str:
     """
     Launch a desktop application by name and verify it opened.

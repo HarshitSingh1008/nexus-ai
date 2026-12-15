@@ -172,7 +172,6 @@ class Settings(BaseSettings):
                     "UI_THEME": spec.tools_and_memory.ui.theme,
                     "OVERLAY_WS_HOST": spec.tools_and_memory.ui.ws_host,
                     "OVERLAY_WS_PORT": spec.tools_and_memory.ui.ws_port,
-                    "METRICS_ENABLED": spec.privacy.telemetry_enabled,
                     "AUDIT_LOG_MAX_BYTES": spec.privacy.audit_log_max_bytes,
                 }
             except Exception:

@@ -124,6 +124,8 @@ class LiveRuntimeConfig:
     affective_dialog: bool = False
     vision_enabled: bool = False
     google_search_grounding: bool = False
+    silence_stop_s: float = 0.8
+    no_speech_timeout_s: float = 6.0
     api_key: Optional[str] = None
 
     @classmethod
@@ -163,6 +165,8 @@ class LiveRuntimeConfig:
             google_search_grounding=bool(
                 getattr(live, "google_search_grounding", False)
             ),
+            silence_stop_s=float(getattr(live, "silence_stop_s", 0.8)),
+            no_speech_timeout_s=float(getattr(live, "no_speech_timeout_s", 6.0)),
             api_key=key,
         )
 
@@ -394,6 +398,12 @@ class GeminiLiveSession:
         self._private_mode = False
         self._activity_active = False
         self._activity_generation = 0
+        self._auto_stop_on_silence = False
+        self._activity_started_at = 0.0
+        self._speech_duration_s = 0.0
+        self._silence_duration_s = 0.0
+        self._click_vad: Optional[Any] = None
+        self._click_vad_initialized = False
         self._receive_task: Optional[asyncio.Task] = None
         self._audio_task: Optional[asyncio.Task] = None
         self._vision_task: Optional[asyncio.Task] = None
@@ -532,6 +542,8 @@ class GeminiLiveSession:
             self._emit_status()
             return False
 
+        # __aenter__ completes the SDK setup handshake before it returns.
+        self._setup_ready.set()
         self._running = True
         self._ensure_output_stream()
         self._receive_task = asyncio.create_task(self._receive_loop(), name="nexus-live-receive")
@@ -549,6 +561,22 @@ class GeminiLiveSession:
         )
         return any(code in (1007, 1008, "1007", "1008") for code in codes) or bool(
             re.search(r"\b100[78]\b", str(error))
+        )
+
+    @staticmethod
+    def _is_receive_disconnect_error(error: BaseException) -> bool:
+        if isinstance(error, ConnectionClosed) or GeminiLiveSession._is_invalid_resumption_error(
+            error
+        ):
+            return True
+        message = str(error).lower()
+        if re.search(r"\b10(?:00|01|06|07|08|11)\b", message):
+            return True
+        return (
+            any(word in message for word in ("closed", "reset", "lost", "terminated"))
+            and any(
+                word in message for word in ("websocket", "connection", "session", "socket")
+            )
         )
 
     def _create_client(self) -> Any:
@@ -598,6 +626,7 @@ class GeminiLiveSession:
     async def _stop_locked(self) -> None:
         self._running = False
         self._activity_active = False
+        self._auto_stop_on_silence = False
         self._setup_ready.clear()
         self.flush_playback()
 
@@ -659,30 +688,57 @@ class GeminiLiveSession:
         session and clears `self._session`; the next voice turn transparently
         reconnects with `self._resumption_handle`.
         """
+        empty_receives = 0
         while self._running and self._session is not None:
             session = self._session
             received = 0
+            turn_completed = False
             try:
                 async for message in session.receive():
                     if not self._running or self._session is not session:
-                        break
+                        return
                     if getattr(message, "go_away", None):
-                        logger.info("Gemini Live go_away received; preparing reconnect")
-                        await self._handle_disconnect()
-                        break
+                        reason = RuntimeError(
+                            "Gemini Live server sent go_away; session is closing"
+                        )
+                        self._emit_error(str(reason))
+                        await self._handle_disconnect(reason)
+                        return
                     received += 1
                     await self._handle_message(message)
+                    content = getattr(message, "server_content", None)
+                    turn_completed = turn_completed or bool(
+                        getattr(content, "turn_complete", False)
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 if not self._running or self._session is not session:
                     return
-                self._emit_error(f"Live stream dropped, reconnect pending: {exc}")
-                await self._handle_disconnect(exc)
+                if self._is_receive_disconnect_error(exc):
+                    self._emit_error(f"Live stream disconnected: {exc}")
+                    await self._handle_disconnect(exc)
+                    return
+                self._emit_error(f"Live receive hiccup; keeping session open: {exc}")
+                await asyncio.sleep(0.05)
+                continue
             else:
-                # Iterator exhausted (WebSocket closed cleanly): mark offline.
-                if self._running and self._session is session:
-                    await self._handle_disconnect()
+                if not self._running or self._session is not session:
+                    return
+                if received == 0:
+                    empty_receives += 1
+                    if empty_receives >= 3:
+                        reason = RuntimeError(
+                            "Gemini Live receive iterator ended without messages "
+                            "three times; treating the socket as closed"
+                        )
+                        self._emit_error(str(reason))
+                        await self._handle_disconnect(reason)
+                        return
+                else:
+                    empty_receives = 0
+                    if turn_completed:
+                        logger.debug("Gemini Live turn completed; keeping session open")
             if received == 0:
                 await asyncio.sleep(0.05)
 
@@ -692,6 +748,7 @@ class GeminiLiveSession:
             if reason is not None and self._is_invalid_resumption_error(reason):
                 self._resumption_handle = None
             self._activity_active = False
+            self._auto_stop_on_silence = False
             self._setup_ready.clear()
             self._output_turn_started = False
             self.flush_playback()
@@ -938,6 +995,59 @@ class GeminiLiveSession:
         except Exception:  # pragma: no cover - defensive
             pass
 
+    def _is_speech_frame(self, frame: bytes) -> bool:
+        if not self._click_vad_initialized:
+            self._click_vad_initialized = True
+            try:
+                import webrtcvad
+
+                self._click_vad = webrtcvad.Vad(1)
+            except ImportError:
+                self._click_vad = None
+        if self._click_vad is not None:
+            try:
+                vad_frame = frame[:960]
+                if len(vad_frame) == 960:
+                    return bool(self._click_vad.is_speech(vad_frame, 16000))
+            except (ValueError, TypeError):
+                logger.debug("WebRTC VAD rejected a Live input frame; using RMS")
+
+        try:
+            import numpy as np
+
+            samples = np.frombuffer(frame, dtype=np.int16).astype(np.float32)
+            if samples.size == 0:
+                return False
+            rms = float(np.sqrt(np.mean(np.square(samples / 32768.0))))
+            return rms > 0.003
+        except (ImportError, ValueError):
+            return False
+
+    def _auto_stop_reason(self, frame: Optional[bytes] = None) -> Optional[str]:
+        if not self._auto_stop_on_silence or not self._activity_active:
+            return None
+
+        elapsed = time.monotonic() - self._activity_started_at
+        frame_duration = min(len(frame) / (16000 * 2), 0.03) if frame else 0.0
+        if frame:
+            if self._is_speech_frame(frame):
+                self._speech_duration_s += frame_duration
+                self._silence_duration_s = 0.0
+            elif self._speech_duration_s >= 0.15:
+                self._silence_duration_s += frame_duration
+
+        if self._speech_duration_s >= 0.15:
+            if self._silence_duration_s >= self.config.silence_stop_s:
+                return "silence"
+        elif elapsed >= self.config.no_speech_timeout_s:
+            return "no_speech"
+        return None
+
+    async def _finish_auto_stop(self, reason: str) -> None:
+        await self.hold_activity("up")
+        if reason == "no_speech":
+            self._set_state("idle")
+
     async def _audio_pump_loop(self) -> None:
         capture = self._get_audio_capture()
         if capture is None:
@@ -974,6 +1084,9 @@ class GeminiLiveSession:
                         # capture providers; production uses the callback queue.
                         frame = await asyncio.to_thread(capture.get_frame, 0.10)
                 except asyncio.TimeoutError:
+                    reason = self._auto_stop_reason()
+                    if reason:
+                        await self._finish_auto_stop(reason)
                     continue
                 except asyncio.CancelledError:
                     raise
@@ -982,6 +1095,9 @@ class GeminiLiveSession:
                     await asyncio.sleep(0.05)
                     continue
                 if not frame:
+                    reason = self._auto_stop_reason()
+                    if reason:
+                        await self._finish_auto_stop(reason)
                     continue
                 session = self._session
                 if generation != self._activity_generation or not self._activity_active:
@@ -1016,6 +1132,10 @@ class GeminiLiveSession:
                         break
                     logger.warning("Transient Live audio send failed; retrying: %s", exc)
                     await asyncio.sleep(0.05)
+                    continue
+                reason = self._auto_stop_reason(bytes(frame))
+                if reason:
+                    await self._finish_auto_stop(reason)
         finally:
             if subscribed and callable(unsubscribe):
                 unsubscribe(frame_queue)
@@ -1025,13 +1145,9 @@ class GeminiLiveSession:
     async def _wait_setup_ready(self) -> None:
         if self._setup_ready.is_set():
             return
-        try:
-            await asyncio.wait_for(self._setup_ready.wait(), timeout=2.0)
-        except asyncio.TimeoutError:
-            logger.warning("Gemini Live setup_complete timed out; enabling input after 2s")
-            self._setup_ready.set()
+        await self._setup_ready.wait()
 
-    async def hold_activity(self, phase: str) -> None:
+    async def hold_activity(self, phase: str, auto_stop: bool = False) -> None:
         """Hold-to-talk: activity_start on key down, activity_end on key up."""
         session = self._session
         if session is None or self._private_mode or types is None:
@@ -1052,11 +1168,16 @@ class GeminiLiveSession:
                 return
             self._drain_mic_frames()
             self._activity_active = True
+            self._auto_stop_on_silence = bool(auto_stop)
+            self._activity_started_at = time.monotonic()
+            self._speech_duration_s = 0.0
+            self._silence_duration_s = 0.0
             self._set_state("listening")
         elif phase == "up":
             if not self._activity_active:
                 return
             self._activity_active = False
+            self._auto_stop_on_silence = False
             self._activity_generation += 1
             try:
                 # Automatic VAD is disabled — sending audio_stream_end here
@@ -1071,7 +1192,10 @@ class GeminiLiveSession:
         """HUD click-to-talk toggle mapped onto activity start/end."""
         if not self.connected or self._private_mode:
             return False
-        await self.hold_activity("up" if self._activity_active else "down")
+        if self._activity_active:
+            await self.hold_activity("up")
+        else:
+            await self.hold_activity("down", auto_stop=True)
         return self._activity_active
 
     # ── Playback / barge-in ────────────────────────────────────────────────────

@@ -156,7 +156,7 @@ class SelftestRunner:
             ]
             expected_core = set(ToolRegistry.CANONICAL_TOOL_NAMES)
             ok = (
-                loaded >= 39
+                loaded == 12
                 and not dupes
                 and not empty_descs
                 and set(llm_names) == expected_core
