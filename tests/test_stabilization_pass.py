@@ -100,7 +100,6 @@ async def test_p0_3_specialized_tool_failure_emits_ok_false():
     from nexus_brain.orchestrator import AgentOrchestrator
 
     orch = AgentOrchestrator()
-    orch._ensure_planner_agent()
 
     async def failing_exec(name, payload, is_ui):
         return json.dumps({"success": False, "error": "boom"})
@@ -115,16 +114,11 @@ async def test_p0_3_specialized_tool_failure_emits_ok_false():
     bus = get_event_bus()
     bus.subscribe(EventType.TOOL_RESULT, _on_res)
     try:
-        if orch._agent_executor is not None:
-            # Find bound run_specialized_tool coroutine and invoke it directly
-            spec_tool = None
-            nodes = getattr(orch._agent_executor, "nodes", {})
-            tools_node = nodes.get("tools") if isinstance(nodes, dict) else None
-            tools_by_name = getattr(getattr(tools_node, "bound", None), "tools_by_name", {}) if tools_node else {}
-            spec_tool = tools_by_name.get("run_specialized_tool")
-            if spec_tool is not None and spec_tool.coroutine is not None:
-                await spec_tool.coroutine(name="calendar_manager", args={"action": "bad"})
-                assert events and events[-1].success is False
+        result = await orch._execute_tool_verified(
+            "request-1", "personal_ops", {"action": "bad"}
+        )
+        assert result.success is False
+        assert events and events[-1].success is False
     finally:
         bus.unsubscribe(EventType.TOOL_RESULT, _on_res)
 

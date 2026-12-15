@@ -64,6 +64,7 @@ def file_manager(
     pattern: Optional[str] = None,
     encoding: str = "utf-8",
     recursive: bool = False,
+    patch_text: Optional[str] = None,
 ) -> str:
     """
     Perform file and directory operations with safety validation.
@@ -72,14 +73,15 @@ def file_manager(
     list, or search for files and directories.
     
     Args:
-        operation: One of: "read", "write", "copy", "move", "delete",
-                   "list", "search", "mkdir", "exists", "info"
+        operation: "read", "write", "copy", "move", "delete", "list",
+                   "search", "mkdir", "exists", "info", or "apply_patch".
         path: Path to the target file or directory.
         content: Content to write (for "write" operation).
         destination: Destination path (for "copy" and "move" operations).
         pattern: Glob pattern for "search" operation (e.g., "*.py").
         encoding: File encoding for text operations. Default "utf-8".
         recursive: List directories recursively. Default False.
+        patch_text: Unified diff used by the "apply_patch" operation.
     
     Returns:
         JSON string with keys:
@@ -102,6 +104,19 @@ def file_manager(
             return json.dumps({"success": False, "result": None, "error": path_err})
         
         p = Path(path).resolve()
+
+        if operation == "apply_patch":
+            if not patch_text:
+                return json.dumps({
+                    "success": False,
+                    "result": None,
+                    "error": "patch_text is required for apply_patch",
+                })
+            from nexus_tools.registry import get_tool_registry
+
+            return get_tool_registry().execute_sync(
+                "apply_patch", {"patch_text": patch_text, "file_path": str(p)}
+            )
         
         # ── READ ─────────────────────────────────────────────────────────────
         if operation == "read":

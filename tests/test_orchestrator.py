@@ -151,14 +151,14 @@ class TestOrchestratorInit:
         assert o1 is o2
 
     def test_orchestrator_initializes_with_defaults(self):
-        """The orchestrator wires up settings, audit logger, LLM router, agent, and queues."""
+        """The orchestrator wires up the unified router, registry executor, and queues."""
         orch = make_orchestrator()
 
         assert orch._settings is not None
         assert orch._audit_logger is not None
         assert orch._llm_router is not None
-        assert orch._agent_executor is not None
-        assert orch._memory is not None  # LangGraph checkpointer
+        assert orch._agent_executor is not None  # Explicitly injected test adapter.
+        assert orch._tool_executor is not None
         assert orch._output_queue is None  # Set explicitly via set_queues
         assert orch._progress_queue is None
 

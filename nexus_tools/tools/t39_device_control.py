@@ -142,13 +142,14 @@ def device_control(
     folder: str = "",
     day: str = "today",
     confirm: bool = False,
+    metric: str = "summary",
 ) -> str:
     """
     Control PC hardware/media/utilities safely: volume, media keys, brightness, lock PC,
     app usage, startup apps, temp cleanup, and personal user folder search.
 
     Args:
-        action: "media", "brightness", "lock_pc", "app_usage", "startup_apps",
+        action: "media", "brightness", "lock_pc", "app_usage", "system_monitor", "startup_apps",
                 "set_startup_app", "clean_temp_files", or "find_user_files".
         media_action: For action="media": play_pause, next, previous, stop, mute, unmute, volume_up, volume_down, set_volume.
         level: Volume or brightness level 0-100.
@@ -157,9 +158,17 @@ def device_control(
         folder: User folder filter (e.g. "Downloads") for find_user_files.
         day: Day string ("today", "yesterday", or YYYY-MM-DD) for app_usage.
         confirm: True to actually delete >24h temp files (False previews size).
+        metric: System monitor metric for action="system_monitor".
     """
     act = (action or "").strip().lower()
     try:
+        if act == "system_monitor":
+            from nexus_tools.registry import get_tool_registry
+
+            return get_tool_registry().execute_sync(
+                "system_monitor", {"metric": metric}
+            )
+
         if act == "media":
             if sys.platform != "win32":
                 return json.dumps({"success": False, "result": None, "error": "Media keys are Windows-only"})

@@ -20,7 +20,12 @@ from functools import lru_cache
 
 from nexus_config.settings import get_settings
 from nexus_brain.service_lifecycle import ServiceBase
-from nexus_audio.audio_processor import calculate_rms, normalize_audio
+from nexus_audio.audio_processor import (
+    SILENCE_THRESHOLD,
+    calculate_rms,
+    detect_barge_in_frame,
+    normalize_audio,
+)
 
 logger = logging.getLogger("nexus.audio.capture")
 
@@ -130,6 +135,9 @@ class AudioCapture(ServiceBase):
         
         # Frame queue for consumers
         self._frame_queue: queue.Queue = queue.Queue(maxsize=100)
+        self._live_frame_subscribers: List[tuple] = []
+        self._live_frame_subscribers_lock = threading.Lock()
+        self._stream_start_lock = threading.Lock()
         
         # VAD
         self._vad = VadDetector(
@@ -186,8 +194,6 @@ class AudioCapture(ServiceBase):
             self._barge_in_streak = 0
             return False
 
-        from nexus_audio.audio_processor import SILENCE_THRESHOLD, detect_barge_in_frame
-
         speech_hit = self._vad.is_speech(frame_bytes) or detect_barge_in_frame(
             frame_bytes, rms_threshold=SILENCE_THRESHOLD * 2.5
         )
@@ -208,7 +214,8 @@ class AudioCapture(ServiceBase):
     
     async def _start(self) -> None:
         """Start audio capture stream."""
-        self._start_stream()
+        if not self.ensure_started():
+            raise RuntimeError(self.last_error or "Audio capture failed to start")
         logger.info("AudioCapture started (device=%s)", self._device_info)
     
     async def _stop(self) -> None:
@@ -358,6 +365,7 @@ class AudioCapture(ServiceBase):
                         self._frame_queue.put_nowait(frame_bytes)
                     except queue.Empty:
                         pass
+                self._notify_live_frame_subscribers(frame_bytes)
 
         self._stream = sd.InputStream(
             device=device_idx,
@@ -405,21 +413,72 @@ class AudioCapture(ServiceBase):
             frame = self.get_frame(0.1)
             if frame:
                 yield frame
+
+    def subscribe_live_frames(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        frame_queue: asyncio.Queue,
+    ) -> None:
+        """Subscribe a Live asyncio queue to microphone frames."""
+        subscriber = (loop, frame_queue)
+        with self._live_frame_subscribers_lock:
+            if subscriber not in self._live_frame_subscribers:
+                self._live_frame_subscribers.append(subscriber)
+
+    def unsubscribe_live_frames(
+        self,
+        frame_queue: asyncio.Queue,
+    ) -> None:
+        """Remove a previously registered Live microphone queue."""
+        with self._live_frame_subscribers_lock:
+            self._live_frame_subscribers = [
+                subscriber
+                for subscriber in self._live_frame_subscribers
+                if subscriber[1] is not frame_queue
+            ]
+
+    @staticmethod
+    def _enqueue_live_frame(frame_queue: asyncio.Queue, frame_bytes: bytes) -> None:
+        """Enqueue a frame on the owning event loop without blocking."""
+        try:
+            frame_queue.put_nowait(frame_bytes)
+        except asyncio.QueueFull:
+            try:
+                frame_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                frame_queue.put_nowait(frame_bytes)
+            except asyncio.QueueFull:
+                pass
+
+    def _notify_live_frame_subscribers(self, frame_bytes: bytes) -> None:
+        with self._live_frame_subscribers_lock:
+            subscribers = tuple(self._live_frame_subscribers)
+        for loop, frame_queue in subscribers:
+            try:
+                loop.call_soon_threadsafe(
+                    self._enqueue_live_frame, frame_queue, frame_bytes
+                )
+            except RuntimeError:
+                # The owning loop may have been closed before unsubscribe ran.
+                continue
     
     def ensure_started(self) -> bool:
         """Synchronously ensure the sounddevice input stream is running."""
-        self.last_error = None
-        if self._running and self._stream is not None:
-            return True
-        try:
-            self._start_stream()
-            return True
-        except Exception as e:
-            self.last_error = f"{type(e).__name__}: {e}"
-            self._running = False
-            self._stream = None
-            logger.error("Failed to start audio capture stream: %s", e, exc_info=True)
-            return False
+        with self._stream_start_lock:
+            self.last_error = None
+            if self._running and self._stream is not None:
+                return True
+            try:
+                self._start_stream()
+                return True
+            except Exception as e:
+                self.last_error = f"{type(e).__name__}: {e}"
+                self._running = False
+                self._stream = None
+                logger.error("Failed to start audio capture stream: %s", e, exc_info=True)
+                return False
 
     def warmup_async(self) -> None:
         """Pre-warm PortAudio input stream and Groq STT client in background."""
@@ -506,12 +565,10 @@ class AudioCapture(ServiceBase):
         if self._running:
             self._stop_stream()
         self._config.device_index = device_index
-        try:
-            self._start_stream()
+        if self.ensure_started():
             return True
-        except Exception as e:
-            logger.error(f"Failed to set device {device_index}: {e}")
-            return False
+        logger.error("Failed to set device %s: %s", device_index, self.last_error)
+        return False
 
 
 # ─── Capture Session (Push-to-Talk) ──────────────────────────────────────────

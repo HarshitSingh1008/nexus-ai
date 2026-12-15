@@ -22,6 +22,8 @@ def knowledge_memory(
     new_entry: str = "",
     properties: Optional[Dict[str, Any]] = None,
     limit: int = 20,
+    collection: str = "agent_memory",
+    clipboard_text: str = "",
 ) -> str:
     """
     Store and query entity-relation Knowledge Graph, quick facts, and USER.md profile.
@@ -30,12 +32,35 @@ def knowledge_memory(
         action: Knowledge Graph: "add_entity", "add_relation", "neighbors", "query", "search", "delete"
                 Quick Facts: "remember", "recall", "forget"
                 User Profile (USER.md): "profile_read", "profile_add", "profile_update", "profile_remove"
+                Vector memory/clipboard: "vector_recall", "clipboard_read", "clipboard_write"
     """
     try:
+        act = (action or "").strip().lower()
+        if act in ("vector_recall", "clipboard_read", "clipboard_write"):
+            from nexus_tools.registry import get_tool_registry
+
+            if act == "vector_recall":
+                return get_tool_registry().execute_sync(
+                    "local_vector_db",
+                    {
+                        "action": "search",
+                        "collection": collection,
+                        "query": query or fact or entry,
+                        "n_results": min(max(int(limit), 1), 20),
+                    },
+                )
+            if act == "clipboard_read":
+                return get_tool_registry().execute_sync(
+                    "clipboard_manager", {"action": "read"}
+                )
+            return get_tool_registry().execute_sync(
+                "clipboard_manager",
+                {"action": "write", "text": clipboard_text or entry or fact},
+            )
+
         from nexus_memory.knowledge_graph import Entity, Relation, get_knowledge_graph
         from nexus_memory.user_profile import get_user_profile
 
-        act = (action or "").strip().lower()
         kg = get_knowledge_graph()
         prof = get_user_profile()
 

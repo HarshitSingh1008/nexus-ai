@@ -222,7 +222,7 @@ class TTSEngine(ServiceBase):
             import pygame
             if not pygame.mixer.get_init():
                 pygame.mixer.pre_init(
-                    frequency=self._settings.AUDIO_SAMPLE_RATE,
+                    frequency=24000,
                     size=-16,
                     channels=1,
                     buffer=self._settings.AUDIO_BUFFER_SIZE,
@@ -230,7 +230,7 @@ class TTSEngine(ServiceBase):
                 pygame.mixer.init()
             self._pygame_initialized = True
             logger.info("TTS audio output ready (pygame mixer, %dHz)",
-                self._settings.AUDIO_SAMPLE_RATE)
+                24000)
         except Exception as e:
             self._pygame_initialized = False
             logger.warning("pygame mixer init failed: %s", e)
@@ -291,6 +291,7 @@ class TTSEngine(ServiceBase):
     async def _stop(self) -> None:
         """Stop TTS engine."""
         self._stop_current()
+        self._presynth_pool.shutdown(wait=True, cancel_futures=True)
         
         # Stop cleanup thread
         if self._cleanup_thread:

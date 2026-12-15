@@ -416,7 +416,7 @@ def main():
             if app_tracker is not None:
                 app_tracker.stop()
             get_task_scheduler().stop()
-            get_mcp_manager().close_all()
+            asyncio.run(get_mcp_manager().close_all())
             ws = get_ws_server()
             if ws.is_running:
                 ws.stop()

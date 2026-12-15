@@ -65,7 +65,8 @@ def code_editor_control(
             
             result = subprocess.run(
                 [_CODE_CMD, "--goto", str(p.absolute())],
-                capture_output=True, text=True, timeout=10
+                capture_output=True, text=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if result.returncode == 0:
                 return json.dumps({"success": True, "result": f"Opened: {path}", "error": None})
@@ -82,7 +83,8 @@ def code_editor_control(
             
             result = subprocess.run(
                 [_CODE_CMD, str(p.absolute())],
-                capture_output=True, text=True, timeout=10
+                capture_output=True, text=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return json.dumps({"success": result.returncode == 0, "result": f"Opened folder: {path}", "error": result.stderr if result.returncode != 0 else None})
         
@@ -92,7 +94,8 @@ def code_editor_control(
             
             result = subprocess.run(
                 [_CODE_CMD, "--command", command],
-                capture_output=True, text=True, timeout=10
+                capture_output=True, text=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return json.dumps({"success": True, "result": f"Executed command: {command}", "error": None})
         
@@ -102,7 +105,8 @@ def code_editor_control(
             
             result = subprocess.run(
                 [_CODE_CMD, "--install-extension", extension_id],
-                capture_output=True, text=True, timeout=60
+                capture_output=True, text=True, timeout=60,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if result.returncode == 0:
                 return json.dumps({"success": True, "result": f"Installed extension: {extension_id}", "error": None})
@@ -115,14 +119,16 @@ def code_editor_control(
             
             result = subprocess.run(
                 [_CODE_CMD, "--uninstall-extension", extension_id],
-                capture_output=True, text=True, timeout=30
+                capture_output=True, text=True, timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return json.dumps({"success": result.returncode == 0, "result": f"Uninstalled extension: {extension_id}", "error": result.stderr if result.returncode != 0 else None})
         
         elif action == "list_extensions":
             result = subprocess.run(
                 [_CODE_CMD, "--list-extensions"],
-                capture_output=True, text=True, timeout=15
+                capture_output=True, text=True, timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if result.returncode == 0:
                 extensions = [e.strip() for e in result.stdout.strip().split("\n") if e.strip()]
@@ -137,7 +143,8 @@ def code_editor_control(
             p = Path(path)
             result = subprocess.run(
                 [_CODE_CMD, str(p.absolute())],
-                capture_output=True, text=True, timeout=10
+                capture_output=True, text=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return json.dumps({"success": True, "result": f"Opened: {path}", "error": None})
         
@@ -147,7 +154,8 @@ def code_editor_control(
             
             result = subprocess.run(
                 [_CODE_CMD, "--diff", path, text],
-                capture_output=True, text=True, timeout=10
+                capture_output=True, text=True, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return json.dumps({"success": True, "result": "Opened diff view", "error": None})
         

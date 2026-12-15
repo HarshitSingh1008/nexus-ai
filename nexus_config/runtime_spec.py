@@ -126,6 +126,7 @@ class LiveSpec(BaseModel):
     thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"] = "MINIMAL"
     affective_dialog: bool = False
     vision_enabled: bool = False
+    google_search_grounding: bool = False
 
 
 class UISpec(BaseModel):

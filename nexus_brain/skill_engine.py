@@ -1030,7 +1030,7 @@ async def _default_tool_executor(tool_name: str, tool_input: Dict[str, Any], is_
     from nexus_tools.registry import get_tool_registry
 
     registry = get_tool_registry()
-    res = registry.execute(tool_name, **tool_input)
+    res = registry.execute(tool_name, tool_input, is_ui)
     if inspect.isawaitable(res):
         res = await res
     return str(res)

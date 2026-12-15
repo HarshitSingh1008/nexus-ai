@@ -12,6 +12,7 @@ import time
 import re
 from typing import List
 from html.parser import HTMLParser
+from urllib.parse import urljoin
 
 logger = logging.getLogger("nexus.tool.web_fetch")
 
@@ -141,6 +142,10 @@ def web_fetch(
             "success": False, "result": None,
             "error": f"Invalid URL scheme. Only http:// and https:// are allowed: {url[:50]}..."
         })
+
+    ssrf_error = _check_ssrf(url)
+    if ssrf_error:
+        return json.dumps({"success": False, "result": None, "error": ssrf_error})
     
     try:
         return _fetch_with_httpx(url, extract_links, max_length)
@@ -167,18 +172,40 @@ def _fetch_with_httpx(url: str, extract_links: bool, max_length: int) -> str:
     try:
         with httpx.Client(
             timeout=FETCH_TIMEOUT,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "en-US,en;q=0.5",
             }
         ) as client:
-            response = client.get(url)
-            response.raise_for_status()
-            html = response.text
+            current_url = url
+            for _ in range(6):
+                response = client.get(current_url)
+                if response.is_redirect and response.headers.get("location"):
+                    redirected_url = urljoin(current_url, response.headers["location"])
+                    ssrf_error = _check_ssrf(redirected_url)
+                    if ssrf_error:
+                        return json.dumps(
+                            {
+                                "success": False,
+                                "result": None,
+                                "error": f"Redirect blocked: {ssrf_error}",
+                            }
+                        )
+                    current_url = redirected_url
+                    continue
+                response.raise_for_status()
+                html = response.text
+                break
+            else:
+                return json.dumps({
+                    "success": False,
+                    "result": None,
+                    "error": "Too many redirects",
+                })
         
-        return _extract_content(html, url, extract_links, max_length)
+        return _extract_content(html, current_url, extract_links, max_length)
         
     except httpx.TimeoutException:
         return json.dumps({
@@ -199,8 +226,24 @@ def _fetch_with_httpx(url: str, extract_links: bool, max_length: int) -> str:
 
 def _fetch_with_urllib(url: str, extract_links: bool, max_length: int) -> str:
     """Fallback fetch using urllib."""
-    import urllib.request
     import urllib.error
+    import urllib.request
+
+    class _SSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, request, fp, code, message, headers, new_url):
+            redirected_url = urljoin(request.full_url, new_url)
+            ssrf_error = _check_ssrf(redirected_url)
+            if ssrf_error:
+                raise urllib.error.HTTPError(
+                    redirected_url,
+                    code,
+                    f"Redirect blocked: {ssrf_error}",
+                    headers,
+                    fp,
+                )
+            return super().redirect_request(
+                request, fp, code, message, headers, redirected_url
+            )
     
     try:
         req = urllib.request.Request(
@@ -210,7 +253,8 @@ def _fetch_with_urllib(url: str, extract_links: bool, max_length: int) -> str:
                 "Accept": "text/html,application/xhtml+xml",
             }
         )
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as response:
+        opener = urllib.request.build_opener(_SSRFRedirectHandler())
+        with opener.open(req, timeout=FETCH_TIMEOUT) as response:
             html = response.read().decode("utf-8", errors="replace")
         
         return _extract_content(html, url, extract_links, max_length)
@@ -225,6 +269,12 @@ def _fetch_with_urllib(url: str, extract_links: bool, max_length: int) -> str:
             "success": False, "result": None,
             "error": f"URL error: {e.reason}"
         })
+
+
+def _check_ssrf(url: str) -> str:
+    from nexus_tools.tools.t28_http_request import check_ssrf
+
+    return check_ssrf(url) or ""
 
 
 def _extract_content(html: str, url: str, extract_links: bool, max_length: int) -> str:

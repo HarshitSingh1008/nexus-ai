@@ -223,6 +223,20 @@ def test_knowledge_graph_extractor_and_profile(tmp_path):
     assert "RingHUD" in prof.read_profile()
 
 
+def test_fact_extractor_accepts_only_concise_json_facts():
+    from nexus_memory.fact_extractor import FactExtractor
+
+    extractor = FactExtractor()
+    assert extractor._parse('["User prefers concise answers"]') == [
+        "User prefers concise answers"
+    ]
+    assert extractor._parse("The user says they prefer concise answers.") == []
+    assert extractor._parse('["The assistant says the user prefers concise answers"]') == []
+    assert extractor._parse('["The conversation is about a stable preference"]') == []
+    assert extractor._parse('["User prefers concise answers"] trailing narration') == []
+    assert extractor._parse(json.dumps(["x" * 201])) == []
+
+
 # ── 4. Orchestrator Helpers & New Tools ──────────────────────────────────────
 
 def test_orchestrator_xml_extract_and_identity_scrub():

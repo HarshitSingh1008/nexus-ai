@@ -57,38 +57,42 @@ class KnowledgeGraphMemory:
     def __init__(self, db_path: Union[str, Path, None] = None) -> None:
         self._db_path = Path(db_path) if db_path else (APP_ROOT / "db" / "knowledge_graph.db")
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+        self._lock = threading.RLock()
+        with self._lock:
+            self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
         self._create_tables()
 
     def _create_tables(self) -> None:
-        self._conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS entities (
-                entity_id   TEXT PRIMARY KEY,
-                entity_type TEXT NOT NULL,
-                name        TEXT NOT NULL,
-                properties  TEXT DEFAULT '{}',
-                created_at  REAL
-            );
-            CREATE TABLE IF NOT EXISTS relations (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                source_id     TEXT NOT NULL,
-                target_id     TEXT NOT NULL,
-                relation_type TEXT NOT NULL,
-                weight        REAL DEFAULT 1.0,
-                properties    TEXT DEFAULT '{}',
-                created_at    REAL,
-                FOREIGN KEY (source_id) REFERENCES entities(entity_id),
-                FOREIGN KEY (target_id) REFERENCES entities(entity_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_relations_source ON relations(source_id);
-            CREATE INDEX IF NOT EXISTS idx_relations_target ON relations(target_id);
-            CREATE INDEX IF NOT EXISTS idx_relations_type ON relations(relation_type);
-            CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(entity_type);
-            """
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS entities (
+                    entity_id   TEXT PRIMARY KEY,
+                    entity_type TEXT NOT NULL,
+                    name        TEXT NOT NULL,
+                    properties  TEXT DEFAULT '{}',
+                    created_at  REAL
+                );
+                CREATE TABLE IF NOT EXISTS relations (
+                    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_id     TEXT NOT NULL,
+                    target_id     TEXT NOT NULL,
+                    relation_type TEXT NOT NULL,
+                    weight        REAL DEFAULT 1.0,
+                    properties    TEXT DEFAULT '{}',
+                    created_at    REAL,
+                    FOREIGN KEY (source_id) REFERENCES entities(entity_id),
+                    FOREIGN KEY (target_id) REFERENCES entities(entity_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_relations_source ON relations(source_id);
+                CREATE INDEX IF NOT EXISTS idx_relations_target ON relations(target_id);
+                CREATE INDEX IF NOT EXISTS idx_relations_type ON relations(relation_type);
+                CREATE INDEX IF NOT EXISTS idx_entities_type ON entities(entity_type);
+                """
+            )
+            self._conn.commit()
 
     def store(self, key: str, content: str, metadata: Optional[Dict[str, Any]] = None) -> None:
         meta = metadata or {}

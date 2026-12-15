@@ -14,7 +14,7 @@ logger = logging.getLogger("nexus.tool.web_search")
 
 MAX_RESULTS: int = 10
 SEARCH_TIMEOUT: int = 12
-_SEARCH_ENGINES = ("yandex", "yahoo", "google", "bing", "auto")
+_SEARCH_ENGINES = ("yahoo", "google", "auto")
 
 _WMO_CODES: Dict[int, str] = {
     0: "clear",

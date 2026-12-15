@@ -12,6 +12,8 @@ import re
 import struct
 from typing import Tuple, List, Optional
 
+import numpy as np
+
 logger = logging.getLogger("nexus.audio.processor")
 
 
@@ -42,21 +44,17 @@ def calculate_rms(audio_data: bytes, sample_width: int = 2) -> float:
         return 0.0
     
     if sample_width == 2:
-        fmt = "<" + "h" * (len(audio_data) // 2)
-        try:
-            samples = struct.unpack(fmt, audio_data[:len(audio_data) - len(audio_data) % 2])
-        except struct.error:
-            return 0.0
+        valid_bytes = audio_data[:len(audio_data) - len(audio_data) % 2]
+        samples = np.frombuffer(valid_bytes, dtype="<i2").astype(np.float64)
     elif sample_width == 1:
-        samples = [b - 128 for b in audio_data]
+        samples = np.frombuffer(audio_data, dtype=np.uint8).astype(np.int16) - 128
     else:
         return 0.0
     
-    if not samples:
+    if samples.size == 0:
         return 0.0
     
-    sum_squares = sum(s * s for s in samples)
-    rms = math.sqrt(sum_squares / len(samples))
+    rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
     
     # Normalize to 0.0-1.0 based on sample width
     max_amplitude = (2 ** (sample_width * 8 - 1)) - 1
@@ -173,27 +171,19 @@ def normalize_audio(audio_data: bytes, target_rms: float = 0.15, max_gain: float
     # Clamp gain to prevent excessive amplification of noise
     gain = max(0.1, min(gain, max_gain))
 
-    fmt = "<" + "h" * (len(audio_data) // 2)
     valid_bytes = audio_data[:len(audio_data) - len(audio_data) % 2]
-
-    try:
-        samples = list(struct.unpack(fmt, valid_bytes))
-    except struct.error:
+    samples = np.frombuffer(valid_bytes, dtype="<i2").astype(np.float64)
+    if samples.size == 0:
         return audio_data
 
-    normalized = []
-    for sample in samples:
-        scaled_norm = (sample * gain) / 32768.0
-        # Soft-clip peaks above 0.85 with tanh so boosted quiet speech never hard-clips
-        if abs(scaled_norm) > 0.85:
-            scaled_norm = math.copysign(
-                0.85 + 0.15 * math.tanh((abs(scaled_norm) - 0.85) / 0.15),
-                scaled_norm,
-            )
-        new_sample = max(-32768, min(32767, int(scaled_norm * 32767.0)))
-        normalized.append(new_sample)
-
-    return struct.pack(fmt, *normalized)
+    scaled_norm = (samples * gain) / 32768.0
+    magnitude = np.abs(scaled_norm)
+    clipped = np.sign(scaled_norm) * (
+        0.85 + 0.15 * np.tanh((magnitude - 0.85) / 0.15)
+    )
+    scaled_norm = np.where(magnitude > 0.85, clipped, scaled_norm)
+    normalized = np.clip(np.trunc(scaled_norm * 32767.0), -32768, 32767)
+    return normalized.astype("<i2").tobytes()
 
 
 def trim_silence(audio_data: bytes, threshold: float = SILENCE_THRESHOLD) -> bytes:

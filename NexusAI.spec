@@ -17,6 +17,10 @@ toml_file = ROOT / 'nexus.toml'
 if toml_file.exists():
     datas.append((str(toml_file), '.'))
 
+mcp_example_file = ROOT / 'mcp_servers.example.json'
+if mcp_example_file.exists():
+    datas.append((str(mcp_example_file), '.'))
+
 datas += collect_data_files('chromadb')
 datas += collect_data_files('google.genai')
 
@@ -32,7 +36,6 @@ hiddenimports = [
     'nexus_brain.scheduler',
     'nexus_brain.loop_guard',
     'nexus_brain.skill_catalog',
-    'nexus_brain.proactive_engine',
     'nexus_brain.walkthrough_store',
     'nexus_brain.reflex_router',
     'nexus_brain.focus_guard',
@@ -84,6 +87,7 @@ hiddenimports = [
 ]
 hiddenimports += collect_submodules('chromadb')
 hiddenimports += collect_submodules('google.genai')
+hiddenimports += collect_submodules('mcp')
 
 a = Analysis(
     ['main.py'],

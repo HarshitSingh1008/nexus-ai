@@ -1,6 +1,5 @@
 """
-NEXUS AI v4.0 — 22-tool LangChain registry + plugin loader + watchdog.
-Hardware: Intel i3 7th Gen · 12GB RAM · Ollama + Groq API
+NEXUS AI v4.0 — Tool registry + plugin loader + watchdog.
 
 Central tool registry managing all 22 built-in tools and dynamically
 loaded plugins. Supports hot-reload via watchdog file monitoring.
@@ -26,7 +25,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Dict, Any, List, Callable, Awaitable, Set, Tuple
+from typing import Optional, Dict, Any, List, Callable, Awaitable, Set, Tuple, Union, get_args, get_origin, get_type_hints
 from functools import lru_cache
 
 from nexus_config.settings import get_settings, APP_ROOT
@@ -37,6 +36,66 @@ logger = logging.getLogger("nexus.registry")
 
 _UI_OPERATION_TOOLS: Set[str] = {"desktop_automation", "screen_probe", "window_manager"}
 _CONFIRM_KEYWORDS: Tuple[str, ...] = ("delete", "remove", "send", "email")
+CANONICAL_LLM_TOOLS: Tuple[str, ...] = (
+    "open_application",
+    "window_manager",
+    "desktop_automation",
+    "screen_probe",
+    "file_manager",
+    "run_system_command",
+    "python_interpreter",
+    "web_tools",
+    "device_control",
+    "knowledge_memory",
+    "personal_ops",
+    "mcp_bridge",
+)
+_VALID_TOOL_ACTIONS: Dict[str, Tuple[str, ...]] = {
+    "file_manager": (
+        "read", "write", "copy", "move", "delete", "list", "search",
+        "mkdir", "exists", "info", "apply_patch",
+    ),
+    "web_tools": ("search", "fetch", "http_request", "weather", "browser_ghost"),
+    "personal_ops": ("reminder", "chief_of_staff", "focus_guard", "email", "calendar", "approval"),
+    "device_control": (
+        "media", "brightness", "lock_pc", "app_usage", "startup_apps",
+        "set_startup_app", "clean_temp_files", "find_user_files", "system_monitor",
+    ),
+    "knowledge_memory": (
+        "add_entity", "add_relation", "neighbors", "query", "search", "delete",
+        "remember", "recall", "forget", "profile_read", "profile_add",
+        "profile_update", "profile_remove", "vector_recall", "clipboard_read",
+        "clipboard_write",
+    ),
+    "mcp_bridge": ("connect", "disconnect", "list", "call", "health"),
+}
+
+
+def _json_schema_for_type(annotation: Any) -> Dict[str, Any]:
+    """Translate common Python annotations into a compact JSON Schema node."""
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin is Union:
+        non_none = [arg for arg in args if arg is not type(None)]
+        return _json_schema_for_type(non_none[0]) if non_none else {"type": "string"}
+    if origin in (list, List):
+        item_type = args[0] if args else str
+        return {"type": "array", "items": _json_schema_for_type(item_type)}
+    if origin in (dict, Dict):
+        return {"type": "object"}
+    if annotation in (str,):
+        return {"type": "string"}
+    if annotation in (int,):
+        return {"type": "integer"}
+    if annotation in (float,):
+        return {"type": "number"}
+    if annotation in (bool,):
+        return {"type": "boolean"}
+    if annotation in (list, List):
+        return {"type": "array", "items": {"type": "string"}}
+    if annotation in (dict, Dict):
+        return {"type": "object"}
+    return {"type": "string"}
 
 
 _ASYNC_UI_LOCK_DEPTH: contextvars.ContextVar[int] = contextvars.ContextVar(
@@ -248,7 +307,8 @@ class ToolRegistry(ServiceBase):
     """
     Central tool registry for NEXUS AI.
     
-    All 22 built-in tools, plugins, and synthesized tools register here.
+    Built-in helpers, plugins, and synthesized tools register here. Only the
+    canonical core surface and typed MCP tools are exposed to LLM consumers.
     The registry provides:
       - Tool lookup by name
       - Tool execution with error handling and progress tracking
@@ -262,6 +322,7 @@ class ToolRegistry(ServiceBase):
             result = await registry.execute("file_manager", {"path": "/tmp"})
             tools_list = registry.format_for_prompt()
     """
+    CANONICAL_TOOL_NAMES = CANONICAL_LLM_TOOLS
     
     def __init__(self):
         super().__init__("tool_registry")
@@ -272,6 +333,9 @@ class ToolRegistry(ServiceBase):
         self._tools: Dict[str, Callable] = {}
         self._metadata: Dict[str, PluginMetadata] = {}
         self._lock = threading.RLock()
+        self._builtin_load_lock = threading.Lock()
+        self._builtins_loaded = False
+        self._tool_schemas: Dict[str, Dict[str, Any]] = {}
         
         # Watchdog for plugin hot-reload
         self._watchdog_running = False
@@ -392,6 +456,7 @@ class ToolRegistry(ServiceBase):
                 del self._tools[name]
                 self._metadata.pop(name, None)
                 self._tool_sources.pop(name, None)
+                self._tool_schemas.pop(name, None)
                 logger.info("Unregistered tool '%s'", name)
                 return True
             return False
@@ -405,6 +470,79 @@ class ToolRegistry(ServiceBase):
         """Get metadata for a tool by name."""
         with self._lock:
             return self._metadata.get(name)
+
+    def set_tool_schema(self, name: str, schema: Dict[str, Any]) -> None:
+        """Attach a complete JSON Schema to a dynamically registered tool."""
+        if not isinstance(schema, dict) or schema.get("type") != "object":
+            raise ValueError(f"Tool schema for '{name}' must be an object schema.")
+        with self._lock:
+            if name not in self._tools:
+                raise KeyError(f"Cannot attach a schema to unregistered tool '{name}'.")
+            self._tool_schemas[name] = dict(schema)
+            self._retriever = None
+
+    def get_tool_schema(self, name: str) -> Dict[str, Any]:
+        """Return the full JSON Schema for a registered tool when available."""
+        with self._lock:
+            custom = self._tool_schemas.get(name)
+            if custom is not None:
+                return dict(custom)
+            tool = self._tools.get(name)
+        if tool is None:
+            return {}
+
+        schema = getattr(tool, "args_schema", None)
+        if schema is not None:
+            try:
+                raw = schema.schema() if hasattr(schema, "schema") else schema.model_json_schema()
+                if isinstance(raw, dict):
+                    return raw
+            except Exception:
+                logger.debug("Could not extract schema for tool %s", name, exc_info=True)
+        args = getattr(tool, "args", None)
+        if isinstance(args, dict):
+            return {"type": "object", "properties": dict(args)}
+
+        fn = getattr(tool, "func", tool)
+        try:
+            signature = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return {}
+        properties: Dict[str, Dict[str, Any]] = {}
+        required: List[str] = []
+        try:
+            resolved_hints = get_type_hints(fn)
+        except Exception:
+            resolved_hints = {}
+        for param_name, param in signature.parameters.items():
+            if param_name in ("self", "args", "kwargs"):
+                continue
+            annotation = resolved_hints.get(param_name, param.annotation)
+            entry = _json_schema_for_type(annotation)
+            if param.default is inspect.Parameter.empty:
+                required.append(param_name)
+            elif param.default is not None and isinstance(
+                param.default, (str, int, float, bool)
+            ):
+                entry["default"] = param.default
+            properties[param_name] = entry
+        result: Dict[str, Any] = {"type": "object", "properties": properties}
+        if required:
+            result["required"] = required
+        return result
+
+    def list_llm_tool_names(self) -> List[str]:
+        """Return the canonical 12 tools plus schema-backed dynamic MCP tools."""
+        with self._lock:
+            core = [name for name in CANONICAL_LLM_TOOLS if name in self._tools]
+            dynamic = [
+                name
+                for name, metadata in self._metadata.items()
+                if metadata.source == "plugin"
+                and name in self._tool_schemas
+                and name not in CANONICAL_LLM_TOOLS
+            ]
+        return core + sorted(dynamic)
     
     def list_tools(self, source: Optional[str] = None) -> List[str]:
         """
@@ -475,6 +613,18 @@ class ToolRegistry(ServiceBase):
         # Normalize common LLM argument aliases to match the tool's actual schema
         if isinstance(tool_input, dict):
             tool_input = self._normalize_tool_input(tool_func, tool_input)
+        else:
+            return json.dumps({
+                "success": False,
+                "result": None,
+                "error": "Tool input must be a JSON object.",
+                "expected_parameters": [],
+                "missing_required": [],
+            })
+
+        validation_error = self._validate_tool_input(tool_name, tool_func, tool_input)
+        if validation_error is not None:
+            return json.dumps(validation_error)
         
         metadata = self.get_metadata(tool_name)
         requires_confirm = metadata and metadata.requires_confirmation
@@ -649,6 +799,77 @@ class ToolRegistry(ServiceBase):
                 normalized[dst] = normalized.pop(src)
         return normalized
 
+    def _validate_tool_input(
+        self,
+        tool_name: str,
+        tool_func: Callable,
+        tool_input: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Return a structured self-correction response for invalid tool arguments."""
+        with self._lock:
+            has_custom_schema = tool_name in self._tool_schemas
+        schema = self.get_tool_schema(tool_name)
+        properties = schema.get("properties") if isinstance(schema, dict) else None
+        expected = set(properties) if isinstance(properties, dict) else set()
+        required = set(schema.get("required", [])) if isinstance(schema, dict) else set()
+        fn = getattr(tool_func, "func", tool_func)
+        try:
+            signature = inspect.signature(fn)
+        except (TypeError, ValueError):
+            signature = None
+
+        accepts_kwargs = False
+        if signature is not None:
+            for param_name, param in signature.parameters.items():
+                if param.kind == inspect.Parameter.VAR_KEYWORD:
+                    accepts_kwargs = True
+                    continue
+                if param.kind in (
+                    inspect.Parameter.VAR_POSITIONAL,
+                    inspect.Parameter.POSITIONAL_ONLY,
+                ) or param_name in ("self", "args"):
+                    continue
+                expected.add(param_name)
+                if param.default is inspect.Parameter.empty:
+                    required.add(param_name)
+
+        if not has_custom_schema and accepts_kwargs:
+            unexpected: set[str] = set()
+        else:
+            unexpected = set(tool_input) - expected
+        missing = sorted(name for name in required if name not in tool_input)
+        valid_actions = _VALID_TOOL_ACTIONS.get(tool_name, ())
+        action_value = tool_input.get("action", tool_input.get("operation"))
+        invalid_action = bool(
+            valid_actions
+            and action_value is not None
+            and str(action_value).strip().lower() not in valid_actions
+        )
+        if not unexpected and not missing and not invalid_action:
+            return None
+
+        errors = []
+        if missing:
+            errors.append(f"Missing required parameter(s): {', '.join(missing)}.")
+        if unexpected:
+            errors.append(f"Unexpected parameter(s): {', '.join(sorted(unexpected))}.")
+        if invalid_action:
+            errors.append(
+                f"Unknown action '{action_value}'. Valid actions: {', '.join(valid_actions)}."
+            )
+        result: Dict[str, Any] = {
+            "success": False,
+            "result": None,
+            "error": " ".join(errors),
+            "expected_parameters": sorted(expected),
+            "missing_required": missing,
+        }
+        if valid_actions:
+            result["valid_actions"] = list(valid_actions)
+        if unexpected:
+            result["unexpected_parameters"] = sorted(unexpected)
+        return result
+
     # ── Prompt Formatting & Top-K Retrieval ─────────────────────────────
 
     def get_retriever(self):
@@ -685,14 +906,14 @@ class ToolRegistry(ServiceBase):
         """
         Format registered tools for the LLM system prompt.
         When *query* is given, performs dynamic Top-K hybrid retrieval instead
-        of injecting all 40+ tool schemas into every LLM call.
+        of injecting every canonical and MCP schema into every LLM call.
         """
         if query:
             return self.retrieve_tools(query, top_k=top_k, max_tokens=max_tokens).prompt_text
 
         with self._lock:
             lines = []
-            for name in sorted(self._tools.keys()):
+            for name in self.list_llm_tool_names():
                 meta = self._metadata.get(name)
                 func = self._tools[name]
                 if meta and meta.description.strip():
@@ -725,7 +946,7 @@ class ToolRegistry(ServiceBase):
         
         with self._lock:
             tools = []
-            for name in sorted(self._tools.keys()):
+            for name in self.list_llm_tool_names():
                 meta = self._metadata.get(name)
                 func = self._tools[name]
                 
@@ -746,6 +967,7 @@ class ToolRegistry(ServiceBase):
                     "name": name,
                     "description": (meta.description.strip() if (meta and meta.description.strip()) else extract_tool_description(func)),
                     "parameters": params,
+                    "parameters_json_schema": self.get_tool_schema(name),
                     "source": self._tool_sources.get(name, "unknown"),
                     "is_ui": meta.is_ui_operation if meta else False,
                     "requires_confirmation": meta.requires_confirmation if meta else False,
@@ -901,6 +1123,15 @@ class ToolRegistry(ServiceBase):
     # ─── Built-in Tool Loading ────────────────────────────────────────────
     
     def load_builtin_tools(self) -> int:
+        """Load built-ins once, serializing concurrent startup attempts."""
+        with self._builtin_load_lock:
+            if self._builtins_loaded:
+                return len(self.list_tools("builtin"))
+            loaded = self._load_builtin_tools()
+            self._builtins_loaded = True
+            return loaded
+
+    def _load_builtin_tools(self) -> int:
         """
         Load all built-in tools from nexus_tools.tools package.
         

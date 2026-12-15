@@ -207,6 +207,7 @@ def _run_git(args: List[str], repo: Path) -> Dict[str, Any]:
             capture_output=True,
             text=True,
             timeout=GIT_TIMEOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return {
             "success": result.returncode == 0,

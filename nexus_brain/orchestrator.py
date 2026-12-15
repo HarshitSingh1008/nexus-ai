@@ -1,11 +1,11 @@
 """
-NEXUS AI v4.0 — Three-Tier LangGraph ReAct Agent with Groq.
-Hardware: Intel i3 7th Gen · 12GB RAM · Groq API
+NEXUS AI v4.0 — Three-Tier ReAct Orchestrator.
+Hardware: Intel i3 7th Gen · 12GB RAM
 
 Three-tier routing:
   1. CHAT_ONLY: Greetings/small talk → Response AI only, no tools, no memory
   2. DETERMINISTIC: Known commands (open app, etc.) → Direct tool call, no LLM
-  3. PLANNER: Everything else → Full ReAct loop with planner LLM
+  3. PLANNER: Everything else → Unified LLMRouter ReAct loop
 """
 
 import asyncio
@@ -38,7 +38,6 @@ from nexus_brain.events import (
     emit_tool_result,
 )
 from nexus_tools.registry import (
-    extract_tool_description,
     get_tool_registry,
     is_tool_output_success,
 )
@@ -279,45 +278,23 @@ TOOL_FAILURE_TEMPLATES = {
 }
 
 
-# ─── System Prompt ────────────────────────────────────────────────────────────
-
-SYSTEM_PROMPT = (
-    build_voice_persona_prompt("planner")
-    + "\nReason independently and adapt to any request.\n\n"
-    + """TOOLS & SELF-HEALING:
-- Fast OS & file tasks: Prefer `file_manager` (search/read/write/list) or `run_system_command` (e.g. `powershell` `-Command` for finding files across drives, creating Start Menu `.lnk` shortcuts, `explorer /select,<path>`) BEFORE clicking around in GUI windows.
-- Screen vision: `screen_probe` (`see` for active window, UI controls with cx/cy coordinates, and live OCR text; `find_text` for clickable coordinates).
-- Desktop & apps: `open_application`, `window_manager`, `desktop_automation` (`click`, `type`, `paste`, `hotkey`, `scroll`, `wait`, `screenshot`). Never repeat the same UI action >2 times without switching strategy.
-- Web & forms: `browser_ghost` (persistent session: `open`/`navigate`, `inspect`, `fill_form`, `type`, `click`, `select`, `extract`, `close`), `web_search`, `web_fetch`, `http_request`.
-- Code & memory: `python_interpreter` (use `python_interpreter`, never `python`), `clipboard_manager`, `local_vector_db`, `system_monitor`, `process_manager`.
-- Self-healing: If no built-in tool fits a task or a tool fails due to a missing capability, call `capability_synthesizer` to forge and register a new Python tool, then invoke it with `run_specialized_tool` (or use `python_interpreter`).
-- Specialized tools (`chief_of_staff`, `focus_guard`, `walkthrough`, `pdf_reader`, `document_builder`, `email_client`, `calendar_manager`, `git_operations`, `code_editor_control`, `image_processor`, `data_analyzer`, `db_query`, `apply_patch`, `scheduler`, `skill_manager`, `mcp_bridge`, `notification_sender`, `workflow_macro`, `web_manager`, `think`, `knowledge_memory`, `device_control`, `approval_guard`, `security_recon`): invoke via `run_specialized_tool`.
-- Only use tools when needed; keep final spoken replies warm, natural, crisp, and completely free of internal tool JSON."""
-)
-
-
 # ─── Agent Orchestrator ──────────────────────────────────────────────────────
 
 
 @dataclass
 class AgentOrchestrator:
     """
-    Simplified LangGraph ReAct agent orchestrator.
-
-    Uses LangGraph's create_react_agent directly for reliable tool calling.
-    The agent decides when to use tools based on the system prompt.
+    Three-tier request orchestrator using the unified LLMRouter ReAct loop.
     """
 
     _settings: Any = field(default_factory=get_settings)
     _audit_logger: Any = field(default_factory=get_audit_logger)
     _agent_executor_val: Any = field(default=None, init=False, repr=False)
-    _planner_initialized: bool = field(default=False, init=False, repr=False)
     _tool_executor: Any = field(default=None, init=False)
     _llm_router: Any = field(default=None, init=False)
     _output_queue: Optional[asyncio.Queue] = field(default=None, init=False)
     _progress_queue: Optional[asyncio.Queue] = field(default=None, init=False)
     _event_bus: Any = field(default_factory=get_event_bus)
-    _memory: Any = field(default=None, init=False)
 
     # Concurrency control
     _run_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -342,95 +319,8 @@ class AgentOrchestrator:
         active_provider = info.get("active_provider") or ("groq" if os.environ.get("GROQ_API_KEY") or getattr(self._settings, "GROQ_API_KEY", None) else "ollama")
         return f"\n\n[Runtime: model={active_model}, provider={active_provider}, platform={sys.platform}]"
 
-    def _wrap_tool_for_langgraph(self, tool_name: str, func: Any, registry: Any):
-        """Wrap any built-in/plugin tool as a compact StructuredTool routed via ToolRegistry."""
-        from langchain_core.tools import BaseTool, StructuredTool
-        try:
-            from langchain_core.pydantic_v1 import create_model
-        except ImportError:
-            from pydantic import create_model
-
-        if isinstance(func, BaseTool):
-            orig_schema = func.args_schema
-            raw_desc = func.description or ""
-        else:
-            tmp = StructuredTool.from_function(func)
-            orig_schema = tmp.args_schema
-            raw_desc = tmp.description or ""
-
-        if " - " in raw_desc:
-            raw_desc = raw_desc.split(" - ", 1)[1]
-        meta = registry.get_metadata(tool_name)
-        meta_desc = meta.description.strip() if (meta and meta.description) else ""
-        short_desc = (
-            raw_desc.strip().splitlines()[0].strip()[:100]
-            or meta_desc[:100]
-            or extract_tool_description(func)[:100]
-        )
-        if not short_desc:
-            raise ValueError(f"Tool '{tool_name}' produced a blank LangGraph description.")
-
-        # Build a compact args_schema (keep field names, types, defaults; omit verbose prose)
-        compact_schema = orig_schema
-        v1_fields = getattr(orig_schema, "__fields__", None) if orig_schema is not None else None
-        v2_fields = getattr(orig_schema, "model_fields", None) if orig_schema is not None else None
-        if v1_fields:
-            fields_def: Dict[str, Any] = {}
-            for fname, finfo in v1_fields.items():
-                ann = getattr(finfo, "outer_type_", None) or getattr(finfo, "type_", Any)
-                if getattr(finfo, "required", False):
-                    fields_def[fname] = (ann, ...)
-                else:
-                    fields_def[fname] = (ann, finfo.default)
-            compact_schema = create_model(f"{tool_name}_Args", **fields_def)
-        elif v2_fields:
-            fields_def = {}
-            for fname, finfo in v2_fields.items():
-                ann = finfo.annotation if finfo.annotation is not None else Any
-                if finfo.is_required():
-                    fields_def[fname] = (ann, ...)
-                else:
-                    fields_def[fname] = (ann, finfo.default)
-            compact_schema = create_model(f"{tool_name}_Args", **fields_def)
-
-        orchestrator_ref = self
-
-        async def _arun(**kwargs) -> str:
-            req_id = getattr(orchestrator_ref, "_current_request_id", "react")
-            await emit_tool_call(req_id, tool_name, kwargs)
-            t0 = time.perf_counter()
-            ok = False
-            out = ""
-            try:
-                if orchestrator_ref._tool_executor is not None:
-                    out = await orchestrator_ref._tool_executor(tool_name, kwargs, False)
-                else:
-                    out = await registry.execute(tool_name, kwargs, False)
-                ok, _ = is_tool_output_success(out)
-                return json.dumps(out) if isinstance(out, dict) else str(out)
-            except Exception as exc:
-                logger.error("Wrapped tool '%s' raised: %s", tool_name, exc, exc_info=True)
-                out = json.dumps({"success": False, "error": str(exc)})
-                return out
-            finally:
-                dur_ms = (time.perf_counter() - t0) * 1000
-                await emit_tool_result(req_id, tool_name, ok, str(out)[:500], dur_ms)
-
-        def _sync_run(**kwargs) -> str:
-            return registry.execute_sync(tool_name, kwargs)
-
-        return StructuredTool(
-            name=tool_name,
-            description=short_desc,
-            args_schema=compact_schema,
-            func=_sync_run,
-            coroutine=_arun,
-        )
-
     def _init_agent(self):
-        """Wire fast runtime dependencies; defer heavy LangGraph/ChatGroq build until first planner turn."""
-        from langgraph.checkpoint.memory import MemorySaver
-
+        """Wire the shared router and registry-backed tool execution."""
         registry = get_tool_registry()
         if registry.tool_count() == 0:
             registry.load_builtin_tools()
@@ -438,9 +328,7 @@ class AgentOrchestrator:
         from nexus_brain.llm_router import get_llm_router
 
         self._llm_router = get_llm_router()
-        self._memory = MemorySaver()
         self._tts_engine = get_tts_engine()
-        self._planner_initialized = False
 
         async def tool_executor(
             tool_name: str, tool_input: Dict[str, Any], is_ui: bool
@@ -456,141 +344,12 @@ class AgentOrchestrator:
 
     @property
     def _agent_executor(self) -> Any:
-        if self._agent_executor_val is None and not self._planner_initialized:
-            self._ensure_planner_agent()
         return self._agent_executor_val
 
     @_agent_executor.setter
     def _agent_executor(self, value: Any) -> None:
+        # Retain this injection point for existing tests and custom adapters.
         self._agent_executor_val = value
-        self._planner_initialized = True
-
-    def _ensure_planner_agent(self) -> None:
-        """Lazily build the LangGraph ChatGroq ReAct agent on first planner access."""
-        if self._agent_executor_val is not None or self._planner_initialized:
-            return
-        self._planner_initialized = True
-
-        registry = get_tool_registry()
-        if registry.tool_count() == 0:
-            registry.load_builtin_tools()
-
-        groq_key = os.environ.get("GROQ_API_KEY") or getattr(
-            get_settings(), "GROQ_API_KEY", None
-        )
-        planner_model = getattr(get_settings(), "PLANNER_MODEL", None) or "openai/gpt-oss-120b"
-        if not groq_key:
-            logger.warning("GROQ_API_KEY not set — using adaptive ReAct loop with LLM router")
-            self._agent_executor_val = None
-            return
-
-        from langchain_groq import ChatGroq
-        from langgraph.prebuilt import create_react_agent
-
-        _CORE_PLANNER_TOOLS = (
-            "screen_probe",
-            "desktop_automation",
-            "browser_ghost",
-            "window_manager",
-            "open_application",
-            "file_manager",
-            "run_system_command",
-            "python_interpreter",
-            "web_search",
-            "web_fetch",
-            "clipboard_manager",
-            "local_vector_db",
-            "system_monitor",
-            "process_manager",
-            "http_request",
-            "capability_synthesizer",
-        )
-        all_names = registry.list_tools()
-        wrapped_tools = []
-        extra_names = []
-        for name in all_names:
-            func = registry.get_tool(name)
-            if not func:
-                continue
-            if name in _CORE_PLANNER_TOOLS:
-                try:
-                    wrapped_tools.append(self._wrap_tool_for_langgraph(name, func, registry))
-                except Exception as e:
-                    logger.warning("Skipping tool '%s' in LangGraph binding: %s", name, e)
-            else:
-                extra_names.append(name)
-
-        if extra_names:
-            from langchain_core.tools import StructuredTool
-            try:
-                from langchain_core.pydantic_v1 import create_model
-            except ImportError:
-                from pydantic import create_model
-
-            orchestrator_ref = self
-
-            async def _run_specialized(name: str, args: Optional[Dict[str, Any]] = None) -> str:
-                req_id = getattr(orchestrator_ref, "_current_request_id", "react")
-                payload = args or {}
-                await emit_tool_call(req_id, name, payload)
-                t0 = time.perf_counter()
-                ok = False
-                out = ""
-                try:
-                    if orchestrator_ref._tool_executor is not None:
-                        out = await orchestrator_ref._tool_executor(name, payload, False)
-                    else:
-                        out = await registry.execute(name, payload, False)
-                    ok, _ = is_tool_output_success(out)
-                    return json.dumps(out) if isinstance(out, dict) else str(out)
-                except Exception as exc:
-                    logger.error("Specialized tool '%s' failed: %s", name, exc, exc_info=True)
-                    out = json.dumps({"success": False, "error": str(exc)})
-                    return out
-                finally:
-                    dur_ms = (time.perf_counter() - t0) * 1000
-                    await emit_tool_result(req_id, name, ok, str(out)[:500], dur_ms)
-
-            def _run_specialized_sync(name: str, args: Optional[Dict[str, Any]] = None) -> str:
-                return registry.execute_sync(name, args or {})
-
-            spec_schema = create_model("run_specialized_tool_Args", name=(str, ...), args=(Optional[Dict[str, Any]], None))
-            wrapped_tools.append(
-                StructuredTool(
-                    name="run_specialized_tool",
-                    description=f"Run specialized tool by name ({len(extra_names)} available): {', '.join(extra_names)}"[:420],
-                    args_schema=spec_schema,
-                    func=_run_specialized_sync,
-                    coroutine=_run_specialized,
-                )
-            )
-
-        logger.info(f"Initialized planner agent with {len(wrapped_tools)} bound tools ({len(all_names)} total)")
-
-        try:
-            if hasattr(self._llm_router, "_get_groq_max_tokens"):
-                safe_max_tok = self._llm_router._get_groq_max_tokens(planner_model, 1500)
-            else:
-                safe_max_tok = 1500
-            llm = ChatGroq(
-                model=planner_model,
-                api_key=groq_key,
-                temperature=0.2,
-                streaming=False,
-                max_tokens=safe_max_tok,
-            )
-            self._agent_executor_val = create_react_agent(
-                llm,
-                wrapped_tools,
-                messages_modifier=SYSTEM_PROMPT + self._build_runtime_identity_note(),
-                checkpointer=self._memory,
-            )
-        except Exception as e:
-            logger.warning(
-                "Groq ReAct agent init failed (%s) — using adaptive ReAct loop",
-                e,
-            )
-            self._agent_executor_val = None
 
     def set_queues(
         self,
@@ -1152,7 +911,7 @@ class AgentOrchestrator:
         tracer,
         user_input: str,
     ) -> Dict[str, Any]:
-        """Full ReAct loop with cloud >27B planner LLM, falling back to offline ReAct only when offline."""
+        """Run the unified local ReAct loop, with an explicit injected adapter for compatibility."""
         if self._agent_executor is None:
             return await self._run_local_react_path(state, request_id, tracer, user_input)
         # If internet went down after startup, route to offline ReAct loop (Ollama)
@@ -1304,7 +1063,7 @@ class AgentOrchestrator:
                     engine.end_sentence_stream(gen_id=tts_stream_gen, wait=False)
                 stream_ended = True
             logger.warning(
-                "LangGraph planner failed (%s) — falling back to local ReAct loop",
+                "Injected planner adapter failed (%s) — falling back to local ReAct loop",
                 e,
             )
             return await self._run_local_react_path(state, request_id, tracer, user_input)

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import type { MutableRefObject } from 'react'
 import * as THREE from 'three'
 import {
   EffectComposer,
@@ -11,10 +12,17 @@ import { DEFAULT_CONFIG, DEFAULT_STATES } from '../config/hud.config'
 
 interface RingHUDProps {
   state: State
-  audioLevel: number
-  audioBins: number[]
+  audioDataRef: MutableRefObject<AudioDataStore>
   config?: Partial<Config>
   onRingClick?: () => void
+}
+
+export interface AudioDataStore {
+  current: {
+    level: number
+    bins: number[]
+  }
+  listeners: Set<(bins: number[]) => void>
 }
 
 const STATE_HINTS: Record<State, string> = {
@@ -31,7 +39,7 @@ export function RingHUD(props: RingHUDProps) {
   const frameRef = useRef<number>(0)
   const [hovered, setHovered] = useState(false)
   const [bars, setBars] = useState<number[]>(() =>
-    Array(DEFAULT_CONFIG.barCount).fill(0.1)
+    props.audioDataRef.current.current.bins.slice(0, DEFAULT_CONFIG.barCount)
   )
 
   // Live props ref so the animation loop always sees current values
@@ -181,7 +189,7 @@ export function RingHUD(props: RingHUDProps) {
 
       const cur = propsRef.current
       const state = cur.state
-      const audioLevel = cur.audioLevel
+      const audioLevel = cur.audioDataRef.current.current.level
       const s = DEFAULT_STATES[state] ?? DEFAULT_STATES.idle
       const palette = stateColors[state] ?? stateColors.idle
 
@@ -250,8 +258,14 @@ export function RingHUD(props: RingHUDProps) {
   }, [])
 
   useEffect(() => {
-    setBars(props.audioBins.slice(0, DEFAULT_CONFIG.barCount))
-  }, [props.audioBins])
+    const store = props.audioDataRef.current
+    const updateBars = (bins: number[]) =>
+      setBars(bins.slice(0, DEFAULT_CONFIG.barCount))
+    store.listeners.add(updateBars)
+    return () => {
+      store.listeners.delete(updateBars)
+    }
+  }, [props.audioDataRef])
 
   const activeState = DEFAULT_STATES[props.state] ?? DEFAULT_STATES.idle
   const hint = STATE_HINTS[props.state] ?? props.state.toUpperCase()

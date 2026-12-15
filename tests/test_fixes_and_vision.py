@@ -59,7 +59,8 @@ def test_orchestrator_wraps_all_tools_and_sets_runtime_identity(monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test_dummy")
     assert Settings(GROQ_API_KEY="gsk_test_dummy").PLANNER_MODEL == "openai/gpt-oss-120b"
     orch = AgentOrchestrator()
-    assert orch._agent_executor is not None
+    assert orch._agent_executor is None
+    assert orch._tool_executor is not None
     note = orch._build_runtime_identity_note()
     assert "openai/gpt-oss-120b" in note
     assert "Alibaba" not in note

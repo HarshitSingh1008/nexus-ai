@@ -91,3 +91,4 @@ voice = "Puck"
 thinking_level = "MINIMAL"
 affective_dialog = false
 vision_enabled = false
+google_search_grounding = false

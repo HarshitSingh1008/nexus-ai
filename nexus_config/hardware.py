@@ -121,7 +121,13 @@ class DoctorReport:
 
 def _run_cmd(cmd: List[str], timeout: float = 5.0) -> str:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         return proc.stdout.strip()
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return ""

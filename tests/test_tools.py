@@ -225,6 +225,7 @@ class TestToolExecution:
         from nexus_tools.registry import get_tool_registry
 
         reg = get_tool_registry()
+        reg.load_builtin_tools()
 
         def my_tool() -> str:
             """Test tool."""
@@ -232,7 +233,8 @@ class TestToolExecution:
 
         reg.register(my_tool, source="builtin")
         result = await reg.execute("__list_tools__", {})
-        assert "my_tool" in result
+        assert "open_application" in result
+        assert "my_tool" not in result
 
     def test_execute_sync(self, mock_settings):
         """Test synchronous tool execution."""
@@ -258,6 +260,7 @@ class TestToolFormatting:
         from nexus_tools.registry import get_tool_registry
 
         reg = get_tool_registry()
+        reg.load_builtin_tools()
 
         def my_tool() -> str:
             """My custom tool for testing."""
@@ -265,14 +268,15 @@ class TestToolFormatting:
 
         reg.register(my_tool, source="builtin")
         prompt = reg.format_for_prompt()
-        assert "my_tool" in prompt
-        assert "custom tool" in prompt.lower()
+        assert "open_application" in prompt
+        assert "my_tool" not in prompt
 
     def test_format_for_llm_json(self, mock_settings):
         """Test formatting tools as JSON for LLM."""
         from nexus_tools.registry import get_tool_registry
 
         reg = get_tool_registry()
+        reg.load_builtin_tools()
 
         def my_tool() -> str:
             """My JSON tool."""
@@ -283,7 +287,8 @@ class TestToolFormatting:
         data = json.loads(json_str)
         assert len(data) >= 1
         names = [t["name"] for t in data]
-        assert "my_tool" in names
+        assert "open_application" in names
+        assert "my_tool" not in names
 
 
 class TestPluginMetadata:

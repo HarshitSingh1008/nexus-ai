@@ -110,9 +110,13 @@ class OverlayIntegration:
         self._ws_server.set_mic_callback(self._handle_mic_toggle)
         self._ws_server.set_voice_input_callback(self._handle_voice_input)
         self._ws_server.set_control_callback(self._handle_control)
+        if hasattr(self._ws_server, "set_live_status_provider"):
+            self._ws_server.set_live_status_provider(self._current_live_status)
 
-        # Build (but do not connect) the native full-duplex Live spine here.
-        self._build_live_session()
+        # main.py initializes twice (early UI boot, then with real components).
+        # Never clobber an existing/connecting Live session on the second call.
+        if self._live_session is None:
+            self._build_live_session()
 
         # Subscribe to EventBus once to broadcast clean final messages & tool status to overlay
         if not getattr(self, "_bus_subscribed", False):
@@ -177,7 +181,12 @@ class OverlayIntegration:
                 self._audio_tap.push_tts_data(pcm)
 
             def on_error(message: str) -> None:
-                self._ws_server.send_message("system", f"Gemini Live: {message}")
+                text = (
+                    message
+                    if message.startswith("Gemini Live quota exceeded")
+                    else f"Gemini Live: {message}"
+                )
+                self._ws_server.send_message("system", text)
 
             self._live_session = GeminiLiveSession(
                 cfg,
@@ -189,6 +198,7 @@ class OverlayIntegration:
                     on_status=self._push_live_status,
                     on_vision_status=self._push_vision_status,
                     on_audio_output=on_audio_output,
+                    on_mic_frame=self._audio_tap.push_mic_frame,
                     on_error=on_error,
                 ),
             )
@@ -197,21 +207,99 @@ class OverlayIntegration:
             logger.debug("Gemini Live spine unavailable: %s", exc)
             return None
 
-    def _hook_live_barge_in(self) -> None:
-        """Route microphone VAD barge-in straight to the Live playback queue."""
-        live = self._live_session
+    def _current_live_status(self) -> Optional[Dict[str, Any]]:
+        """Latest Live status, used to re-sync a (re)connecting HUD immediately."""
+        live = getattr(self, "_live_session", None)
+        if live is not None:
+            try:
+                return live._status()
+            except Exception:
+                pass
+        return {
+            "type": "live_status",
+            "enabled": False,
+            "connected": False,
+            "private_mode": bool(self._private_mode),
+            "model": "",
+            "vision_enabled": False,
+            "vision_watch": False,
+            "active": False,
+        }
+
+    def _live_enabled(self) -> bool:
+        """Whether the native Live spine is configured for voice turns."""
+        live = getattr(self, "_live_session", None)
         if live is None:
+            return False
+        spec = getattr(self, "_live_spec", None)
+        return bool(getattr(spec, "enabled", True))
+
+    async def _ensure_live_for_voice(self) -> bool:
+        """
+        Transparently reconnect a Live socket dropped by the 120s idle timeout.
+
+        Returns True only when Live is actually usable; the caller then falls
+        back to Groq/local with a visible status note when this is False.
+        """
+        live = getattr(self, "_live_session", None)
+        if live is None or self._private_mode or live.private_mode or not self._live_enabled():
+            return False
+        if live.connected:
+            return True
+        try:
+            ok = await asyncio.wait_for(live.start(), timeout=10.0)
+        except Exception as exc:
+            logger.debug("Live transparent reconnect failed: %s", exc)
+            ok = False
+        if ok and live.connected:
+            self._hook_live_barge_in()
+            return True
+        if not bool(getattr(live, "quota_cooldown_active", False)):
+            self._ws_server.send_message("system", "Live offline — using fallback")
+        return False
+
+    def _barge_in_is_speaking(self) -> bool:
+        """Only enable passive mic VAD interruption for local TTS."""
+        live = getattr(self, "_live_session", None)
+        if live is not None and live.connected:
+            return False
+        return bool(self._tts_engine and self._tts_engine.is_speaking())
+
+    @staticmethod
+    def _filter_fallback_transcript(transcript: str) -> str:
+        cleaned = (transcript or "").strip()
+        if not cleaned:
+            return ""
+        try:
+            from nexus_audio.wake_word import is_whisper_hallucination
+
+            return "" if is_whisper_hallucination(cleaned) else cleaned
+        except Exception as exc:
+            logger.warning("Fallback transcript validation failed: %s", exc)
+            return ""
+
+    def _dispatch_barge_in(self) -> None:
+        """Ignore passive VAD during Live; Live barge-in is always explicit."""
+        live = getattr(self, "_live_session", None)
+        if live is not None and live.connected:
             return
+        self._on_vad_barge_in()
+
+    def _register_barge_in_handler(self) -> None:
+        """Register the one barge-in handler; never overwrite it later."""
         try:
             from nexus_audio.capture import get_audio_capture
 
-            capture = get_audio_capture()
-            capture.set_barge_in_handler(
-                lambda: live.flush_playback(),
-                is_speaking_fn=lambda: bool(live.is_playing()),
+            get_audio_capture().set_barge_in_handler(
+                on_barge_in=self._dispatch_barge_in,
+                is_speaking_fn=self._barge_in_is_speaking,
             )
         except Exception as exc:
-            logger.debug("Live barge-in hook failed: %s", exc)
+            logger.debug("Unified barge-in registration skipped: %s", exc)
+
+    def _hook_live_barge_in(self) -> None:
+        """Register the VAD dispatcher; it suppresses passive interruption in Live."""
+        self._register_barge_in_handler()
 
     def start(self) -> bool:
         """Start all overlay services."""
@@ -442,16 +530,10 @@ class OverlayIntegration:
             except Exception:
                 pass
 
-        try:
-            from nexus_audio.capture import get_audio_capture
-
-            cap = get_audio_capture()
-            cap.set_barge_in_handler(
-                on_barge_in=self._on_vad_barge_in,
-                is_speaking_fn=lambda: bool(self._tts_engine and self._tts_engine.is_speaking()),
-            )
-        except Exception as e:
-            logger.debug("VAD barge-in registration skipped: %s", e)
+        # Register ONE dispatcher that prefers Live playback and falls back to
+        # local TTS. This must not clobber the Live barge-in hook on the second
+        # initialize() call from main.py.
+        self._register_barge_in_handler()
 
     def _on_tts_failure(self, message: str) -> None:
         """Show a clear subtitle warning when every audio backend fails."""
@@ -485,17 +567,21 @@ class OverlayIntegration:
 
     def _monitor_loop(self) -> None:
         """
-        Keep-alive monitor & TTS speaking completion watcher.
-        Transitions speaking -> idle promptly when pygame playback stops, and
-        re-broadcasts current state every ~5s for reconnecting overlays.
+        Keep-alive monitor for Live PCM and local TTS playback completion.
+        Re-broadcasts current state every ~5s for reconnecting overlays.
         """
         ticks = 0
         while self._monitor_running:
             try:
                 with self._state_lock:
                     cur = self._current_state
-                if cur == "speaking" and self._tts_engine:
-                    if not self._tts_engine.is_speaking():
+                if cur == "speaking":
+                    live = getattr(self, "_live_session", None)
+                    live_playing = bool(live and live.is_playing())
+                    tts_playing = bool(
+                        self._tts_engine and self._tts_engine.is_speaking()
+                    )
+                    if not live_playing and not tts_playing:
                         self.set_state("idle")
                 if ticks % 10 == 0:
                     self._ws_server.send_state(self._current_state)
@@ -534,35 +620,48 @@ class OverlayIntegration:
             return None
 
         if action == "get_models":
-            models = []
-            try:
-                import json as _json
-                import urllib.request
-                from nexus_config.settings import get_settings
-                from nexus_brain.complexity import is_embed_only_model
-
-                s = get_settings()
+            def _load_models() -> Dict[str, Any]:
+                models = []
                 try:
-                    with urllib.request.urlopen(f"{s.OLLAMA_BASE_URL}/api/tags", timeout=1.5) as resp:
-                        data = _json.loads(resp.read().decode("utf-8"))
-                        for m in data.get("models", []):
-                            name = m.get("name")
-                            if name and not is_embed_only_model(name):
-                                models.append({"id": name, "provider": "ollama"})
+                    import json as _json
+                    import urllib.request
+                    from nexus_config.settings import get_settings
+                    from nexus_brain.complexity import is_embed_only_model
+
+                    settings = get_settings()
+                    try:
+                        with urllib.request.urlopen(
+                            f"{settings.OLLAMA_BASE_URL}/api/tags", timeout=1.5
+                        ) as response:
+                            data = _json.loads(response.read().decode("utf-8"))
+                            for model in data.get("models", []):
+                                name = model.get("name")
+                                if name and not is_embed_only_model(name):
+                                    models.append({"id": name, "provider": "ollama"})
+                    except Exception:
+                        pass
+                    for fallback, provider in (
+                        (getattr(settings, "GROQ_MODEL", ""), "groq"),
+                        (settings.OLLAMA_MODEL, "configured"),
+                        (settings.OLLAMA_INTENT_MODEL, "configured"),
+                        (settings.PLANNER_MODEL, "configured"),
+                    ):
+                        if (
+                            fallback
+                            and not is_embed_only_model(fallback)
+                            and not any(model["id"] == fallback for model in models)
+                        ):
+                            models.append({"id": fallback, "provider": provider})
+                    current = (
+                        getattr(settings, "GROQ_MODEL", "")
+                        if getattr(settings, "GROQ_API_KEY", "")
+                        else settings.OLLAMA_MODEL
+                    )
+                    return {"type": "models", "models": models, "current": current}
                 except Exception:
-                    pass
-                for fallback, prov in (
-                    (getattr(s, "GROQ_MODEL", ""), "groq"),
-                    (s.OLLAMA_MODEL, "configured"),
-                    (s.OLLAMA_INTENT_MODEL, "configured"),
-                    (s.PLANNER_MODEL, "configured"),
-                ):
-                    if fallback and not is_embed_only_model(fallback) and not any(m["id"] == fallback for m in models):
-                        models.append({"id": fallback, "provider": prov})
-                current_active = getattr(s, "GROQ_MODEL", "") if getattr(s, "GROQ_API_KEY", "") else s.OLLAMA_MODEL
-                return {"type": "models", "models": models, "current": current_active}
-            except Exception:
-                return {"type": "models", "models": [], "current": ""}
+                    return {"type": "models", "models": [], "current": ""}
+
+            return await asyncio.to_thread(_load_models)
 
         if action.startswith("set_model:"):
             model = action[len("set_model:"):].strip()
@@ -581,101 +680,117 @@ class OverlayIntegration:
             return None
 
         if action == "get_actions":
-            try:
-                from nexus_tools.security_guard import recent_actions
-                actions = recent_actions(limit=30)
-                return {"type": "actions_log", "actions": actions}
-            except Exception:
-                return {"type": "actions_log", "actions": []}
+            def _load_actions() -> Dict[str, Any]:
+                try:
+                    from nexus_tools.security_guard import recent_actions
+                    return {"type": "actions_log", "actions": recent_actions(limit=30)}
+                except Exception:
+                    return {"type": "actions_log", "actions": []}
+
+            return await asyncio.to_thread(_load_actions)
 
         if action == "get_app_usage":
-            try:
-                from nexus_brain.app_tracker import get_app_tracker
-                summary = get_app_tracker().summary(days=1)
-                return {"type": "app_usage", "summary": summary}
-            except Exception:
-                return {"type": "app_usage", "summary": []}
+            def _load_app_usage() -> Dict[str, Any]:
+                try:
+                    from nexus_brain.app_tracker import get_app_tracker
+                    return {"type": "app_usage", "summary": get_app_tracker().summary(days=1)}
+                except Exception:
+                    return {"type": "app_usage", "summary": []}
+
+            return await asyncio.to_thread(_load_app_usage)
 
         if action == "get_approvals":
-            try:
-                from dataclasses import asdict
-                from nexus_brain.approval_store import get_approval_store
+            def _load_approvals() -> Dict[str, Any]:
+                try:
+                    from dataclasses import asdict
+                    from nexus_brain.approval_store import get_approval_store
 
-                pending = [asdict(a) for a in get_approval_store().list_pending()]
-                return {"type": "approval_requests", "actions": pending}
-            except Exception:
-                return {"type": "approval_requests", "actions": []}
+                    pending = [asdict(item) for item in get_approval_store().list_pending()]
+                    return {"type": "approval_requests", "actions": pending}
+                except Exception:
+                    return {"type": "approval_requests", "actions": []}
+
+            return await asyncio.to_thread(_load_approvals)
 
         if action.startswith("approval_decision:"):
             raw_json = action[len("approval_decision:") :].strip()
-            try:
-                from dataclasses import asdict
-                from nexus_brain.approval_store import get_approval_store
+            def _record_approval() -> Dict[str, Any]:
+                try:
+                    from dataclasses import asdict
+                    from nexus_brain.approval_store import get_approval_store
 
-                data = json.loads(raw_json) if raw_json else {}
-                action_id = str(data.get("action_id") or "").strip()
-                decision = str(data.get("decision") or "").strip().lower()
-                edited_payload = data.get("payload")
-                store = get_approval_store()
-                if isinstance(edited_payload, dict) and action_id:
-                    store.update_payload(action_id, edited_payload)
+                    data = json.loads(raw_json) if raw_json else {}
+                    action_id = str(data.get("action_id") or "").strip()
+                    decision = str(data.get("decision") or "").strip().lower()
+                    edited_payload = data.get("payload")
+                    store = get_approval_store()
+                    if isinstance(edited_payload, dict) and action_id:
+                        store.update_payload(action_id, edited_payload)
 
-                if decision in ("approve", "approved", "yes", "always_allow", "always_approve"):
-                    approved = True
-                    remember = decision in ("always_allow", "always_approve")
-                elif decision in ("deny", "denied", "no", "reject"):
-                    approved = False
-                    remember = False
-                else:
-                    return {"type": "error", "message": f"Invalid approval decision: {decision}"}
+                    if decision in ("approve", "approved", "yes", "always_allow", "always_approve"):
+                        approved = True
+                        remember = decision in ("always_allow", "always_approve")
+                    elif decision in ("deny", "denied", "no", "reject"):
+                        approved = False
+                        remember = False
+                    else:
+                        return {"type": "error", "message": f"Invalid approval decision: {decision}"}
 
-                updated = store.record_decision(action_id, approved, remember=remember)
-                pending = [asdict(a) for a in store.list_pending()]
-                return {
-                    "type": "approval_updated",
-                    "action_id": action_id,
-                    "decision": decision,
-                    "action": asdict(updated) if updated else None,
-                    "pending": pending,
-                }
-            except Exception as e:
-                logger.warning("approval_decision failed: %s", e)
-                return {"type": "error", "message": str(e)}
+                    updated = store.record_decision(action_id, approved, remember=remember)
+                    pending = [asdict(item) for item in store.list_pending()]
+                    return {
+                        "type": "approval_updated",
+                        "action_id": action_id,
+                        "decision": decision,
+                        "action": asdict(updated) if updated else None,
+                        "pending": pending,
+                    }
+                except Exception as exc:
+                    logger.warning("approval_decision failed: %s", exc)
+                    return {"type": "error", "message": str(exc)}
+
+            return await asyncio.to_thread(_record_approval)
 
         if action == "get_knowledge_graph":
-            entities = []
-            relations = []
-            due_items = []
-            try:
-                from nexus_memory.knowledge_graph import get_knowledge_graph
+            def _load_knowledge_graph() -> Dict[str, Any]:
+                entities = []
+                relations = []
+                due_items = []
+                try:
+                    from nexus_memory.knowledge_graph import get_knowledge_graph
 
-                snap = get_knowledge_graph().snapshot(limit=40)
-                entities = snap.get("entities", [])
-                relations = snap.get("relations", [])
-            except Exception:
-                pass
-            try:
-                from nexus_brain.chief_of_staff import get_chief_of_staff
+                    snapshot = get_knowledge_graph().snapshot(limit=40)
+                    entities = snapshot.get("entities", [])
+                    relations = snapshot.get("relations", [])
+                except Exception:
+                    pass
+                try:
+                    from nexus_brain.chief_of_staff import get_chief_of_staff
 
-                due = get_chief_of_staff().get_due(days_ahead=14)
-                if isinstance(due, dict):
-                    due_items = (
-                        list(due.get("overdue", []))
-                        + list(due.get("today", []))
-                        + list(due.get("upcoming", []))
-                    ) or list(due.get("items", []))
-                else:
-                    due_items = []
-            except Exception:
-                pass
-            return {
-                "type": "knowledge_graph",
-                "entities": entities,
-                "relations": relations,
-                "due_items": due_items,
-            }
+                    due = get_chief_of_staff().get_due(days_ahead=14)
+                    if isinstance(due, dict):
+                        due_items = (
+                            list(due.get("overdue", []))
+                            + list(due.get("today", []))
+                            + list(due.get("upcoming", []))
+                        ) or list(due.get("items", []))
+                except Exception:
+                    pass
+                return {
+                    "type": "knowledge_graph",
+                    "entities": entities,
+                    "relations": relations,
+                    "due_items": due_items,
+                }
+
+            return await asyncio.to_thread(_load_knowledge_graph)
 
         # ── Native Live / LOCAL private mode / EYE screen vision ─────────────
+        if action == "get_live_status":
+            status = self._current_live_status()
+            self._push_live_status(status)
+            return status
+
         if action in ("toggle_private_mode", "set_private_mode") or action.startswith(
             "set_private_mode:"
         ):
@@ -866,37 +981,48 @@ class OverlayIntegration:
             return
 
         live = getattr(self, "_live_session", None)
-        if live is not None and live.connected and not live.private_mode:
-            # Full-duplex path: signal activity to Gemini instead of running a
-            # second local STT capture. The audio pump already streams mic PCM.
-            if phase == "down":
-                with self._hold_lock:
-                    if self._hold_active:
-                        return
-                    self._hold_active = True
-                if self._wake_word_daemon:
-                    pause_fn = getattr(self._wake_word_daemon, "pause", None)
-                    if callable(pause_fn):
-                        try:
-                            pause_fn()
-                        except Exception:
-                            pass
-            elif phase == "up":
-                with self._hold_lock:
-                    if not self._hold_active:
-                        return
-            await live.hold_activity(phase)
-            if phase == "up":
-                if self._wake_word_daemon:
-                    resume_fn = getattr(self._wake_word_daemon, "resume", None)
-                    if callable(resume_fn):
-                        try:
-                            resume_fn()
-                        except Exception:
-                            pass
-                with self._hold_lock:
-                    self._hold_active = False
-            return
+        if live is not None and not live.private_mode and self._live_enabled():
+            # Transparently reconnect a socket dropped by idle timeout; only
+            # fall through to Groq/local when the reconnect really fails.
+            use_live = live.connected
+            if not use_live and phase == "down":
+                use_live = await self._ensure_live_for_voice()
+            if not use_live or not live.connected:
+                # _ensure_live_for_voice() already emitted the visible
+                # "Live offline — using fallback" note; just use local STT.
+                pass
+            else:
+                # Full-duplex path: signal activity to Gemini instead of
+                # running a second local STT capture. The audio pump streams
+                # mic PCM only inside this activity window.
+                if phase == "down":
+                    with self._hold_lock:
+                        if self._hold_active:
+                            return
+                        self._hold_active = True
+                    if self._wake_word_daemon:
+                        pause_fn = getattr(self._wake_word_daemon, "pause", None)
+                        if callable(pause_fn):
+                            try:
+                                pause_fn()
+                            except Exception:
+                                pass
+                elif phase == "up":
+                    with self._hold_lock:
+                        if not self._hold_active:
+                            return
+                await live.hold_activity(phase)
+                if phase == "up":
+                    if self._wake_word_daemon:
+                        resume_fn = getattr(self._wake_word_daemon, "resume", None)
+                        if callable(resume_fn):
+                            try:
+                                resume_fn()
+                            except Exception:
+                                pass
+                    with self._hold_lock:
+                        self._hold_active = False
+                return
 
         if phase == "down":
             with self._hold_lock:
@@ -939,7 +1065,7 @@ class OverlayIntegration:
 
             def on_transcript(transcript: str) -> None:
                 try:
-                    cleaned = (transcript or "").strip()
+                    cleaned = self._filter_fallback_transcript(transcript)
                     if cleaned:
                         self.set_state("thinking")
                         self._ws_server.send_message("user", cleaned, source="voice")
@@ -996,14 +1122,18 @@ class OverlayIntegration:
 
     async def _handle_mic_toggle_inner(self, action: str) -> None:
         live = getattr(self, "_live_session", None)
-        if live is not None and live.connected and not live.private_mode:
-            # HUD click-to-talk maps onto Gemini Live activity signals.
-            if action == "mic_stop":
-                await live.hold_activity("up")
-            else:
-                await live.toggle_activity()
-            self.set_state("listening" if live.activity_active else "thinking")
-            return
+        if live is not None and not live.private_mode and self._live_enabled():
+            # HUD click-to-talk maps onto Gemini Live activity signals. A
+            # dropped socket reconnects transparently before any fallback.
+            if not live.connected and action != "mic_stop":
+                await self._ensure_live_for_voice()
+            if live.connected:
+                if action == "mic_stop":
+                    await live.hold_activity("up")
+                else:
+                    await live.toggle_activity()
+                self.set_state("listening" if live.activity_active else "thinking")
+                return
 
         if self._tts_engine and self._tts_engine.is_speaking():
             await self._handle_control("stop_speaking")
@@ -1067,7 +1197,7 @@ class OverlayIntegration:
 
         def on_transcript(transcript: str) -> None:
             try:
-                cleaned = (transcript or "").strip()
+                cleaned = self._filter_fallback_transcript(transcript)
                 if cleaned:
                     self.set_state("thinking")
                     self._ws_server.send_message("user", cleaned, source="voice")
@@ -1118,6 +1248,7 @@ class OverlayIntegration:
             text = await asyncio.to_thread(
                 self._transcribe_uploaded_audio, raw_bytes, audio_fmt
             )
+            text = self._filter_fallback_transcript(text)
             if text:
                 self._ws_server.send_message("user", text, source="voice")
                 return await self._process_text_input(text, input_type="voice")
@@ -1298,12 +1429,28 @@ class OverlayIntegration:
         if tool_name:
             self._ws_server.send_tool_event(tool_name, "running")
             sources = [{"kind": "tool", "name": tool_name, "status": "reading"}]
-            try:
-                from nexus_memory.knowledge_graph import get_knowledge_graph
 
-                kg = get_knowledge_graph()
-                if kg.entity_count() > 0:
-                    sources.append({"kind": "knowledge_graph", "name": f"KG ({kg.entity_count()} nodes)", "status": "active"})
+            def _knowledge_sources() -> List[Dict[str, str]]:
+                result: List[Dict[str, str]] = []
+                try:
+                    from nexus_memory.knowledge_graph import get_knowledge_graph
+
+                    graph = get_knowledge_graph()
+                    count = graph.entity_count()
+                    if count > 0:
+                        result.append(
+                            {
+                                "kind": "knowledge_graph",
+                                "name": f"KG ({count} nodes)",
+                                "status": "active",
+                            }
+                        )
+                except Exception:
+                    pass
+                return result
+
+            try:
+                sources.extend(await asyncio.to_thread(_knowledge_sources))
             except Exception:
                 pass
             self._ws_server.send_context_constellation(sources)
@@ -1318,11 +1465,17 @@ class OverlayIntegration:
             # Surface new pending approval cards or screen pointer highlights cleanly
             try:
                 if tool_name in ("approval_guard", "email_client"):
-                    from dataclasses import asdict
-                    from nexus_brain.approval_store import get_approval_store
+                    def _pending_approvals() -> List[Dict[str, Any]]:
+                        from dataclasses import asdict
+                        from nexus_brain.approval_store import get_approval_store
 
-                    for act in get_approval_store().list_pending():
-                        self._ws_server.send_approval_request(asdict(act))
+                        return [
+                            asdict(action)
+                            for action in get_approval_store().list_pending()
+                        ]
+
+                    for act in await asyncio.to_thread(_pending_approvals):
+                        self._ws_server.send_approval_request(act)
             except Exception:
                 pass
 

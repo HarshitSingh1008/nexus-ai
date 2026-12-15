@@ -4,7 +4,7 @@ NEXUS AI v4.0 — Native full-duplex Gemini Live audio/vision spine.
 This module owns:
   * a schema-clean `LiveConnectConfig` setup frame for gemini-4-live
   * raw 16 kHz microphone streaming and persistent 24 kHz PCM playback
-  * sub-50ms barge-in (queue flush + stream abort)
+  * sub-50ms barge-in by clearing a callback-driven PCM ring buffer
   * non-blocking local tool dispatch (asyncio tasks) and cancellation
   * LOCAL/private mode (immediate disconnect + no screen egress)
   * EYE screen vision (single fresh JPEG or 1 FPS watched JPEGs)
@@ -16,15 +16,20 @@ this class is only instantiated when `[live].enabled = true`.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import logging
 import os
 import queue
+import re
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+
+from websockets.exceptions import ConnectionClosed
 
 logger = logging.getLogger("nexus.live")
 
@@ -36,50 +41,57 @@ except ImportError:  # pragma: no cover - SDK is bundled, but keep imports soft
     types = None  # type: ignore[assignment]
 
 
-# Tools that must never stall the spoken turn. `google_search` is server-side
-# (built-in) but is grouped here so its response is scheduled WHEN_IDLE too.
+# Tools that must never stall the spoken turn.
 NON_BLOCKING_TOOLS = frozenset(
     {
         "open_application",
         "window_manager",
-        "device_control",
-        "system_monitor",
+        "screen_probe",
         "file_manager",
-        "clipboard_manager",
+        "web_tools",
+        "device_control",
         "knowledge_memory",
-        "screen_vision",
-        "browser_open_url",
-        "google_search",
+        "personal_ops",
+        "mcp_bridge",
     }
 )
 
 BLOCKING_TOOLS = frozenset(
     {
+        "desktop_automation",
         "run_system_command",
         "python_interpreter",
-        "desktop_automation",
-        "email_client",
-        "approval_guard",
     }
 )
 
-LOCAL_FUNCTION_TOOLS = tuple(sorted((NON_BLOCKING_TOOLS | BLOCKING_TOOLS) - {"google_search"}))
+LOCAL_FUNCTION_TOOLS = (
+    "open_application",
+    "window_manager",
+    "desktop_automation",
+    "screen_probe",
+    "file_manager",
+    "run_system_command",
+    "python_interpreter",
+    "web_tools",
+    "device_control",
+    "knowledge_memory",
+    "personal_ops",
+    "mcp_bridge",
+)
 
 TOOL_DESCRIPTIONS = {
     "open_application": "Open an installed application or URL in the default browser.",
     "window_manager": "List, focus, minimize, maximize, move, or close desktop windows.",
-    "device_control": "Control local device settings such as volume, brightness, or power state.",
-    "system_monitor": "Read CPU, memory, disk, process, and network status on this machine.",
-    "file_manager": "Create, list, read, copy, move, or rename local files and folders.",
-    "clipboard_manager": "Read or write the local clipboard.",
-    "knowledge_memory": "Store or recall durable user facts and knowledge-graph entries.",
-    "screen_vision": "Capture the current screen and describe what is visible.",
-    "browser_open_url": "Open an HTTP/HTTPS URL in the user's default browser.",
+    "desktop_automation": "Control the desktop with safe keyboard, mouse, and hotkey actions.",
+    "screen_probe": "Inspect UIA/OCR screen state, or send an explicit Live vision frame.",
+    "file_manager": "Read, write, search, list, patch, and manage local files.",
     "run_system_command": "Run a whitelisted system command with strict validation.",
     "python_interpreter": "Execute a short sandboxed Python snippet.",
-    "desktop_automation": "Click, type, scroll, or press keys on the local desktop.",
-    "email_client": "Compose or send an email through the configured local client.",
-    "approval_guard": "Request or resolve a human approval for a sensitive action.",
+    "web_tools": "Search, fetch, request, check weather, or use the browser.",
+    "device_control": "Control local device settings such as volume, brightness, or power state.",
+    "knowledge_memory": "Manage facts, USER.md, Knowledge Graph, vector recall, and clipboard.",
+    "personal_ops": "Manage reminders, briefs, focus guard, email/calendar, and approvals.",
+    "mcp_bridge": "Connect to MCP servers and call registered remote tools.",
 }
 
 VALID_STATES = frozenset({"idle", "listening", "thinking", "speaking", "error"})
@@ -96,6 +108,7 @@ class LiveSessionCallbacks:
     on_status: Optional[Callable[[Dict[str, Any]], None]] = None
     on_vision_status: Optional[Callable[[bool], None]] = None
     on_audio_output: Optional[Callable[[bytes], None]] = None
+    on_mic_frame: Optional[Callable[[bytes], None]] = None
     on_error: Optional[Callable[[str], None]] = None
 
 
@@ -110,6 +123,7 @@ class LiveRuntimeConfig:
     thinking_level: str = "MINIMAL"
     affective_dialog: bool = False
     vision_enabled: bool = False
+    google_search_grounding: bool = False
     api_key: Optional[str] = None
 
     @classmethod
@@ -146,30 +160,161 @@ class LiveRuntimeConfig:
             thinking_level=str(getattr(live, "thinking_level", "MINIMAL") or "MINIMAL").upper(),
             affective_dialog=bool(getattr(live, "affective_dialog", False)),
             vision_enabled=bool(getattr(live, "vision_enabled", False)),
+            google_search_grounding=bool(
+                getattr(live, "google_search_grounding", False)
+            ),
             api_key=key,
         )
 
 
-def build_tool_declarations() -> List[Any]:
-    """Return Gemini Live tool declarations (local functions + built-in search)."""
+_TOOL_SCHEMAS_LOADED = False
+
+
+def _ensure_tool_schemas_loaded() -> None:
+    """Load built-in tool schemas once (lazy; never blocks the Live loop)."""
+    global _TOOL_SCHEMAS_LOADED
+    if _TOOL_SCHEMAS_LOADED:
+        return
+    _TOOL_SCHEMAS_LOADED = True
+    try:
+        from nexus_tools.registry import get_tool_registry
+
+        registry = get_tool_registry()
+        if not registry.list_tools("builtin"):
+            registry.load_builtin_tools()
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("Live tool schema preload skipped: %s", exc)
+
+
+def _tool_properties(name: str) -> Dict[str, Any]:
+    """
+    Extract a clean typed `properties` map for one local tool from ToolRegistry.
+
+    LangChain `@tool` functions expose `.args` (pydantic-v1 style) or
+    `.args_schema`; plain functions are described from their signature. The
+    returned schema intentionally omits `additionalProperties` so Gemini Live
+    accepts the setup frame without schema warnings.
+    """
+    schema = _tool_json_schema(name)
+    properties = schema.get("properties")
+    return dict(properties) if isinstance(properties, dict) else {}
+
+
+def _tool_json_schema(name: str) -> Dict[str, Any]:
+    """Return a complete, typed object schema for a canonical or MCP tool."""
+    _ensure_tool_schemas_loaded()
+    try:
+        from nexus_tools.registry import get_tool_registry
+
+        registry = get_tool_registry()
+        schema = registry.get_tool_schema(name)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("Live tool schema lookup failed for %s: %s", name, exc)
+        schema = {}
+
+    if not isinstance(schema, dict) or not schema:
+        schema = {"type": "object", "properties": {}}
+    schema = dict(schema)
+    schema.setdefault("type", "object")
+    properties = dict(schema.get("properties") or {})
+    if name == "device_control":
+        properties["level"] = {"type": "integer", "default": 50}
+        properties["confirm"] = {"type": "boolean", "default": False}
+    schema["properties"] = properties
+    # Gemini Live rejects a root additionalProperties field; retain all other
+    # typed MCP schema details for remote tools.
+    schema.pop("additionalProperties", None)
+    if not schema["properties"] and name in LOCAL_FUNCTION_TOOLS:
+        logger.warning("Live tool '%s' has no typed properties in ToolRegistry", name)
+    return schema
+
+
+def build_system_instruction() -> str:
+    """Build the Live persona block with local time and compact persistent memory."""
+    try:
+        from nexus_brain.persona import build_voice_persona_prompt
+
+        persona = build_voice_persona_prompt("chat")
+    except Exception:  # pragma: no cover - defensive
+        persona = (
+            "You are NEXUS, a warm, witty Windows desktop companion. "
+            "Speak naturally and keep replies concise."
+        )
+
+    try:
+        now = datetime.now().astimezone()
+        when = now.strftime("%A, %B %d, %Y %I:%M %p %Z").strip()
+    except Exception:  # pragma: no cover - defensive
+        when = time.strftime("%A, %B %d, %Y %I:%M %p")
+
+    memory_lines: List[str] = []
+    try:
+        from nexus_memory.user_profile import get_user_profile
+
+        facts = get_user_profile().recall(limit=8)
+        if facts:
+            memory_lines.append("Persistent user facts: " + "; ".join(facts[:8]))
+    except Exception:
+        pass
+    try:
+        from nexus_memory.knowledge_graph import get_knowledge_graph
+
+        snap = get_knowledge_graph().snapshot(limit=8)
+        names = [str(e.get("name") or "").strip() for e in snap.get("entities", [])]
+        names = [n for n in names if n][:8]
+        if names:
+            memory_lines.append("Known people/topics: " + ", ".join(names))
+    except Exception:
+        pass
+
+    parts = [persona, f"CURRENT LOCAL DATE/TIME/TIMEZONE: {when}"]
+    if memory_lines:
+        parts.append(
+            "COMPACT PERSISTENT MEMORY (use only when relevant):\n" + "\n".join(memory_lines)
+        )
+    return "\n\n".join(parts)
+
+
+def build_tool_declarations(spec: Any = None) -> List[Any]:
+    """Return the canonical Live tool surface and registered MCP tools."""
     if types is None:  # pragma: no cover
         return []
-    declarations = [
-        types.FunctionDeclaration(
-            name=name,
-            description=TOOL_DESCRIPTIONS.get(name, name.replace("_", " ").capitalize()),
-            parameters_json_schema={
-                "type": "object",
-                "properties": {},
-                "additionalProperties": True,
-            },
-        )
-        for name in LOCAL_FUNCTION_TOOLS
-    ]
-    return [
-        types.Tool(function_declarations=declarations),
-        {"google_search": {}},
-    ]
+    _ensure_tool_schemas_loaded()
+    try:
+        from nexus_tools.registry import get_tool_registry
+
+        registry = get_tool_registry()
+        registered_names = registry.list_llm_tool_names()
+        dynamic_names = [
+            name for name in registered_names if name not in LOCAL_FUNCTION_TOOLS
+        ]
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("Live tool registry unavailable: %s", exc)
+        registry = None
+        dynamic_names = []
+
+    declarations = []
+    for name in (*LOCAL_FUNCTION_TOOLS, *dynamic_names):
+        parameters = _tool_json_schema(name)
+        if not parameters.get("properties"):
+            logger.warning("Skipping Live tool declaration without a typed schema: %s", name)
+            continue
+        description = TOOL_DESCRIPTIONS.get(name)
+        if not description and registry is not None:
+            metadata = registry.get_metadata(name)
+            description = metadata.description if metadata else None
+        kwargs: Dict[str, Any] = {
+            "name": name,
+            "description": description or name.replace("_", " ").capitalize(),
+            "parameters_json_schema": parameters,
+        }
+        if name in NON_BLOCKING_TOOLS or name in dynamic_names:
+            kwargs["behavior"] = types.Behavior.NON_BLOCKING
+        declarations.append(types.FunctionDeclaration(**kwargs))
+    tools: List[Any] = [types.Tool(function_declarations=declarations)]
+    if getattr(spec, "google_search_grounding", False) is True:
+        tools.append({"google_search": {}})
+    return tools
 
 
 def build_live_connect_config(
@@ -200,7 +345,13 @@ def build_live_connect_config(
             sliding_window=types.SlidingWindow(target_tokens=8192)
         ),
         "session_resumption": types.SessionResumptionConfig(handle=resumption_handle),
-        "tools": build_tool_declarations(),
+        "tools": build_tool_declarations(spec),
+        # Explicit activity signals only: Right Alt / HUD click-to-talk own the
+        # turn boundaries, so server-side VAD must not pre-empt them (1007).
+        "realtime_input_config": types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(disabled=True)
+        ),
+        "system_instruction": build_system_instruction(),
     }
 
     level = (spec.thinking_level or "MINIMAL").upper()
@@ -224,7 +375,9 @@ class GeminiLiveSession:
         audio_capture: Optional[Any] = None,
         output_stream: Optional[Any] = None,
     ) -> None:
-        self.config = config or LiveRuntimeConfig()
+        # Default must resolve from nexus.toml + ~/.nexus_ai/.env so a bare
+        # GeminiLiveSession() picks up GEMINI_API_KEY automatically.
+        self.config = config or LiveRuntimeConfig.from_spec()
         self.callbacks = callbacks or LiveSessionCallbacks()
 
         self._client_factory = client_factory
@@ -233,10 +386,14 @@ class GeminiLiveSession:
         self._connect_cm: Optional[Any] = None
         self._active_model: str = self.config.model
         self._resumption_handle: Optional[str] = None
+        self._quota_cooldown_until = 0.0
+        self._connect_lock = asyncio.Lock()
+        self._setup_ready = asyncio.Event()
 
         self._running = False
         self._private_mode = False
         self._activity_active = False
+        self._activity_generation = 0
         self._receive_task: Optional[asyncio.Task] = None
         self._audio_task: Optional[asyncio.Task] = None
         self._vision_task: Optional[asyncio.Task] = None
@@ -244,14 +401,17 @@ class GeminiLiveSession:
 
         self._audio_capture = audio_capture
         self._capture_owner = False
+        self._mic_frame_queue: Optional[asyncio.Queue] = None
 
-        # Persistent 24 kHz int16 playback path.
-        self._playback_queue: "queue.Queue[Tuple[int, bytes]]" = queue.Queue(maxsize=256)
+        # Callback-driven PCM output; Live audio arrives as mono 24 kHz int16.
+        self._pcm_buf = bytearray()
+        self._buf_lock = threading.Lock()
         self._playback_generation = 0
-        self._queue_lock = threading.Lock()
-        self._writing = False
-        self._playback_thread: Optional[threading.Thread] = None
-        self._playback_running = False
+        self._priming = True
+        self._turn_audio_done = False
+        self._callback_active_audio = False
+        self._output_sample_rate = 24000
+        self._prebuffer_bytes = int(24000 * 0.08) * 2
         self._output_stream = output_stream
         self._owns_output_stream = output_stream is None
         self._last_barge_ms = 0.0
@@ -297,7 +457,10 @@ class GeminiLiveSession:
         self._emit("on_status", self._status())
 
     def _emit_error(self, message: str) -> None:
-        logger.warning("Gemini Live: %s", message)
+        if message.startswith("Gemini Live"):
+            logger.warning("%s", message)
+        else:
+            logger.warning("Gemini Live: %s", message)
         self._emit("on_error", message)
 
     # ── Lifecycle ──────────────────────────────────────────────────────────────
@@ -314,12 +477,23 @@ class GeminiLiveSession:
     def activity_active(self) -> bool:
         return self._activity_active
 
+    @property
+    def quota_cooldown_active(self) -> bool:
+        return time.monotonic() < self._quota_cooldown_until
+
     async def start(self) -> bool:
         """Connect the Live session and start audio I/O. No-op in private mode."""
+        async with self._connect_lock:
+            return await self._start_locked()
+
+    async def _start_locked(self) -> bool:
         if self._private_mode or not self.config.enabled:
             self._emit_status()
             return False
-        if self._session is not None:
+        if self.quota_cooldown_active:
+            self._emit_status()
+            return False
+        if self._session is not None and self._running:
             self._emit_status()
             return True
         if not self.config.api_key:
@@ -327,22 +501,55 @@ class GeminiLiveSession:
             self._emit_status()
             return False
 
+        old_tasks = [
+            task
+            for task in (self._receive_task, self._audio_task)
+            if task is not None and task is not asyncio.current_task() and not task.done()
+        ]
+        for task in old_tasks:
+            task.cancel()
+        if old_tasks:
+            await asyncio.gather(*old_tasks, return_exceptions=True)
+        self._receive_task = None
+        self._audio_task = None
+        await self._close_session()
+        self._setup_ready.clear()
+
         try:
             self._client = self._create_client()
             self._session, self._connect_cm = await self._connect_with_fallback()
         except Exception as exc:
-            self._emit_error(f"Live connect failed: {exc}")
+            error_text = str(exc)
+            if self._is_invalid_resumption_error(exc):
+                self._resumption_handle = None
+            if "1011" in error_text or "quota" in error_text.lower():
+                self._quota_cooldown_until = time.monotonic() + 60.0
+                self._emit_error(
+                    "Gemini Live quota exceeded — using local/Groq fallback"
+                )
+            else:
+                self._emit_error(f"Live connect failed: {exc}")
             self._emit_status()
             return False
 
         self._running = True
-        self._start_playback_thread()
         self._ensure_output_stream()
         self._receive_task = asyncio.create_task(self._receive_loop(), name="nexus-live-receive")
         self._audio_task = asyncio.create_task(self._audio_pump_loop(), name="nexus-live-audio")
         self._emit_status()
         logger.info("Gemini Live connected (%s, voice=%s)", self._active_model, self.config.voice)
         return True
+
+    @staticmethod
+    def _is_invalid_resumption_error(error: BaseException) -> bool:
+        codes = (
+            getattr(error, "code", None),
+            getattr(getattr(error, "rcvd", None), "code", None),
+            getattr(getattr(error, "sent", None), "code", None),
+        )
+        return any(code in (1007, 1008, "1007", "1008") for code in codes) or bool(
+            re.search(r"\b100[78]\b", str(error))
+        )
 
     def _create_client(self) -> Any:
         if self._client_factory is not None:
@@ -365,6 +572,8 @@ class GeminiLiveSession:
 
         last_error: Optional[Exception] = None
         for model in candidates:
+            if model != candidates[0]:
+                self._resumption_handle = None
             config = build_live_connect_config(
                 self.config, resumption_handle=self._resumption_handle
             )
@@ -375,28 +584,54 @@ class GeminiLiveSession:
                 return session, cm
             except Exception as exc:
                 last_error = exc
+                if self._is_invalid_resumption_error(exc):
+                    self._resumption_handle = None
                 logger.warning("Gemini Live model %s rejected: %s", model, exc)
                 continue
         raise last_error or RuntimeError("No Gemini Live model available")
 
     async def stop(self) -> None:
         """Disconnect and release audio resources immediately."""
+        async with self._connect_lock:
+            await self._stop_locked()
+
+    async def _stop_locked(self) -> None:
         self._running = False
+        self._activity_active = False
+        self._setup_ready.clear()
         self.flush_playback()
 
-        for task in (self._audio_task, self._receive_task, self._vision_task):
-            if task and not task.done():
-                task.cancel()
+        tasks = []
+        current = asyncio.current_task()
+        for task in (
+            self._audio_task,
+            self._receive_task,
+            self._vision_task,
+            *tuple(self._memory_tasks),
+        ):
+            if task is not None and task is not current and not task.done():
+                tasks.append(task)
         for task in list(self._tool_tasks.values()):
-            if not task.done():
-                task.cancel()
+            if task is not current and not task.done():
+                tasks.append(task)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
         self._tool_tasks.clear()
         self._vision_watch = False
 
         self._receive_task = None
         self._audio_task = None
         self._vision_task = None
+        await self._close_session()
+        self._stop_output_stream()
+        self._emit("on_vision_status", False)
+        self._emit_status()
 
+    async def _close_session(self) -> None:
+        """Close the current Live session and its context manager exactly once."""
         cm, self._connect_cm = self._connect_cm, None
         session, self._session = self._session, None
         if session is not None:
@@ -410,32 +645,69 @@ class GeminiLiveSession:
             except Exception:
                 pass
 
-        self._stop_playback_thread()
-        self._emit("on_vision_status", False)
-        self._emit_status()
-
     async def close(self) -> None:
         await self.stop()
 
     # ── Inbound Gemini Live stream ─────────────────────────────────────────────
 
     async def _receive_loop(self) -> None:
-        session = self._session
-        if session is None:
-            return
-        try:
-            async for message in session.receive():
-                if not self._running:
-                    break
-                await self._handle_message(message)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._emit_error(f"Live receive loop stopped: {exc}")
+        """
+        Keep consuming messages across every turn.
+
+        `turn_complete` only ends *one* model turn — it must never end the
+        receive task. A `go_away` frame or a dropped WebSocket closes the dead
+        session and clears `self._session`; the next voice turn transparently
+        reconnects with `self._resumption_handle`.
+        """
+        while self._running and self._session is not None:
+            session = self._session
+            received = 0
+            try:
+                async for message in session.receive():
+                    if not self._running or self._session is not session:
+                        break
+                    if getattr(message, "go_away", None):
+                        logger.info("Gemini Live go_away received; preparing reconnect")
+                        await self._handle_disconnect()
+                        break
+                    received += 1
+                    await self._handle_message(message)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not self._running or self._session is not session:
+                    return
+                self._emit_error(f"Live stream dropped, reconnect pending: {exc}")
+                await self._handle_disconnect(exc)
+            else:
+                # Iterator exhausted (WebSocket closed cleanly): mark offline.
+                if self._running and self._session is session:
+                    await self._handle_disconnect()
+            if received == 0:
+                await asyncio.sleep(0.05)
+
+    async def _handle_disconnect(self, reason: Optional[BaseException] = None) -> None:
+        """Close a dead Live session and mark it disconnected for auto-reconnect."""
+        async with self._connect_lock:
+            if reason is not None and self._is_invalid_resumption_error(reason):
+                self._resumption_handle = None
+            self._activity_active = False
+            self._setup_ready.clear()
+            self._output_turn_started = False
+            self.flush_playback()
+            await self._close_session()
+            if reason is not None:
+                logger.debug("Gemini Live session released: %s", reason)
+            # Deliberately keep `_running = True`: the next activity_start calls
+            # start() again, reusing `self._resumption_handle` for continuity.
+            self._emit_status()
 
     async def _handle_message(self, message: Any) -> None:
         if message is None:
             return
+        if getattr(message, "setup_complete", None):
+            self._setup_ready.set()
+            self._set_state("idle")
 
         cancellation = getattr(message, "tool_call_cancellation", None)
         if cancellation:
@@ -455,6 +727,7 @@ class GeminiLiveSession:
         content = getattr(message, "server_content", None)
         if not content:
             if getattr(message, "setup_complete", None):
+                self._setup_ready.set()
                 self._set_state("idle")
             return
 
@@ -463,7 +736,7 @@ class GeminiLiveSession:
             self._set_state("idle")
             return
 
-        self._handle_transcriptions(content)
+        has_output_transcription = self._handle_transcriptions(content)
 
         model_turn = getattr(content, "model_turn", None)
         for part in list(getattr(model_turn, "parts", None) or []):
@@ -472,37 +745,42 @@ class GeminiLiveSession:
             if data:
                 self.enqueue_audio(bytes(data))
             text = getattr(part, "text", None)
-            if text:
+            if text and not has_output_transcription:
                 self._assistant_text += text
 
         if getattr(content, "turn_complete", False):
             self._output_turn_started = False
-            self._set_state("idle")
+            self._mark_output_turn_complete()
             self._schedule_memory_extraction()
 
-    def _handle_transcriptions(self, content: Any) -> None:
+    def _handle_transcriptions(self, content: Any) -> bool:
         input_tx = getattr(content, "input_transcription", None)
         interim_tx = getattr(content, "interim_input_transcription", None)
         tx = input_tx or interim_tx
-        text = str(getattr(tx, "text", "") or "").strip()
+        text = str(getattr(tx, "text", "") or "")
         if text and text != self._last_input_transcript:
             self._last_input_transcript = text
-            self._user_text = text
+            if input_tx is not None:
+                self._user_text += text
             self._emit("on_user_transcript", text)
 
         output_tx = getattr(content, "output_transcription", None)
-        text = str(getattr(output_tx, "text", "") or "").strip()
+        text = str(getattr(output_tx, "text", "") or "")
+        has_output_transcription = bool(text)
         if text:
             reset = not self._output_turn_started
             self._output_turn_started = True
             self._assistant_text += text
             self._emit("on_subtitle_delta", text, reset)
             self._set_state("speaking")
+        return has_output_transcription
 
     def _schedule_memory_extraction(self) -> None:
         user = self._user_text.strip()
         assistant = self._assistant_text.strip()
+        self._user_text = ""
         self._assistant_text = ""
+        self._last_input_transcript = ""
         if not user and not assistant:
             return
         try:
@@ -548,9 +826,35 @@ class GeminiLiveSession:
         started = time.perf_counter()
         status = "success"
         try:
-            from nexus_tools.registry import get_tool_registry
+            if name == "screen_vision" or (
+                name == "screen_probe"
+                and str(args.get("action") or "").strip().lower()
+                in ("live_vision", "vision")
+            ):
+                ok = await self._send_one_screen_frame()
+                result: Any = {
+                    "success": ok,
+                    "result": (
+                        "Screenshot captured and sent to live vision stream."
+                        if ok
+                        else "Screen capture blocked or unavailable."
+                    ),
+                }
+            elif name == "browser_open_url":
+                from urllib.parse import urlsplit
+                import webbrowser
 
-            result: Any = await get_tool_registry().execute(name, args)
+                url = str(args.get("url") or "").strip()
+                parsed = urlsplit(url)
+                if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+                    result = {"success": False, "error": "Only valid HTTP/HTTPS URLs can be opened."}
+                else:
+                    await asyncio.to_thread(webbrowser.open, url)
+                    result = {"success": True, "result": f"Opened {url}"}
+            else:
+                from nexus_tools.registry import get_tool_registry
+
+                result = await get_tool_registry().execute(name, args)
             if isinstance(result, str):
                 try:
                     import json
@@ -615,6 +919,25 @@ class GeminiLiveSession:
             logger.debug("Live audio capture unavailable: %s", exc)
         return self._audio_capture
 
+    def _push_mic_frame(self, frame: bytes) -> None:
+        """Feed the HUD radial bars; never let a visualization failure kill audio."""
+        if not frame:
+            return
+        data = bytes(frame)
+        callback = getattr(self.callbacks, "on_mic_frame", None)
+        if callback is not None:
+            try:
+                callback(data)
+                return
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.debug("Live mic-frame callback failed: %s", exc)
+        try:
+            from nexus_overlay.audio_tap import get_audio_tap_manager
+
+            get_audio_tap_manager().push_mic_frame(data)
+        except Exception:  # pragma: no cover - defensive
+            pass
+
     async def _audio_pump_loop(self) -> None:
         capture = self._get_audio_capture()
         if capture is None:
@@ -628,16 +951,46 @@ class GeminiLiveSession:
             self._emit_error("Microphone unavailable for Gemini Live")
             return
 
-        while self._running and self._session is not None and not self._private_mode:
-            try:
-                frame = await asyncio.to_thread(capture.get_frame, 0.10)
-            except Exception as exc:
-                logger.debug("Live mic frame error: %s", exc)
-                await asyncio.sleep(0.05)
-                continue
-            if frame and types is not None:
+        loop = asyncio.get_running_loop()
+        frame_queue: asyncio.Queue = asyncio.Queue(maxsize=32)
+        self._mic_frame_queue = frame_queue
+        subscribe = getattr(capture, "subscribe_live_frames", None)
+        unsubscribe = getattr(capture, "unsubscribe_live_frames", None)
+        subscribed = callable(subscribe)
+        if subscribed:
+            subscribe(loop, frame_queue)
+        try:
+            while self._running and not self._private_mode:
+                if not self._activity_active:
+                    await asyncio.sleep(0.01)
+                    continue
+                await self._wait_setup_ready()
+                generation = self._activity_generation
                 try:
-                    await self._session.send_realtime_input(
+                    if subscribed:
+                        frame = await asyncio.wait_for(frame_queue.get(), timeout=0.1)
+                    else:
+                        # Compatibility for injected capture fakes and older
+                        # capture providers; production uses the callback queue.
+                        frame = await asyncio.to_thread(capture.get_frame, 0.10)
+                except asyncio.TimeoutError:
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Live mic frame error; retrying: %s", exc)
+                    await asyncio.sleep(0.05)
+                    continue
+                if not frame:
+                    continue
+                session = self._session
+                if generation != self._activity_generation or not self._activity_active:
+                    continue
+                self._push_mic_frame(bytes(frame))
+                if session is None or types is None:
+                    continue
+                try:
+                    await session.send_realtime_input(
                         audio=types.Blob(
                             data=bytes(frame), mime_type="audio/pcm;rate=16000"
                         )
@@ -645,10 +998,38 @@ class GeminiLiveSession:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.debug("Live audio send failed: %s", exc)
-                    break
-            else:
-                await asyncio.sleep(0.01)
+                    error_text = str(exc).lower()
+                    fatal_closed = (
+                        isinstance(exc, ConnectionClosed)
+                        or bool(getattr(session, "closed", False))
+                        or (
+                            any(
+                                word in error_text
+                                for word in ("websocket", "session", "connection")
+                            )
+                            and "closed" in error_text
+                        )
+                    )
+                    if fatal_closed:
+                        if self._session is session:
+                            await self._handle_disconnect(exc)
+                        break
+                    logger.warning("Transient Live audio send failed; retrying: %s", exc)
+                    await asyncio.sleep(0.05)
+        finally:
+            if subscribed and callable(unsubscribe):
+                unsubscribe(frame_queue)
+            if self._mic_frame_queue is frame_queue:
+                self._mic_frame_queue = None
+
+    async def _wait_setup_ready(self) -> None:
+        if self._setup_ready.is_set():
+            return
+        try:
+            await asyncio.wait_for(self._setup_ready.wait(), timeout=2.0)
+        except asyncio.TimeoutError:
+            logger.warning("Gemini Live setup_complete timed out; enabling input after 2s")
+            self._setup_ready.set()
 
     async def hold_activity(self, phase: str) -> None:
         """Hold-to-talk: activity_start on key down, activity_end on key up."""
@@ -658,24 +1039,31 @@ class GeminiLiveSession:
         if phase == "down":
             if self._activity_active:
                 return
+            await self._wait_setup_ready()
+            if self._session is not session:
+                return
             self.flush_playback()  # barge-in on Right Alt press
+            self._activity_generation += 1
+            self._drain_mic_frames()
             try:
                 await session.send_realtime_input(activity_start=types.ActivityStart())
             except Exception as exc:
                 logger.debug("Live activity_start failed: %s", exc)
                 return
+            self._drain_mic_frames()
             self._activity_active = True
             self._set_state("listening")
         elif phase == "up":
             if not self._activity_active:
                 return
+            self._activity_active = False
+            self._activity_generation += 1
             try:
-                await session.send_realtime_input(
-                    activity_end=types.ActivityEnd(), audio_stream_end=True
-                )
+                # Automatic VAD is disabled — sending audio_stream_end here
+                # closes the input stream and breaks subsequent turns.
+                await session.send_realtime_input(activity_end=types.ActivityEnd())
             except Exception as exc:
                 logger.debug("Live activity_end failed: %s", exc)
-            self._activity_active = False
             self._set_state("thinking")
         self._emit_status()
 
@@ -688,53 +1076,82 @@ class GeminiLiveSession:
 
     # ── Playback / barge-in ────────────────────────────────────────────────────
 
-    def _start_playback_thread(self) -> None:
-        if self._playback_thread and self._playback_thread.is_alive():
-            return
-        self._playback_running = True
-        self._playback_thread = threading.Thread(
-            target=self._playback_worker,
-            daemon=True,
-            name="nexus-live-playback",
-        )
-        self._playback_thread.start()
-
-    def _stop_playback_thread(self) -> None:
-        self._playback_running = False
-        thread = self._playback_thread
-        if thread and thread.is_alive():
-            try:
-                thread.join(timeout=0.5)
-            except RuntimeError:  # pragma: no cover - current thread
-                pass
-        self._playback_thread = None
+    def _stop_output_stream(self) -> None:
         stream = self._output_stream
         if stream is not None and self._owns_output_stream:
             try:
                 stream.stop()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Live output stream stop failed: %s", exc)
             try:
                 stream.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Live output stream close failed: %s", exc)
             self._output_stream = None
 
     def _ensure_output_stream(self) -> None:
         if self._output_stream is not None or not self._owns_output_stream:
             return
         try:
-            import numpy as np  # noqa: F401  (required by RawOutputStream.write)
             import sounddevice as sd
 
-            self._output_stream = sd.RawOutputStream(
-                samplerate=24000,
-                channels=1,
-                dtype="int16",
-            )
-            self._output_stream.start()
+            candidate_rates = []
+            for sample_rate in (24000, 48000):
+                try:
+                    sd.check_output_settings(
+                        samplerate=sample_rate, channels=1, dtype="int16"
+                    )
+                    candidate_rates.append(sample_rate)
+                except Exception as exc:
+                    logger.info(
+                        "Live output does not support %s Hz: %s", sample_rate, exc
+                    )
+
+            try:
+                output_device = sd.query_devices(kind="output")
+                default_rate = int(float(output_device.get("default_samplerate") or 0))
+                if default_rate and default_rate not in candidate_rates:
+                    sd.check_output_settings(
+                        samplerate=default_rate, channels=1, dtype="int16"
+                    )
+                    candidate_rates.append(default_rate)
+            except Exception as exc:
+                logger.info("Live output default-rate probe failed: %s", exc)
+
+            for sample_rate in candidate_rates:
+                stream = None
+                try:
+                    stream = sd.RawOutputStream(
+                        samplerate=sample_rate,
+                        channels=1,
+                        dtype="int16",
+                        blocksize=max(1, int(round(sample_rate * 0.04))),
+                        latency=0.1,
+                        callback=self._audio_output_callback,
+                    )
+                    stream.start()
+                    self._output_stream = stream
+                    self._output_sample_rate = sample_rate
+                    self._prebuffer_bytes = int(sample_rate * 0.08) * 2
+                    logger.info(
+                        "Live PCM output started at %s Hz", sample_rate
+                    )
+                    return
+                except Exception as exc:
+                    logger.warning(
+                        "Live output stream failed at %s Hz: %s", sample_rate, exc
+                    )
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception as close_exc:
+                            logger.warning(
+                                "Failed Live output stream close after open error: %s",
+                                close_exc,
+                            )
+            logger.warning("No supported Live PCM output sample rate was found")
         except Exception as exc:
-            logger.debug("Live 24 kHz output stream unavailable: %s", exc)
+            logger.warning("Live PCM output unavailable: %s", exc)
 
     def enqueue_audio(self, pcm: bytes) -> None:
         if not pcm:
@@ -742,69 +1159,159 @@ class GeminiLiveSession:
         data = bytes(pcm)
         if len(data) % 2:
             data = data[:-1]
-        with self._queue_lock:
+        if not data:
+            return
+        with self._buf_lock:
             generation = self._playback_generation
-        self._emit("on_audio_output", data)
-        try:
-            self._playback_queue.put_nowait((generation, data))
-        except queue.Full:
-            # Drop oldest PCM chunk rather than blocking the receive loop.
+            output_rate = self._output_sample_rate
+        if output_rate != 24000:
             try:
-                self._playback_queue.get_nowait()
-            except queue.Empty:
-                pass
-            self._playback_queue.put_nowait((generation, data))
+                import numpy as np
+
+                samples = np.frombuffer(data, dtype=np.int16)
+                if output_rate == 48000:
+                    resampled = np.empty(samples.size * 2, dtype=np.int16)
+                    resampled[::2] = samples
+                    if samples.size > 1:
+                        mids = (
+                            samples[:-1].astype(np.int32)
+                            + samples[1:].astype(np.int32)
+                        ) / 2.0
+                        resampled[1:-1:2] = np.rint(mids).astype(np.int16)
+                    resampled[-1] = samples[-1]
+                else:
+                    output_count = max(
+                        1, int(round(samples.size * output_rate / 24000))
+                    )
+                    source_positions = np.arange(samples.size, dtype=np.float64)
+                    target_positions = (
+                        np.arange(output_count, dtype=np.float64) * 24000 / output_rate
+                    )
+                    resampled = np.interp(
+                        target_positions, source_positions, samples
+                    ).astype(np.int16)
+                data = resampled.tobytes()
+            except Exception as exc:
+                logger.warning("Live PCM resampling failed: %s", exc)
+                return
+        with self._buf_lock:
+            if generation != self._playback_generation:
+                return
+            if self._turn_audio_done:
+                self._priming = True
+                self._turn_audio_done = False
+            self._pcm_buf.extend(data)
 
     def flush_playback(self) -> float:
-        """Flush queued speech and abort the device stream in <50ms."""
+        """Clear pending PCM under the buffer lock without touching the device stream."""
         started = time.perf_counter()
-        with self._queue_lock:
+        with self._buf_lock:
             self._playback_generation += 1
-        while True:
-            try:
-                self._playback_queue.get_nowait()
-            except queue.Empty:
-                break
-        stream = self._output_stream
-        if stream is not None:
-            try:
-                stream.abort()
-            except Exception:
-                pass
-            try:
-                stream.start()
-            except Exception:
-                pass
+            self._pcm_buf.clear()
+            self._priming = True
+            self._turn_audio_done = False
+            self._callback_active_audio = False
         self._last_barge_ms = (time.perf_counter() - started) * 1000.0
         return self._last_barge_ms
 
     def is_playing(self) -> bool:
-        return self._writing or not self._playback_queue.empty()
+        with self._buf_lock:
+            return bool(self._pcm_buf) or self._callback_active_audio
 
-    def _playback_worker(self) -> None:
-        while self._playback_running:
+    def _audio_output_callback(
+        self, outdata: Any, frames: int, time_info: Any, status: Any
+    ) -> None:
+        """Drain buffered PCM into sounddevice without blocking the audio callback."""
+        if status:
+            logger.warning("Live output callback status: %s", status)
+        needed = max(0, int(frames)) * 2
+        played = b""
+        try:
+            with self._buf_lock:
+                if self._priming and (
+                    len(self._pcm_buf) >= self._prebuffer_bytes
+                    or self._turn_audio_done
+                ):
+                    self._priming = False
+                if self._priming:
+                    output = b"\x00" * needed
+                    self._callback_active_audio = False
+                else:
+                    take = min(needed, len(self._pcm_buf))
+                    played = bytes(self._pcm_buf[:take])
+                    output = played + b"\x00" * (needed - take)
+                    del self._pcm_buf[:take]
+                    self._callback_active_audio = take > 0
+                outdata[:needed] = output
+                finished = (
+                    self._turn_audio_done
+                    and not self._pcm_buf
+                    and not self._callback_active_audio
+                )
+            if played:
+                self._emit_played_audio(played)
+            if finished:
+                self._set_state("idle")
+                self._emit_status()
+        except Exception as exc:
+            logger.warning("Live output callback failed: %s", exc, exc_info=True)
             try:
-                generation, pcm = self._playback_queue.get(timeout=0.05)
-            except queue.Empty:
-                continue
-            with self._queue_lock:
-                current = self._playback_generation
-            if generation != current:
-                continue
-            stream = self._output_stream
-            if stream is None:
-                continue
-            try:
-                import numpy as np
+                outdata[:] = b"\x00" * len(outdata)
+            except Exception as silence_exc:
+                logger.warning(
+                    "Live output callback could not zero-fill: %s", silence_exc
+                )
+            with self._buf_lock:
+                self._callback_active_audio = False
+                finished = self._turn_audio_done and not self._pcm_buf
+            if finished:
+                self._set_state("idle")
+                self._emit_status()
 
-                samples = np.frombuffer(pcm, dtype=np.int16)
-                if samples.size:
-                    self._writing = True
-                    stream.write(samples)
-            except Exception as exc:
-                logger.debug("Live playback write failed: %s", exc)
-            finally:
-                self._writing = False
+    def _emit_played_audio(self, pcm: bytes) -> None:
+        """Forward audio to the FFT tap at the rate it is actually played."""
+        try:
+            import numpy as np
+
+            samples = np.frombuffer(pcm, dtype=np.int16)
+            if samples.size == 0:
+                return
+            output_count = max(
+                1, int(round(samples.size * 16000 / self._output_sample_rate))
+            )
+            positions = (
+                np.arange(output_count, dtype=np.float64)
+                * self._output_sample_rate
+                / 16000
+            )
+            resampled = np.interp(
+                positions,
+                np.arange(samples.size, dtype=np.float64),
+                samples.astype(np.float64),
+            ).astype(np.int16)
+            self._emit("on_audio_output", resampled.tobytes())
+        except Exception as exc:
+            logger.warning("Live playback audio tap failed: %s", exc)
+
+    def _mark_output_turn_complete(self) -> None:
+        with self._buf_lock:
+            self._turn_audio_done = True
+            finished = not self._pcm_buf and not self._callback_active_audio
+        if finished:
+            self._set_state("idle")
+            self._emit_status()
+
+    def _drain_mic_frames(self) -> None:
+        capture = self._get_audio_capture()
+        frame_queue = getattr(capture, "_frame_queue", None)
+        for target in (frame_queue, self._mic_frame_queue):
+            if target is None:
+                continue
+            while True:
+                try:
+                    target.get_nowait()
+                except (queue.Empty, asyncio.QueueEmpty):
+                    break
 
     # ── Private mode + screen vision ───────────────────────────────────────────
 
@@ -841,18 +1348,15 @@ class GeminiLiveSession:
         return await self._send_one_screen_frame()
 
     async def _send_one_screen_frame(self) -> bool:
-        if (
-            self._private_mode
-            or not self.config.vision_enabled
-            or self._session is None
-            or types is None
-        ):
+        # An EYE click is explicit opt-in; [live].vision_enabled only governs
+        # automatic vision on boot, never a deliberate user action.
+        if self._private_mode or self._session is None or types is None:
             self._emit("on_vision_status", False)
             return False
         try:
             jpeg = await asyncio.to_thread(self._capture_screen_jpeg)
             await self._session.send_realtime_input(
-                media=types.Blob(data=jpeg, mime_type="image/jpeg")
+                video=types.Blob(data=jpeg, mime_type="image/jpeg")
             )
             self._emit("on_vision_status", self._vision_watch)
             return True
@@ -861,7 +1365,9 @@ class GeminiLiveSession:
             return False
 
     async def set_vision_watch(self, enabled: bool) -> bool:
-        enabled = bool(enabled) and not self._private_mode and self.config.vision_enabled
+        enabled = (
+            bool(enabled) and not self._private_mode and self._session is not None
+        )
         self._vision_watch = enabled
         if not enabled:
             if self._vision_task and not self._vision_task.done():

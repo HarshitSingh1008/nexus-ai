@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "local-python-tools": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "example-mcp-server"
+      ],
+      "env": {}
+    },
+    "remote-tools": {
+      "type": "http",
+      "url": "http://127.0.0.1:8000/mcp"
+    }
+  }
+}

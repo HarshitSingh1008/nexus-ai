@@ -1,7 +1,7 @@
 """
 NEXUS AI — Dynamic Top-K Tool Retriever (Hybrid BM25 + Semantic RRF).
 
-Prevents injecting all 40+ tool schemas into every LLM call. Uses
+Prevents injecting every registered tool schema into each LLM call. Uses
 `nexus_memory.bm25_index.BM25Index` + `hybrid_merge` RRF + `TokenCounter`
 budgets to select only the top-K most relevant specialized tools plus a
 small core always-on set.
@@ -26,15 +26,15 @@ logger = logging.getLogger("nexus.tool_retriever")
 
 # Minimal always-on core tools included alongside query-retrieved Top-K tools
 DEFAULT_CORE_TOOLS: Tuple[str, ...] = (
-    "think",
     "file_manager",
     "run_system_command",
+    "open_application",
 )
 
-# Domain synonym hints improving small-query recall across all 41+ built-in tools
+# Domain synonym hints improving small-query recall across canonical tools.
 _TOOL_SYNONYMS: Dict[str, str] = {
-    "run_system_command": "shell powershell cmd bash terminal execute command disk network script ipconfig",
-    "file_manager": "file folder directory read write copy move delete list rename path disk save",
+    "run_system_command": "shell powershell cmd bash terminal execute command disk network script ipconfig git status commit branch process pid kill task",
+    "file_manager": "file folder directory read write copy move delete list rename path disk save patch apply_patch diff unified",
     "web_search": "search web google news latest lookup internet query current headline price",
     "get_weather": "weather forecast temperature rain wind humidity storm climate celsius fahrenheit",
     "web_fetch": "fetch url webpage scrape html article download website link content",
@@ -74,6 +74,11 @@ _TOOL_SYNONYMS: Dict[str, str] = {
     "device_control": "volume mute unmute brightness dark mode light mode screenshot lock screen media",
     "approval_guard": "approval approve deny permission pending guard confirmation",
     "security_recon": "security recon vulnerability port scan scope domain header check",
+    "web_tools": "search web news latest fetch url webpage extract http api request weather forecast temperature browser playwright site",
+    "personal_ops": "email inbox draft calendar event meeting scheduler reminder deadline brief todo focus pomodoro approval",
+    "device_control": "volume mute brightness lock system monitor cpu ram memory battery startup media",
+    "knowledge_memory": "facts USER.md profile knowledge graph vector recall clipboard remember notes entity relation",
+    "python_interpreter": "python math calculate compute script code evaluate formula plot statistics json pdf document image csv excel powerpoint",
 }
 
 
@@ -107,7 +112,8 @@ class ToolRetriever:
 
     def refresh(self) -> None:
         """Rebuild the in-memory BM25 and lexical-vector indices from registry."""
-        tool_names = tuple(self._registry.list_tools())
+        list_tools = getattr(self._registry, "list_llm_tool_names", self._registry.list_tools)
+        tool_names = tuple(list_tools())
         if tool_names == self._indexed_names and self._tool_docs:
             return
 
@@ -190,17 +196,23 @@ class ToolRetriever:
             doc = (getattr(func, "__doc__", None) or "No description").strip()
             desc = doc.split("\n")[0][:200]
         param_sig = ""
-        try:
-            sig = inspect.signature(getattr(func, "func", func))
-            parts = []
-            for pname, param in sig.parameters.items():
-                if pname in ("kwargs", "args", "self"):
-                    continue
-                parts.append(pname if param.default is inspect.Parameter.empty else f"{pname}?")
-            if parts:
-                param_sig = f"({', '.join(parts[:6])})"
-        except (ValueError, TypeError):
-            pass
+        schema = self._registry.get_tool_schema(name)
+        properties = schema.get("properties") if isinstance(schema, dict) else None
+        if isinstance(properties, dict) and properties:
+            parts = list(properties)
+            param_sig = f"({', '.join(parts[:6])})"
+        else:
+            try:
+                sig = inspect.signature(getattr(func, "func", func))
+                parts = []
+                for pname, param in sig.parameters.items():
+                    if pname in ("kwargs", "args", "self"):
+                        continue
+                    parts.append(pname if param.default is inspect.Parameter.empty else f"{pname}?")
+                if parts:
+                    param_sig = f"({', '.join(parts[:6])})"
+            except (ValueError, TypeError):
+                pass
         return f"  • {name}{param_sig}: {desc}"
 
     def retrieve(

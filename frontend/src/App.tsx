@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { RingHUD } from './components/RingHUD'
+import type { AudioDataStore } from './components/RingHUD'
 import { WsClient } from './bridge/ws'
 import { DEFAULT_STATES } from './config/hud.config'
 import type {
@@ -31,8 +32,6 @@ declare global {
 export default function App() {
   const [state, setState] = useState<State>('idle')
   const [connected, setConnected] = useState(false)
-  const [audioLevel, setAudioLevel] = useState(0.2)
-  const [audioBins, setAudioBins] = useState<number[]>(Array(40).fill(0.1))
   const [subtitle, setSubtitle] = useState('')
   const [heard, setHeard] = useState('')
   const [statusNote, setStatusNote] = useState('')
@@ -60,6 +59,10 @@ export default function App() {
   const [uiPointer, setUiPointer] = useState<UiPointerTarget | null>(null)
 
   const wsRef = useRef<WsClient | null>(null)
+  const audioDataRef = useRef<AudioDataStore>({
+    current: { level: 0.2, bins: Array(40).fill(0.1) },
+    listeners: new Set(),
+  })
   const pointerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const mediaStreamRef = useRef<MediaStream | null>(null)
@@ -92,9 +95,13 @@ export default function App() {
         setConnected(true)
         client.sendGetModels()
         client.sendGetApprovals()
+        client.sendGetLiveStatus()
       },
       onClose: () => {
         setConnected(false)
+        setLiveConnected(false)
+        setVisionWatch(false)
+        setState('idle')
       },
       onMessage: (data) => {
         if (data.type === 'state' && data.value) {
@@ -116,8 +123,12 @@ export default function App() {
           )
           void startBrowserRecordingFallback()
         } else if (data.type === 'audio') {
-          if (typeof data.level === 'number') setAudioLevel(data.level)
-          if (Array.isArray(data.bins)) setAudioBins(data.bins)
+          const audioData = audioDataRef.current
+          if (typeof data.level === 'number') audioData.current.level = data.level
+          if (Array.isArray(data.bins)) {
+            audioData.current.bins = data.bins
+            audioData.listeners.forEach((listener) => listener(audioData.current.bins))
+          }
         } else if (data.type === 'context_constellation') {
           if (Array.isArray(data.sources)) {
             setConstellationSources(data.sources.slice(0, 8))
@@ -460,7 +471,7 @@ export default function App() {
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          padding: '0 10px 0 12px',
+          padding: '0 6px',
           background: 'rgba(0, 12, 24, 0.9)',
           borderBottom: '1px solid rgba(63, 211, 255, 0.16)',
           cursor: 'grab',
@@ -478,12 +489,9 @@ export default function App() {
             }}
           />
           <span style={{ color: '#e0f7ff' }}>NEXUS</span>
-          <span style={{ fontSize: '10px', color: connected ? '#3fffb0' : '#ffab3f', fontWeight: 500 }}>
-            {connected ? state.toUpperCase() : 'CONNECTING'}
-          </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '3px', flexShrink: 0 }}>
           <button
             type="button"
             onClick={handleTogglePrivateMode}
@@ -499,7 +507,9 @@ export default function App() {
             aria-label={privateMode ? 'Enable local private mode' : 'Enable Gemini Live'}
             style={{
               height: '22px',
-              padding: '0 6px',
+              padding: '0 5px',
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
               borderRadius: '6px',
               border: privateMode
                 ? '1px solid rgba(255, 171, 63, 0.65)'
@@ -514,9 +524,9 @@ export default function App() {
               color: privateMode ? '#ffb83f' : liveConnected ? '#3fffb0' : '#8be9ff',
               boxShadow: liveConnected && !privateMode ? '0 0 8px rgba(63,255,176,0.45)' : 'none',
               cursor: 'pointer',
-              fontSize: '10px',
+              fontSize: '9.5px',
               fontWeight: 700,
-              letterSpacing: '0.5px',
+              letterSpacing: '0.3px',
             }}
           >
             {privateMode ? 'LOCAL' : 'LIVE'}
@@ -528,7 +538,9 @@ export default function App() {
             aria-label="Send screen vision frame"
             style={{
               height: '22px',
-              padding: '0 6px',
+              padding: '0 5px',
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
               borderRadius: '6px',
               border: visionWatch
                 ? '1px solid rgba(63, 255, 176, 0.8)'
@@ -537,7 +549,7 @@ export default function App() {
               color: visionWatch ? '#3fffb0' : '#8be9ff',
               boxShadow: visionWatch ? '0 0 12px rgba(63,255,176,0.9)' : 'none',
               cursor: 'pointer',
-              fontSize: '10px',
+              fontSize: '9.5px',
               fontWeight: 700,
             }}
           >
@@ -550,7 +562,9 @@ export default function App() {
             aria-label="Toggle Stealth Mode"
             style={{
               height: '22px',
-              padding: '0 6px',
+              padding: '0 5px',
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
               borderRadius: '6px',
               border: stealthEnabled
                 ? '1px solid rgba(63, 255, 176, 0.55)'
@@ -558,7 +572,7 @@ export default function App() {
               background: stealthEnabled ? 'rgba(63, 255, 176, 0.16)' : 'rgba(10, 24, 42, 0.85)',
               color: stealthEnabled ? '#3fffb0' : '#8be9ff',
               cursor: 'pointer',
-              fontSize: '10px',
+              fontSize: '9.5px',
               fontWeight: 600,
             }}
           >
@@ -571,7 +585,9 @@ export default function App() {
             aria-label="Toggle Knowledge Graph Explorer"
             style={{
               height: '22px',
-              padding: '0 6px',
+              padding: '0 5px',
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
               borderRadius: '6px',
               border: kgDrawerOpen
                 ? '1px solid #3fd3ff'
@@ -579,11 +595,11 @@ export default function App() {
               background: kgDrawerOpen ? 'rgba(63, 211, 255, 0.2)' : 'rgba(10, 24, 42, 0.85)',
               color: '#8be9ff',
               cursor: 'pointer',
-              fontSize: '10px',
+              fontSize: '9.5px',
               fontWeight: 600,
             }}
           >
-            ✦ KG
+            KG
           </button>
           <button
             type="button"
@@ -592,13 +608,15 @@ export default function App() {
             aria-label="Open command palette"
             style={{
               height: '22px',
-              padding: '0 6px',
+              padding: '0 5px',
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
               borderRadius: '6px',
               border: '1px solid rgba(63, 211, 255, 0.25)',
               background: 'rgba(10, 24, 42, 0.85)',
               color: '#8be9ff',
               cursor: 'pointer',
-              fontSize: '10px',
+              fontSize: '9.5px',
               fontWeight: 600,
             }}
           >
@@ -619,6 +637,8 @@ export default function App() {
               cursor: 'pointer',
               lineHeight: 1,
               fontSize: '13px',
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
             }}
           >
             −
@@ -638,6 +658,8 @@ export default function App() {
               cursor: 'pointer',
               lineHeight: 1,
               fontSize: '13px',
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
             }}
           >
             ×
@@ -649,8 +671,7 @@ export default function App() {
       <div style={{ flex: 1, position: 'relative', minHeight: '170px', overflow: 'hidden' }}>
         <RingHUD
           state={state}
-          audioLevel={audioLevel}
-          audioBins={audioBins}
+          audioDataRef={audioDataRef}
           onRingClick={toggleMicOrAction}
         />
 

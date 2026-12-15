@@ -3,8 +3,8 @@ NEXUS AI v4.0 — Defensive Durable Fact Extractor
 Merged from OpenUltron (`memory/extractor.py`).
 
 Extracts durable, long-term user facts/preferences from a conversation turn,
-gracefully parsing JSON arrays or bulleted output, and refuses secrets/credentials
-before persisting anything to long-term memory.
+accepting only concise JSON arrays and refusing secrets/credentials before
+persisting anything to long-term memory.
 """
 
 from __future__ import annotations
@@ -117,12 +117,28 @@ class FactExtractor:
     def _parse(self, content: str) -> List[str]:
         if not content or not content.strip():
             return []
-        raw = self._coerce_to_list(content)
+        try:
+            raw = json.loads(content.strip())
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return []
+        if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
+            return []
         facts: List[str] = []
         seen = set()
         for item in raw:
             fact = self._clean_fact(item)
             if not fact:
+                continue
+            if len(fact) > self._max_fact_chars:
+                continue
+            if any(
+                re.match(
+                    r"^\s*(?:the user says|the assistant says|the conversation is)\b",
+                    line,
+                    re.IGNORECASE,
+                )
+                for line in fact.splitlines()
+            ):
                 continue
             low = fact.lower()
             if low in seen:
@@ -133,26 +149,6 @@ class FactExtractor:
                 break
         return facts
 
-    @staticmethod
-    def _coerce_to_list(content: str) -> List[str]:
-        match = re.search(r"\[.*\]", content, re.DOTALL)
-        if match:
-            try:
-                parsed = json.loads(match.group(0))
-                if isinstance(parsed, list):
-                    return [str(x) for x in parsed]
-            except (json.JSONDecodeError, ValueError):
-                pass
-        items: List[str] = []
-        for line in content.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line)
-            if line:
-                items.append(line)
-        return items
-
     def _clean_fact(self, item: str) -> str:
         from nexus_tools.security_guard import looks_secret
 
@@ -161,6 +157,4 @@ class FactExtractor:
             return ""
         if looks_secret(fact):
             return ""
-        if len(fact) > self._max_fact_chars:
-            fact = fact[: self._max_fact_chars].rstrip()
         return fact

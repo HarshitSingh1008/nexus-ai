@@ -67,48 +67,6 @@ def test_local_react_loop_executes_tools_without_groq_key(monkeypatch):
     assert res["llm_calls"] == 2
 
 
-def test_mcp_client_initialize_list_and_call():
-    from nexus_tools.mcp_client import MCPClient
-
-    class FakeTransport:
-        def __init__(self):
-            self.notified = []
-
-        def send(self, req):
-            m = req["method"]
-            if m == "initialize":
-                return {"jsonrpc": "2.0", "id": req["id"], "result": {"capabilities": {}}}
-            if m == "tools/list":
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req["id"],
-                    "result": {
-                        "tools": [{"name": "ping", "description": "Pong tool", "inputSchema": {}}]
-                    },
-                }
-            if m == "tools/call":
-                return {
-                    "jsonrpc": "2.0",
-                    "id": req["id"],
-                    "result": {"content": [{"type": "text", "text": "pong!"}]},
-                }
-            return {"jsonrpc": "2.0", "id": req["id"], "result": {}}
-
-        def send_notification(self, req):
-            self.notified.append(req["method"])
-
-        def close(self):
-            pass
-
-    t = FakeTransport()
-    client = MCPClient(t)
-    client.initialize()
-    assert "notifications/initialized" in t.notified
-    tools = client.list_tools()
-    assert [x.name for x in tools] == ["ping"]
-    assert client.call_tool("ping", {}) == "pong!"
-
-
 def test_http_request_blocks_ssrf_and_apply_patch_and_db_query(tmp_path):
     from nexus_tools.tools.t28_http_request import http_request
     from nexus_tools.tools.t29_apply_patch import apply_patch

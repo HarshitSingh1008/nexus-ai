@@ -136,12 +136,17 @@ class VectorStore:
         """Get or create ChromaDB client."""
         if self._client is None:
             import chromadb
+            from chromadb.config import Settings
+
+            settings = Settings(anonymized_telemetry=False)
             try:
-                self._client = chromadb.PersistentClient(path=str(APP_ROOT / "db"))
+                self._client = chromadb.PersistentClient(
+                    path=str(APP_ROOT / "db"), settings=settings
+                )
                 logger.info("ChromaDB persistent client created at %s", APP_ROOT / "db")
             except Exception as e:
                 logger.warning("Persistent client failed, using ephemeral: %s", e)
-                self._client = chromadb.EphemeralClient()
+                self._client = chromadb.EphemeralClient(settings=settings)
         return self._client
     
     def _get_embedder(self):

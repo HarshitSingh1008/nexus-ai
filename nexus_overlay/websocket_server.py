@@ -99,6 +99,8 @@ class OverlayWebSocketServer:
         self._stopped = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
+        self._startup_event = threading.Event()
+        self._startup_error: Optional[BaseException] = None
         # Created inside the server's own event loop (see _run_server) so the
         # asyncio.Queue is always owned by the loop that drains it.
         self._send_queue: Optional[asyncio.Queue] = None
@@ -118,6 +120,14 @@ class OverlayWebSocketServer:
         self._mic_callback: Optional[Callable[[str], Awaitable[None]]] = None
         self._voice_input_callback: Optional[Callable[[str, str], Awaitable[str]]] = None
         self._control_callback: Optional[Callable[[str], Awaitable[None]]] = None
+        # Live status provider used to re-sync a (re)connecting HUD immediately.
+        self._live_status_provider: Optional[Callable[[], Optional[Dict[str, Any]]]] = None
+
+    def set_live_status_provider(
+        self, provider: Callable[[], Optional[Dict[str, Any]]]
+    ) -> None:
+        """Register a callback returning the current live_status payload."""
+        self._live_status_provider = provider
 
     def set_state_callback(self, callback: Callable[[str], None]) -> None:
         self._state_change_callback = callback
@@ -388,17 +398,20 @@ class OverlayWebSocketServer:
             return True
         self._stopped = False
         self._running = True
+        self._startup_error = None
+        self._startup_event.clear()
         self._thread = threading.Thread(
             target=self._run_server, daemon=True, name="nexus-overlay-ws"
         )
         self._thread.start()
-        # Give the server thread a moment to bind the socket so very early sends
-        # (e.g. initial IDLE state) are buffered instead of dropped. Still
-        # non-blocking for the core: this is a fixed 150ms sleep, not a wait on
-        # the overlay connecting.
-        time.sleep(0.15)
-        alive = self._thread.is_alive()
-        if alive:
+        started = self._startup_event.wait(timeout=3.0)
+        success = (
+            started
+            and self._startup_error is None
+            and self._server is not None
+            and self._thread.is_alive()
+        )
+        if success:
             logger.info(
                 "Overlay WebSocket server on ws://%s:%d%s",
                 self._config.ws_host,
@@ -406,8 +419,15 @@ class OverlayWebSocketServer:
                 self._config.ws_path,
             )
         else:
-            logger.error("Overlay WebSocket server thread died during startup")
-        return alive
+            self._running = False
+            self._stopped = True
+            if self._startup_error is not None:
+                logger.error("Overlay WebSocket server failed to bind: %s", self._startup_error)
+            elif not started:
+                logger.error("Overlay WebSocket server startup timed out before binding")
+            else:
+                logger.error("Overlay WebSocket server thread died during startup")
+        return success
 
     def stop(self) -> None:
         """Stop the WebSocket server and release the socket."""
@@ -452,9 +472,17 @@ class OverlayWebSocketServer:
         except asyncio.CancelledError:
             pass
         except Exception as e:  # pragma: no cover - defensive
+            self._startup_error = e
+            self._startup_event.set()
+            self._running = False
             if not self._stopped:
                 logger.error("Overlay WS server error: %s", e)
         finally:
+            if not self._startup_event.is_set():
+                self._startup_error = RuntimeError("server stopped before binding")
+                self._startup_event.set()
+            self._running = False
+            self._server = None
             self._loop = None
             self._send_queue = None
             try:
@@ -473,7 +501,11 @@ class OverlayWebSocketServer:
             ping_interval=None,
             ping_timeout=None,
         )
-        # Server is bound & accepting. (start() already slept briefly.)
+        self._startup_event.set()
+        if self._stopped:
+            self._server.close()
+            await self._server.wait_closed()
+            return
         dispatch = asyncio.create_task(self._drain_queue())
         try:
             await self._server.serve_forever()
@@ -503,6 +535,19 @@ class OverlayWebSocketServer:
         # shows a stale frame (e.g. still "thinking" after the agent finished).
         self._enqueue(OverlayMessage(type="state", value=self._current_state).to_json())
 
+        # Re-push real Live connection state so the HUD LIVE/LOCAL button is
+        # correct on the very first frame after connect/reconnect.
+        provider = self._live_status_provider
+        if provider is not None:
+            try:
+                status = provider()
+                if status:
+                    payload = dict(status)
+                    payload.setdefault("type", "live_status")
+                    self._enqueue(json.dumps(payload))
+            except Exception as exc:
+                logger.debug("Live status re-sync skipped: %s", exc)
+
         try:
             async for message in websocket:
                 await self._handle_incoming_message(websocket, message)
@@ -514,6 +559,35 @@ class OverlayWebSocketServer:
             with self._clients_lock:
                 self._clients.discard(websocket)
             logger.info("Overlay disconnected (%d client(s) left)", len(self._clients))
+
+    async def _schedule_callback(
+        self,
+        websocket,
+        callback: Callable[..., Awaitable[Any]],
+        label: str,
+        *args,
+        send_result: bool = True,
+    ) -> None:
+        """Run a callback without blocking the receive loop; keep replies client-local."""
+        async def _run_callback() -> None:
+            try:
+                result = await callback(*args)
+            except Exception as exc:
+                logger.error("%s callback error: %s", label, exc, exc_info=True)
+                if websocket is not None:
+                    await self._send_to_client(
+                        websocket,
+                        {"type": "message", "role": "system", "text": f"{label} failed: {exc}"},
+                    )
+                return
+            if send_result and result is not None:
+                await self._send_to_client(websocket, result)
+
+        task = asyncio.create_task(_run_callback())
+        if websocket is None:
+            await task
+        else:
+            await asyncio.sleep(0)
 
     async def _handle_incoming_message(self, websocket, message: str) -> None:
         """Handle incoming message from overlay (text input, voice input, etc.)."""
@@ -562,171 +636,157 @@ class OverlayWebSocketServer:
 
         elif msg_type in ("mic_toggle", "mic_start", "mic_stop"):
             if self._mic_callback:
-                try:
-                    await self._mic_callback(msg_type)
-                except Exception as e:
-                    logger.error("Mic callback error: %s", e)
+                await self._schedule_callback(
+                    websocket, self._mic_callback, "Mic", msg_type, send_result=False
+                )
             else:
                 await self._send_to_client(
                     websocket,
                     {"type": "message", "role": "system", "text": "Voice input is not initialized."},
                 )
 
+        elif msg_type == "get_live_status":
+            if self._control_callback:
+                await self._schedule_callback(
+                    websocket, self._control_callback, "Live status", "get_live_status"
+                )
+
         elif msg_type == "stop_speaking":
             if self._control_callback:
-                try:
-                    await self._control_callback("stop_speaking")
-                except Exception as e:
-                    logger.error("Control callback error: %s", e)
+                await self._schedule_callback(
+                    websocket, self._control_callback, "Control", "stop_speaking",
+                    send_result=False,
+                )
 
         elif msg_type == "speak_text":
             text = (data.get("text") or "").strip()
             if text and self._control_callback:
-                try:
-                    await self._control_callback(f"speak_text:{text}")
-                except Exception as e:
-                    logger.error("Speak text callback error: %s", e)
+                await self._schedule_callback(
+                    websocket, self._control_callback, "Speak text", f"speak_text:{text}",
+                    send_result=False,
+                )
 
         elif msg_type == "get_models":
             if self._control_callback:
-                try:
-                    res = await self._control_callback("get_models")
-                    if res is not None:
-                        await self._send_to_client(websocket, res)
-                except Exception as e:
-                    logger.error("Get models callback error: %s", e)
+                await self._schedule_callback(
+                    websocket, self._control_callback, "Get models", "get_models"
+                )
 
         elif msg_type == "set_model":
             model = (data.get("model") or "").strip()
             if model and self._control_callback:
-                try:
-                    res = await self._control_callback(f"set_model:{model}")
-                    if res is not None:
-                        await self._send_to_client(websocket, res)
-                except Exception as e:
-                    logger.error("Set model callback error: %s", e)
+                await self._schedule_callback(
+                    websocket, self._control_callback, "Set model", f"set_model:{model}"
+                )
 
         elif msg_type == "voice_input":
             audio_b64 = data.get("audio", "")
             audio_fmt = data.get("format", "webm")
             if audio_b64 and self._voice_input_callback:
-                try:
-                    await self._voice_input_callback(audio_b64, audio_fmt)
-                except Exception as e:
-                    logger.error("Voice input callback error: %s", e)
+                await self._schedule_callback(
+                    websocket,
+                    self._voice_input_callback,
+                    "Voice input",
+                    audio_b64,
+                    audio_fmt,
+                    send_result=False,
+                )
             else:
                 logger.debug("Overlay voice input received without handler")
 
         elif msg_type == "get_actions":
             if self._control_callback:
-                try:
-                    res = await self._control_callback("get_actions")
-                    if res is not None:
-                        await self._send_to_client(websocket, res)
-                except Exception as e:
-                    logger.error("Get actions callback error: %s", e)
+                await self._schedule_callback(
+                    websocket, self._control_callback, "Get actions", "get_actions"
+                )
 
         elif msg_type == "get_app_usage":
             if self._control_callback:
-                try:
-                    res = await self._control_callback("get_app_usage")
-                    if res is not None:
-                        await self._send_to_client(websocket, res)
-                except Exception as e:
-                    logger.error("Get app usage callback error: %s", e)
+                await self._schedule_callback(
+                    websocket, self._control_callback, "Get app usage", "get_app_usage"
+                )
 
         elif msg_type == "get_approvals":
             if self._control_callback:
-                try:
-                    res = await self._control_callback("get_approvals")
-                    if res is not None:
-                        await self._send_to_client(websocket, res)
-                except Exception as e:
-                    logger.error("Get approvals callback error: %s", e)
+                await self._schedule_callback(
+                    websocket, self._control_callback, "Get approvals", "get_approvals"
+                )
 
         elif msg_type == "approval_decision":
             if self._control_callback:
-                try:
-                    payload_json = json.dumps(
-                        {
-                            "action_id": data.get("action_id", ""),
-                            "decision": data.get("decision", ""),
-                            "payload": data.get("payload"),
-                        }
-                    )
-                    res = await self._control_callback(f"approval_decision:{payload_json}")
-                    if res is not None:
-                        await self._send_to_client(websocket, res)
-                except Exception as e:
-                    logger.error("Approval decision callback error: %s", e)
+                payload_json = json.dumps(
+                    {
+                        "action_id": data.get("action_id", ""),
+                        "decision": data.get("decision", ""),
+                        "payload": data.get("payload"),
+                    }
+                )
+                await self._schedule_callback(
+                    websocket,
+                    self._control_callback,
+                    "Approval decision",
+                    f"approval_decision:{payload_json}",
+                )
 
         elif msg_type == "get_knowledge_graph":
             if self._control_callback:
-                try:
-                    res = await self._control_callback("get_knowledge_graph")
-                    if res is not None:
-                        await self._send_to_client(websocket, res)
-                except Exception as e:
-                    logger.error("Get knowledge graph callback error: %s", e)
+                await self._schedule_callback(
+                    websocket,
+                    self._control_callback,
+                    "Get knowledge graph",
+                    "get_knowledge_graph",
+                )
 
         elif msg_type == "toggle_stealth":
             if self._control_callback:
-                try:
-                    res = await self._control_callback(
-                        f"toggle_stealth:{bool(data.get('enabled', True))}"
-                    )
-                    if res is not None:
-                        await self._send_to_client(websocket, res)
-                except Exception as e:
-                    logger.error("Toggle stealth callback error: %s", e)
+                await self._schedule_callback(
+                    websocket,
+                    self._control_callback,
+                    "Toggle stealth",
+                    f"toggle_stealth:{bool(data.get('enabled', True))}",
+                )
 
         elif msg_type == "stealth_result":
             if self._control_callback:
-                try:
-                    payload_json = json.dumps(
-                        {
-                            "supported": bool(data.get("supported", False)),
-                            "enabled": bool(data.get("enabled", False)),
-                            "reason": data.get("reason"),
-                        }
-                    )
-                    res = await self._control_callback(f"stealth_result:{payload_json}")
-                    if res is not None:
-                        await self._send_to_client(websocket, res)
-                except Exception as e:
-                    logger.error("Stealth result callback error: %s", e)
+                payload_json = json.dumps(
+                    {
+                        "supported": bool(data.get("supported", False)),
+                        "enabled": bool(data.get("enabled", False)),
+                        "reason": data.get("reason"),
+                    }
+                )
+                await self._schedule_callback(
+                    websocket,
+                    self._control_callback,
+                    "Stealth result",
+                    f"stealth_result:{payload_json}",
+                )
 
         elif msg_type in ("set_private_mode", "toggle_private_mode"):
             if self._control_callback:
-                try:
-                    if msg_type == "toggle_private_mode":
-                        action = "toggle_private_mode"
-                    else:
-                        action = f"set_private_mode:{bool(data.get('enabled', True))}"
-                    res = await self._control_callback(action)
-                    if res is not None:
-                        await self._send_to_client(websocket, res)
-                except Exception as e:
-                    logger.error("Private-mode callback error: %s", e)
+                if msg_type == "toggle_private_mode":
+                    action = "toggle_private_mode"
+                else:
+                    action = f"set_private_mode:{bool(data.get('enabled', True))}"
+                await self._schedule_callback(
+                    websocket, self._control_callback, "Private mode", action
+                )
 
         elif msg_type in ("screen_vision", "eye_vision"):
             if self._control_callback:
-                try:
-                    mode = str(data.get("mode", "single") or "single")
-                    res = await self._control_callback(f"screen_vision:{mode}")
-                    if res is not None:
-                        await self._send_to_client(websocket, res)
-                except Exception as e:
-                    logger.error("Screen-vision callback error: %s", e)
+                mode = str(data.get("mode", "single") or "single")
+                await self._schedule_callback(
+                    websocket,
+                    self._control_callback,
+                    "Screen vision",
+                    f"screen_vision:{mode}",
+                )
 
         elif msg_type == "live_toggle":
             if self._control_callback:
-                try:
-                    res = await self._control_callback("toggle_live")
-                    if res is not None:
-                        await self._send_to_client(websocket, res)
-                except Exception as e:
-                    logger.error("Live toggle callback error: %s", e)
+                await self._schedule_callback(
+                    websocket, self._control_callback, "Live toggle", "toggle_live"
+                )
 
         elif msg_type == "get_config":
             # Client requesting config - already sent on connect via injection

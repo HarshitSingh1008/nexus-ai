@@ -188,6 +188,10 @@ export class WsClient {
     return this.send({ type: 'live_toggle' })
   }
 
+  sendGetLiveStatus(): boolean {
+    return this.send({ type: 'get_live_status' })
+  }
+
   close(): void {
     this.closedByUser = true
     if (this.reconnectTimer !== null) {
