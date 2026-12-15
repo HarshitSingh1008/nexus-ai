@@ -564,7 +564,7 @@ class TTSEngine(ServiceBase):
         tmp.close()
 
         async def _synthesize():
-            await communicate.save(temp_path)
+            await asyncio.wait_for(communicate.save(temp_path), timeout=2.0)
 
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -606,7 +606,7 @@ class TTSEngine(ServiceBase):
         try:
             style = VOICE_STYLES.get(prof, {})
             if pre_synth_future is not None:
-                temp_path = pre_synth_future.result()
+                temp_path = pre_synth_future.result(timeout=2.2)
             else:
                 temp_path = self._synthesize_edge_file(text, prof)
             self._last_backend = "edge_tts"
@@ -654,11 +654,15 @@ class TTSEngine(ServiceBase):
                 self._speak_sapi_offline(text)
 
         except ImportError:
+            if self._aborted(gen_id):
+                return
             logger.warning("edge-tts not installed; falling back to offline TTS")
             self._speak_sapi_offline(text)
         except Exception as e:
-            self._edge_disabled_until = time.monotonic() + 300.0
-            logger.warning("Edge TTS failed (%s); disabling Edge TTS for 5m and using offline TTS", e)
+            if self._aborted(gen_id):
+                return
+            self._edge_disabled_until = time.monotonic() + 600.0
+            logger.warning("Edge TTS failed (%s); disabling Edge TTS for 10m and using offline TTS", e)
             self._speak_sapi_offline(text)
         finally:
             if temp_path:

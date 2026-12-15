@@ -69,6 +69,11 @@ class OverlayIntegration:
         self._bus_subscribed = False
         self._speaking_started_at: float = 0.0
         self._mic_toggling: bool = False
+        # Hold-to-speak (global hotkey)
+        self._hold_thread: Optional[threading.Thread] = None
+        self._hold_running = False
+        self._hold_active = False
+        self._hold_lock = threading.Lock()
 
     def initialize(
         self, orchestrator=None, wake_word_daemon=None, tts_engine=None
@@ -144,6 +149,8 @@ class OverlayIntegration:
         )
         self._monitor_thread.start()
 
+        self._start_hold_to_talk_hotkey()
+
         self.set_state("idle")
         logger.info("Overlay integration started")
         return success
@@ -151,8 +158,11 @@ class OverlayIntegration:
     def stop(self) -> None:
         """Stop all overlay services."""
         self._monitor_running = False
+        self._hold_running = False
         if self._monitor_thread and self._monitor_thread.is_alive():
             self._monitor_thread.join(timeout=2.0)
+        if self._hold_thread and self._hold_thread.is_alive():
+            self._hold_thread.join(timeout=1.0)
         self._audio_tap.stop()
         self._ws_server.stop()
         logger.info("Overlay integration stopped")
@@ -614,6 +624,181 @@ class OverlayIntegration:
             await self._handle_mic_toggle_inner(action)
         finally:
             self._mic_toggling = False
+
+    def _start_hold_to_talk_hotkey(self) -> None:
+        """Start a lightweight global hold-to-talk hotkey (Windows GetAsyncKeyState polling)."""
+        if os.name != "nt":
+            return
+        try:
+            from nexus_config.runtime_spec import load_runtime_spec
+            spec = load_runtime_spec()
+            enabled = bool(getattr(spec.tools_and_memory.audio, "hold_to_talk_enabled", True))
+            hotkey = str(getattr(spec.tools_and_memory.audio, "hold_to_talk_hotkey", "right_alt") or "right_alt")
+        except Exception:
+            enabled, hotkey = True, "right_alt"
+        if not enabled:
+            logger.info("Hold-to-talk hotkey disabled by config")
+            return
+        if self._hold_thread and self._hold_thread.is_alive():
+            return
+        self._hold_running = True
+        self._hold_thread = threading.Thread(
+            target=self._hold_to_talk_loop,
+            args=(hotkey,),
+            daemon=True,
+            name="nexus-hold-to-talk",
+        )
+        self._hold_thread.start()
+        logger.info("Hold-to-talk hotkey enabled: %s", hotkey)
+
+    @staticmethod
+    def _hold_hotkey_vk(hotkey: str) -> tuple[int, int | None]:
+        """Map config hotkey name to (primary_vk, modifier_vk_or_None)."""
+        hk = (hotkey or "").strip().lower().replace("-", "+").replace(" ", "+")
+        mapping = {
+            "right_alt": (0xA5, None),  # VK_RMENU
+            "alt_gr": (0xA5, None),
+            "left_alt": (0xA4, None),
+            "right_ctrl": (0xA3, None),
+            "left_ctrl": (0xA2, None),
+            "ctrl+space": (0x20, 0x11),  # VK_SPACE + VK_CONTROL
+            "control+space": (0x20, 0x11),
+            "right_shift": (0xA1, None),
+        }
+        return mapping.get(hk, (0xA5, None))  # default Right Alt
+
+    @staticmethod
+    def _is_vk_down(vk: int) -> bool:
+        try:
+            import ctypes
+            return bool(ctypes.windll.user32.GetAsyncKeyState(int(vk)) & 0x8000)
+        except Exception:
+            return False
+
+    def _hold_to_talk_loop(self, hotkey: str) -> None:
+        """Poll global key state; on press start capture, on release finalize immediately."""
+        primary_vk, mod_vk = self._hold_hotkey_vk(hotkey)
+        was_down = False
+        # Debounce / startup settle
+        time.sleep(0.5)
+        while self._hold_running:
+            try:
+                down = self._is_vk_down(primary_vk) and (self._is_vk_down(mod_vk) if mod_vk else True)
+                if down and not was_down:
+                    # Key down -> start hold capture
+                    self._run_coro_threadsafe(self._handle_hold_to_talk("down"))
+                elif (not down) and was_down:
+                    # Key up -> finalize immediately (no silence wait)
+                    self._run_coro_threadsafe(self._handle_hold_to_talk("up"))
+                was_down = down
+            except Exception as e:
+                logger.debug("Hold-to-talk loop error: %s", e)
+            time.sleep(0.03)
+
+    async def _handle_hold_to_talk(self, phase: str) -> None:
+        """Start/stop hold-to-talk capture (global hotkey)."""
+        try:
+            from nexus_audio.capture import get_audio_capture
+            capture = get_audio_capture()
+        except Exception as e:
+            logger.debug("Hold-to-talk capture unavailable: %s", e)
+            return
+
+        if phase == "down":
+            with self._hold_lock:
+                if self._hold_active or capture.is_capturing() or getattr(self, "_mic_toggling", False):
+                    return
+                self._hold_active = True
+
+            # Barge-in: stop speaking when user presses hold key
+            if self._tts_engine and self._tts_engine.is_speaking():
+                try:
+                    await self._tts_engine.stop()
+                except Exception:
+                    pass
+
+            def _pause_wake_word() -> None:
+                if self._wake_word_daemon:
+                    pause_fn = getattr(self._wake_word_daemon, "pause", None)
+                    if callable(pause_fn):
+                        try:
+                            pause_fn()
+                        except Exception:
+                            pass
+
+            def _resume_wake_word() -> None:
+                if self._wake_word_daemon:
+                    resume_fn = getattr(self._wake_word_daemon, "resume", None)
+                    if callable(resume_fn):
+                        try:
+                            resume_fn()
+                        except Exception:
+                            pass
+
+            _pause_wake_word()
+            started = await asyncio.to_thread(capture.ensure_started)
+            if not started:
+                _resume_wake_word()
+                with self._hold_lock:
+                    self._hold_active = False
+                return
+
+            def on_transcript(transcript: str) -> None:
+                try:
+                    cleaned = (transcript or "").strip()
+                    if cleaned:
+                        self.set_state("thinking")
+                        self._ws_server.send_message("user", cleaned, source="voice")
+                        self._run_coro_threadsafe(self._process_text_input(cleaned, input_type="voice"))
+                    else:
+                        self.set_state("idle")
+                finally:
+                    _resume_wake_word()
+                    with self._hold_lock:
+                        self._hold_active = False
+
+            ok = capture.capture_once(
+                callback=on_transcript,
+                max_duration=30.0,
+                silence_timeout=0.55,
+                min_speech_duration=0.15,
+                on_frame=self._audio_tap.push_mic_frame,
+                on_transcribing=lambda: (self.set_state("thinking"), self._ws_server.send_message("system", "Transcribing...")),
+                hold_mode=True,
+            )
+            if ok:
+                try:
+                    import winsound
+                    winsound.Beep(880, 40)
+                except Exception:
+                    pass
+                self.set_state("listening")
+                self._ws_server.send_message("system", "Listening (hold)...")
+            else:
+                _resume_wake_word()
+                with self._hold_lock:
+                    self._hold_active = False
+            return
+
+        # phase == "up"
+        with self._hold_lock:
+            if not self._hold_active:
+                return
+        # Finalize immediately: no silence-timeout wait
+        try:
+            if capture.is_capturing():
+                try:
+                    import winsound
+                    winsound.Beep(660, 35)
+                except Exception:
+                    pass
+                self.set_state("thinking")
+                self._ws_server.send_message("system", "Transcribing...")
+                capture.stop_capture()  # triggers finalize + transcribe in capture session thread
+        except Exception as e:
+            logger.debug("Hold-to-talk release finalize error: %s", e)
+            with self._hold_lock:
+                self._hold_active = False
 
     async def _handle_mic_toggle_inner(self, action: str) -> None:
         if self._tts_engine and self._tts_engine.is_speaking():

@@ -12,8 +12,8 @@ import logging
 import sys
 from typing import Optional, Dict, Any, Callable
 
+from types import SimpleNamespace
 from nexus_config.settings import get_settings, APP_ROOT
-from nexus_ui.theme_engine import get_theme_engine
 
 logger = logging.getLogger("nexus.ui.onboarding")
 
@@ -32,7 +32,23 @@ class OnboardingWizard:
     
     def __init__(self):
         self._settings = get_settings()
-        self._theme = get_theme_engine()
+        self._theme = SimpleNamespace(
+            colors=SimpleNamespace(
+                bg_primary="#0a0e1a",
+                bg_secondary="#111827",
+                bg_tertiary="#1f2937",
+                text_primary="#f9fafb",
+                text_secondary="#9ca3af",
+                accent_primary="#00e5ff",
+                accent_secondary="#3b82f6",
+                success="#10b981",
+                warning="#f59e0b",
+                error="#ef4444",
+                border="#1e293b",
+            ),
+            get_font=lambda size="small", bold=False: ("Segoe UI", 16 if size == "title" else 12, "bold" if bold else "normal"),
+            set_theme=lambda _t: None,
+        )
         self._current_screen: int = 0
         self._total_screens: int = 3
         self._config: Dict[str, Any] = {}

@@ -108,7 +108,10 @@ class AudioSpec(BaseModel):
     tts_fallback: Literal["sapi5", "pyttsx3", "none"] = "sapi5"
     barge_in_enabled: bool = True
     wake_word_enabled: bool = True
+    keyless_wake_word_enabled: bool = False
     wake_words: List[str] = Field(default_factory=lambda: ["nexus", "jarvis"])
+    hold_to_talk_enabled: bool = True
+    hold_to_talk_hotkey: str = Field("right_alt", min_length=1)
 
 
 class UISpec(BaseModel):

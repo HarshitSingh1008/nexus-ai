@@ -386,8 +386,10 @@ class LLMRouter(TestableSingleton):
             self._settings.VOICE_MODEL,
             "openai/gpt-oss-120b",
             "openai/gpt-oss-20b",
+            "llama-3.1-8b-instant",
+            "llama-3.3-70b-versatile",
         }
-        return model in groq_models or model.startswith("qwen/") or model.startswith("openai/")
+        return model in groq_models or model.startswith(("qwen/", "openai/", "llama-", "mixtral-", "gemma2-"))
 
     # ── Public API ───────────────────────────────────────────────────────────
 

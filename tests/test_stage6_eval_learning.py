@@ -16,7 +16,7 @@ class TestOfflineBenchmarkAndEvalSuite:
         assert card.passed is True
         assert card.score == 7
         assert card.total == 7
-        assert card.summary["tool_count"] >= 40
+        assert card.summary["tool_count"] >= 37
         assert card.summary["reflex_p95_ms"] < 50.0
         assert card.summary["recall"] >= 0.95
         assert card.summary["token_reduction_pct"] > 70.0

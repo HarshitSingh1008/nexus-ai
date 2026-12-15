@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     )
     PLANNER_MODEL: str = Field("openai/gpt-oss-120b")
     AUTOMATION_MODEL: str = Field("openai/gpt-oss-120b")
-    VOICE_MODEL: str = Field("openai/gpt-oss-120b")
+    VOICE_MODEL: str = Field("openai/gpt-oss-20b")
 
     # Backward compat aliases (used by orchestrator / context builder)
     PRIMARY_MODEL: str = Field("llama3.2:3b-instruct-q4_K_M")
@@ -76,6 +76,7 @@ class Settings(BaseSettings):
     WHISPER_MODEL_SIZE: str = Field("base")
     WHISPER_RECORD_SECONDS: float = Field(5.0, ge=1.0, le=30.0)
     ENABLE_WAKE_WORD: bool = Field(True)
+    ENABLE_KEYLESS_WAKE_WORD: bool = Field(False)
     ENABLE_TTS: bool = Field(True)
     SANDBOX_TIMEOUT_SECONDS: int = Field(30, ge=5, le=300)
     SANDBOX_MAX_MEMORY_MB: int = Field(512, ge=64, le=4096)
@@ -160,6 +161,7 @@ class Settings(BaseSettings):
                     "MEMORY_MAX_TOKENS": spec.tools_and_memory.memory.max_tokens,
                     "CONVERSATION_CONTEXT_WINDOW": spec.tools_and_memory.memory.working_memory_turns,
                     "ENABLE_WAKE_WORD": spec.tools_and_memory.audio.wake_word_enabled,
+                    "ENABLE_KEYLESS_WAKE_WORD": spec.tools_and_memory.audio.keyless_wake_word_enabled,
                     "WAKE_WORDS": spec.tools_and_memory.audio.wake_words,
                     "DEFAULT_TTS_VOICE": spec.tools_and_memory.audio.tts_voice,
                     "UI_THEME": spec.tools_and_memory.ui.theme,

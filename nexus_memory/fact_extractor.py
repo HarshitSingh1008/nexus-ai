@@ -89,6 +89,9 @@ class FactExtractor:
         user_text = (user_text or "").strip()
         if not user_text:
             return []
+        norm = re.sub(r"^(?:(?:hey|ok|okay|hi|hello)\s+)?(?:nexus|jarvis|ultron)[\s,!.:;?]*", "", user_text, flags=re.IGNORECASE).strip().lower()
+        if norm in ("", "hi", "hello", "hey", "how are you", "how are you?", "what's up", "whats up", "thanks", "thank you", "bye", "goodbye"):
+            return []
 
         exchange = f"User: {user_text}"
         if assistant_text and assistant_text.strip():

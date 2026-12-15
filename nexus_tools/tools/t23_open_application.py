@@ -403,7 +403,29 @@ def open_application(name: str) -> str:
         >>> open_application("settings")
     """
     start_time = time.perf_counter()
-    name_lower = name.strip().lower()
+    raw_name = (name or "").strip()
+    # Direct URL open in user's real default browser (zero Playwright, preserves logins)
+    if raw_name.lower().startswith("__url__"):
+        url = raw_name[len("__url__"):].strip()
+        if not url:
+            return json.dumps({"success": False, "result": None, "error": "Empty URL.", "verified": False, "verification_detail": "", "launch_method": "none", "pid": None, "duration_ms": 0.0})
+        try:
+            import webbrowser
+            opened = webbrowser.open(url, new=2)
+            duration_ms = (time.perf_counter() - start_time) * 1000
+            if opened:
+                return json.dumps({"success": True, "result": f"Opened {url} in default browser", "error": None, "verified": True, "verification_detail": "webbrowser.open returned True", "launch_method": "webbrowser", "pid": None, "duration_ms": round(duration_ms, 1)})
+            # fallback to os.startfile
+            if sys.platform.startswith("win"):
+                os.startfile(url)
+                duration_ms = (time.perf_counter() - start_time) * 1000
+                return json.dumps({"success": True, "result": f"Opened {url} in default browser", "error": None, "verified": True, "verification_detail": "os.startfile invoked", "launch_method": "startfile:url", "pid": None, "duration_ms": round(duration_ms, 1)})
+            return json.dumps({"success": False, "result": None, "error": "webbrowser.open returned False", "verified": False, "verification_detail": "", "launch_method": "webbrowser", "pid": None, "duration_ms": round(duration_ms, 1)})
+        except Exception as e:
+            duration_ms = (time.perf_counter() - start_time) * 1000
+            return json.dumps({"success": False, "result": None, "error": f"{type(e).__name__}: {e}", "verified": False, "verification_detail": "", "launch_method": "webbrowser", "pid": None, "duration_ms": round(duration_ms, 1)})
+
+    name_lower = raw_name.lower()
     if not name_lower:
         return json.dumps({
             "success": False,

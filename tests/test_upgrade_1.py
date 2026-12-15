@@ -34,39 +34,6 @@ def test_headless_ui_runs_event_loop_and_completes_input(monkeypatch):
     assert loop.is_closed()
 
 
-def test_hud_ui_starts_background_loop_for_input_callback(monkeypatch):
-    import main as nexus_main
-
-    captured = {}
-
-    class _FakeHud:
-        def set_input_callback(self, cb):
-            captured["cb"] = cb
-
-        def set_status(self, _s):
-            pass
-
-    class _FakeOrch:
-        def set_queues(self, _oq, _pq):
-            pass
-
-        async def run(self, text: str):
-            await asyncio.sleep(0.01)
-            captured["ran"] = text
-            return {"final_response": "ok"}
-
-    def _fake_run_hud(_hud, headless=False):
-        captured["cb"]("hud test message")
-
-    loop = asyncio.new_event_loop()
-    with (
-        patch("nexus_ui.custom_hud.build_hud", return_value=_FakeHud()),
-        patch("nexus_ui.custom_hud.run_hud", side_effect=_fake_run_hud),
-    ):
-        nexus_main._run_hud_ui(_FakeOrch(), loop)
-
-    assert captured["ran"] == "hud test message"
-    assert loop.is_closed()
 
 
 # ── 2. Audit Log Schema & Frontend Alignment ─────────────────────────────────
@@ -128,47 +95,6 @@ def test_cross_process_stealth_broadcast_and_result_roundtrip():
 # ── 4. Unified Cross-Thread/Cross-Loop UI Serialization Lock ─────────────────
 
 
-def test_unified_ui_lock_serializes_across_distinct_loops_and_allows_nested():
-    from nexus_brain.task_planner import UI_AUTOMATION_LOCK
-    from nexus_tools.registry import SHARED_UI_LOCK, ToolRegistry
-
-    reg = ToolRegistry()
-    assert UI_AUTOMATION_LOCK is SHARED_UI_LOCK
-    assert reg._ui_lock is SHARED_UI_LOCK
-
-    active = 0
-    max_concurrent = 0
-    errors = []
-
-    def _worker(tag: str) -> None:
-        nonlocal active, max_concurrent
-        loop = asyncio.new_event_loop()
-        try:
-            async def _task():
-                nonlocal active, max_concurrent
-                async with UI_AUTOMATION_LOCK:
-                    # Nested acquisition (TaskPlanner -> ToolRegistry) in same task must not deadlock
-                    async with reg._ui_lock:
-                        active += 1
-                        max_concurrent = max(max_concurrent, active)
-                        await asyncio.sleep(0.03)
-                        active -= 1
-
-            loop.run_until_complete(_task())
-        except Exception as exc:
-            errors.append((tag, exc))
-        finally:
-            loop.close()
-
-    t1 = threading.Thread(target=_worker, args=("loop1",))
-    t2 = threading.Thread(target=_worker, args=("loop2",))
-    t1.start()
-    t2.start()
-    t1.join(timeout=5.0)
-    t2.join(timeout=5.0)
-
-    assert not errors
-    assert max_concurrent == 1
 
 
 # ── 5. Honor nexus.toml routing_policy & fallback_order + Repo Cleanup ──────

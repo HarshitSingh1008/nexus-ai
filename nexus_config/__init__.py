@@ -15,7 +15,6 @@ from nexus_config.settings import (
 )
 from nexus_config.runtime_spec import NexusRuntimeSpec, load_runtime_spec, describe_primitives
 from nexus_config.audit_logger import get_audit_logger, auto_redact, audited
-from nexus_config.metrics import get_metrics_collector
 from nexus_config.crash_reporter import write_crash_report
 from nexus_config.health_check import run_health_check, HealthCheckResult
 
@@ -31,7 +30,6 @@ __all__ = [
     "get_audit_logger",
     "auto_redact",
     "audited",
-    "get_metrics_collector",
     "write_crash_report",
     "run_health_check",
     "HealthCheckResult",

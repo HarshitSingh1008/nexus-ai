@@ -6,7 +6,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 
-from nexus_brain.proactive_engine import ProactiveEngine
 from nexus_brain.walkthrough_store import WalkthroughStore
 from nexus_overlay.core_integration import OverlayIntegration
 from nexus_tools.registry import ToolRegistry
@@ -65,42 +64,6 @@ def test_walkthrough_tool_roundtrip(tmp_path: Path, monkeypatch):
 
     res_del = json.loads(walkthrough(action="delete", walkthrough_id=wt_id))
     assert res_del["success"] is True
-
-
-def test_proactive_engine_cooldown_and_snooze():
-    clock = [1000.0]
-    engine = ProactiveEngine(now_fn=lambda: clock[0])
-
-    # Upcoming task triggers a nudge
-    nudge1 = engine.tick(
-        fg_process="explorer.exe",
-        upcoming_task_prompt="Submit report",
-        upcoming_task_id="task-1",
-    )
-    assert nudge1 is not None
-    assert "Submit report" in nudge1["text"]
-
-    # Within 20-minute cooldown -> suppressed
-    clock[0] += 60.0
-    nudge2 = engine.tick(
-        fg_process="code.exe",
-        upcoming_task_prompt="Submit report",
-        upcoming_task_id="task-1",
-        has_walkthrough=True,
-    )
-    assert nudge2 is None
-
-    # After cooldown -> snoozed key is suppressed
-    clock[0] += ProactiveEngine.COOLDOWN_SECONDS + 1.0
-    from datetime import datetime
-    today = datetime.fromtimestamp(clock[0]).strftime("%Y-%m-%d")
-    engine.snooze(f"task:task-2:{today}")
-    nudge3 = engine.tick(
-        fg_process="explorer.exe",
-        upcoming_task_prompt="Second task",
-        upcoming_task_id="task-2",
-    )
-    assert nudge3 is None
 
 
 def test_barge_in_stops_active_tts():

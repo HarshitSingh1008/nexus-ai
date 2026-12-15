@@ -21,7 +21,6 @@ from nexus_tools.tools.t12_local_vector_db import local_vector_db
 from nexus_tools.tools.t13_system_monitor import system_monitor
 from nexus_tools.tools.t14_code_editor_control import code_editor_control
 from nexus_tools.tools.t15_email_client import email_client
-from nexus_tools.tools.t16_workflow_macro import workflow_macro
 from nexus_tools.tools.t17_image_processor import image_processor
 from nexus_tools.tools.t18_data_analyzer import data_analyzer
 from nexus_tools.tools.t19_process_manager import process_manager
@@ -47,7 +46,6 @@ ALL_TOOLS = [
     system_monitor,
     code_editor_control,
     email_client,
-    workflow_macro,
     image_processor,
     data_analyzer,
     process_manager,

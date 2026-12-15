@@ -160,17 +160,37 @@ _COMPILED_DETERMINISTIC = [
     for p, tool, args in DETERMINISTIC_PATTERNS
 ]
 
-# Chat-only patterns (pure greetings, farewells, thanks — never hijack multi-word tasks/questions)
+# Chat-only patterns (greetings, farewells, thanks, banter, jokes, casual chat — never hijack tool/research/task prompts)
 CHAT_ONLY_PATTERNS = [
-    r"^(?:hello|hi|hey)(?:\s+(?:there|nexus|assistant|buddy))?[\s!.,?]*$",
-    r"^good\s+(?:morning|evening|afternoon)(?:\s+nexus)?[\s!.,?]*$",
-    r"^(?:how\s+are\s+you|what'?s\s+up|how'?s\s+it\s+going)(?:\s+today)?[\s!.,?]*$",
+    r"^(?:hello|hi|hey|yo|sup|hiya)(?:\s+(?:there|nexus|assistant|buddy|friend))?[\s!.,?]*$",
+    r"^good\s+(?:morning|evening|afternoon|night)(?:\s+nexus)?[\s!.,?]*$",
+    r"^(?:how\s+are\s+you(?:\s+doing)?|what'?s\s+up|how'?s\s+it\s+going|how'?s\s+your\s+day)(?:\s+today)?[\s!.,?]*$",
     r"^(?:thanks|thank\s+you)(?:\s+(?:for\s+your\s+help|very\s+much|so\s+much|a\s+lot))?[\s!.,?]*$",
-    r"^(?:bye|goodbye|see\s+you(?:\s+later)?|nice\s+to\s+meet(?:\s+you)?)[\s!.,?]*$",
+    r"^(?:bye|goodbye|see\s+you(?:\s+later)?|see\s+ya|catch\s+you\s+later|nice\s+to\s+meet(?:\s+you)?|have\s+a\s+(?:good|great)\s+(?:day|night|one)|take\s+care)[\s!.,?]*$",
     r"^(?:who\s+are\s+you|what\s+can\s+you\s+do|help)[\s!.,?]*$",
+    r"^(?:tell\s+me\s+(?:a\s+)?(?:joke|story|fun\s+fact|riddle)|make\s+me\s+laugh|roast\s+me|motivate\s+me|cheer\s+me\s+up|compliment\s+me|sing\s+(?:me\s+)?a\s+song)[\s!.,?]*$",
+    r"^(?:give\s+me\s+(?:some\s+)?advice|let'?s\s+chat|talk\s+to\s+me|i'?m\s+bored|you'?re\s+(?:funny|awesome|cool|great|smart|hilarious))[\s!.,?]*$",
+    r"^(?:are\s+you\s+(?:there|awake|ready|alive|happy|bored|real)|what'?s\s+your\s+favorite\s+\w+|do\s+you\s+like\s+\w+)[\s!.,?]*$",
+    r"^i\s+(?:had\s+a|am\s+feeling|feel|am)\s+(?:good|great|bad|rough|tired|bored|happy|sad|excited|stressed)(?:\s+day|\s+today)?[\s!.,?]*$",
 ]
 
 _COMPILED_CHAT_ONLY = [re.compile(p, re.IGNORECASE) for p in CHAT_ONLY_PATTERNS]
+
+_WAKE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|hi|hello)\s+)?(?:nexus|jarvis|ultron)(?:[\s,!.:;?]+|$)",
+    re.IGNORECASE,
+)
+
+
+def _strip_wake_prefixes(user_input: str) -> str:
+    """Strip one or more leading wake-word / filler prefixes (e.g. 'Hey Nexus. Hey Nexus ...')."""
+    text = (user_input or "").strip()
+    while text:
+        updated = _WAKE_PREFIX_RE.sub("", text, count=1).strip()
+        if updated == text:
+            break
+        text = updated
+    return text
 
 # Response AI system prompt (Chat-Only path)
 RESPONSE_AI_SYSTEM_PROMPT = (
@@ -185,7 +205,10 @@ def route_request(
     user_input: str,
 ) -> Tuple[RouteTier, Optional[str], Optional[Dict[str, Any]]]:
     """Three-tier router: returns (tier, tool_name, tool_args) or (tier, None, None)."""
-    text = user_input.strip().lower()
+    stripped = _strip_wake_prefixes(user_input)
+    if not stripped:
+        return RouteTier.CHAT_ONLY, None, None
+    text = stripped.lower()
 
     # Tier 1: Chat-only (greetings, small talk)
     for pattern in _COMPILED_CHAT_ONLY:
@@ -211,17 +234,27 @@ def route_request(
     try:
         from nexus_brain.reflex_router import ReflexRouter, split_clauses
 
-        clauses = split_clauses(user_input)
-        reflex_hits = ReflexRouter().route(user_input)
-        # Only take deterministic fast path for clean single-intent commands (never hijack compound multi-step tasks)
-        if len(clauses) <= 1 and len(reflex_hits) == 1:
-            hit = reflex_hits[0]
-            args = dict(hit.tool_args)
-            if hit.tool_name == "open_application" and "app_name" in args and "name" not in args:
-                args["name"] = args.pop("app_name")
-            return RouteTier.DETERMINISTIC, hit.tool_name, args
+        clauses = split_clauses(stripped)
+        reflex_hits = ReflexRouter().route(stripped)
+        # Allow deterministic path for a single clause, or for a multi-clause chain
+        # ONLY when every clause matched a reflex (ReflexRouter returns [] on any miss).
+        if reflex_hits and (len(reflex_hits) == 1 or len(reflex_hits) == len(clauses)):
+            if len(reflex_hits) == 1:
+                hit = reflex_hits[0]
+                args = dict(hit.tool_args)
+                if hit.tool_name == "open_application" and "app_name" in args and "name" not in args:
+                    args["name"] = args.pop("app_name")
+                return RouteTier.DETERMINISTIC, hit.tool_name, args
+            # Multi-clause deterministic chain: package as a synthetic batch
+            packed = []
+            for hit in reflex_hits:
+                args = dict(hit.tool_args)
+                if hit.tool_name == "open_application" and "app_name" in args and "name" not in args:
+                    args["name"] = args.pop("app_name")
+                packed.append({"intent": hit.intent, "tool_name": hit.tool_name, "tool_args": args, "clause": hit.clause})
+            return RouteTier.DETERMINISTIC, "__reflex_chain__", {"steps": packed}
     except Exception as exc:
-        logger.warning("ReflexRouter failed for '%s': %s", user_input[:60], exc, exc_info=True)
+        logger.warning("ReflexRouter failed for '%s': %s", stripped[:60], exc, exc_info=True)
 
     # Tier 3: Planner (everything else)
     return RouteTier.PLANNER, None, None
@@ -543,7 +576,7 @@ class AgentOrchestrator:
                 model=planner_model,
                 api_key=groq_key,
                 temperature=0.2,
-                streaming=True,
+                streaming=False,
                 max_tokens=safe_max_tok,
             )
             self._agent_executor_val = create_react_agent(
@@ -675,6 +708,21 @@ class AgentOrchestrator:
                 self._active_runs = max(0, self._active_runs - 1)
 
     # ── Helper Methods ──────────────────────────────────────────────────────
+
+    def _local_clock_response(self, tool_args: Optional[Dict[str, Any]] = None) -> str:
+        """Fast local time/date response (no tools, no LLM)."""
+        args = dict(tool_args or {})
+        mode = str(args.get("mode") or "time").lower()
+        try:
+            return format_fast_reply("__local_clock__", {"mode": mode}, None)
+        except Exception:
+            from datetime import datetime
+            now = datetime.now()
+            if mode == "date":
+                return now.strftime("It's %A, %B %d, %Y.")
+            if mode == "datetime":
+                return now.strftime("It's %A, %B %d, %Y at %I:%M %p.").replace(" 0", " ")
+            return now.strftime("It's %I:%M %p.").lstrip("0").replace(" 0", " ")
 
     def _build_persistent_memory_block(self, query: str, max_tokens: int = 250) -> str:
         """
@@ -811,49 +859,42 @@ class AgentOrchestrator:
         stream_failed = False
 
         try:
-            async for token in self._llm_router.stream(
-                messages,
-                role="voice",
-                temperature=get_conversational_temperature(),
-                max_tokens=500,
-            ):
-                is_first_emit = first_token
-                if first_token:
-                    tracer.mark("first_token")
-                    first_token = False
-                full_content += token
-                if token and not contains_tool_leak(token):
-                    await emit_ui_text_delta(request_id, token, is_first=is_first_emit)
-                    sentence_buf += token
-                    if tts_stream_gen:
-                        ready, sentence_buf = extract_ready_sentences(sentence_buf, min_chunk_chars=8, flush_all=False)
-                        for sent in ready:
-                            clean_sent = sanitize_assistant_output(
-                                self._scrub_model_identity_leaks(sent, user_msg)
-                            )
-                            if clean_sent and engine.enqueue_sentence(clean_sent, gen_id=tts_stream_gen):
-                                if not enqueued_any_tts:
-                                    await emit_ui_state(UIState.SPEAKING, "Speaking...", request_id)
-                                enqueued_any_tts = True
-        except Exception:
-            stream_failed = True
-            raise
-        finally:
-            if tts_stream_gen and stream_failed:
-                if callable(getattr(engine, "_stop_current", None)):
-                    engine._stop_current()
-                elif callable(getattr(engine, "end_sentence_stream", None)):
-                    engine.end_sentence_stream(gen_id=tts_stream_gen, wait=False)
-                stream_ended = True
-
-        clean_final = sanitize_assistant_output(
-            self._scrub_model_identity_leaks(full_content, user_msg)
-        )
-        tracer.mark("ui_rendered")
-        await emit_ui_text_final(request_id, clean_final, intent="chat")
-
-        if tts_stream_gen:
             try:
+                async for token in self._llm_router.stream(
+                    messages,
+                    role="voice",
+                    temperature=get_conversational_temperature(),
+                    max_tokens=500,
+                ):
+                    is_first_emit = first_token
+                    if first_token:
+                        tracer.mark("first_token")
+                        first_token = False
+                    full_content += token
+                    if token and not contains_tool_leak(token):
+                        await emit_ui_text_delta(request_id, token, is_first=is_first_emit)
+                        sentence_buf += token
+                        if tts_stream_gen:
+                            ready, sentence_buf = extract_ready_sentences(sentence_buf, min_chunk_chars=8, flush_all=False)
+                            for sent in ready:
+                                clean_sent = sanitize_assistant_output(
+                                    self._scrub_model_identity_leaks(sent, user_msg)
+                                )
+                                if clean_sent and engine.enqueue_sentence(clean_sent, gen_id=tts_stream_gen):
+                                    if not enqueued_any_tts:
+                                        await emit_ui_state(UIState.SPEAKING, "Speaking...", request_id)
+                                    enqueued_any_tts = True
+            except Exception:
+                stream_failed = True
+                raise
+
+            clean_final = sanitize_assistant_output(
+                self._scrub_model_identity_leaks(full_content, user_msg)
+            )
+            tracer.mark("ui_rendered")
+            await emit_ui_text_final(request_id, clean_final, intent="chat")
+
+            if tts_stream_gen:
                 if sentence_buf.strip():
                     tail_clean = sanitize_assistant_output(
                         self._scrub_model_identity_leaks(sentence_buf, user_msg)
@@ -863,12 +904,17 @@ class AgentOrchestrator:
                 elif not enqueued_any_tts and clean_final:
                     if engine.enqueue_sentence(clean_final, gen_id=tts_stream_gen):
                         enqueued_any_tts = True
-            finally:
-                if not stream_ended:
+                engine.end_sentence_stream(gen_id=tts_stream_gen, wait=False)
+                stream_ended = True
+            elif clean_final:
+                await self._speak_response(clean_final)
+        finally:
+            if tts_stream_gen and not stream_ended:
+                if stream_failed and callable(getattr(engine, "_stop_current", None)):
+                    engine._stop_current()
+                elif callable(getattr(engine, "end_sentence_stream", None)):
                     engine.end_sentence_stream(gen_id=tts_stream_gen, wait=False)
-                    stream_ended = True
-        elif clean_final:
-            await self._speak_response(clean_final)
+                stream_ended = True
 
         if not (
             enqueued_any_tts
@@ -888,59 +934,134 @@ class AgentOrchestrator:
         tracer,
         tool_name: str,
         tool_args: Dict[str, Any],
-    ) -> None:
-        """Fast path: direct tool execution with verification and lively spoken reply (0 LLM calls)."""
-        await emit_ui_state(UIState.THINKING, f"Executing {tool_name}...", request_id)
-        tracer.mark("tool_started")
+    ) -> Dict[str, Any]:
+        """Execute a known command (or multi-clause deterministic chain) without LLM."""
+        # Multi-clause chain: execute sequentially with 0 LLM calls.
+        if tool_name == "__reflex_chain__":
+            steps = list((tool_args or {}).get("steps") or [])
+            await emit_ui_state(UIState.THINKING, f"Running {len(steps)} quick actions...", request_id)
+            results = []
+            opened_app = False
+            for i, step in enumerate(steps):
+                s_tool = str(step.get("tool_name") or "")
+                s_args = dict(step.get("tool_args") or {})
+                # Smart settle delay: after opening an app, give the window a moment
+                # before sending hotkeys/typing to it.
+                if opened_app and s_tool in {"desktop_automation", "window_manager"}:
+                    await asyncio.sleep(0.35)
+                tracer.mark("tool_call", tool=s_tool)
+                if s_tool == "__local_clock__":
+                    mode = str((s_args or {}).get("mode") or "time").lower()
+                    txt = self._local_clock_response({"mode": mode})
+                    class _R: success=True; result=txt; error=None; verified=True
+                    res = _R()
+                else:
+                    res = await self._execute_tool_verified(request_id, s_tool, s_args)
+                ok = bool(getattr(res, "success", False))
+                results.append({"tool": s_tool, "ok": ok, "error": getattr(res, "error", None)})
+                if s_tool == "open_application" and ok:
+                    opened_app = True
+                    # small extra settle for freshly launched app window focus
+                    await asyncio.sleep(0.15)
+                if not ok:
+                    # stop chain on failure; report clearly
+                    break
 
-        if tool_name == "__local_clock__":
-            response = format_fast_reply("__local_clock__", tool_args, success=True)
-            tracer.mark("tool_verified")
-            await emit_ui_text_delta(request_id, response, is_first=True)
-            await emit_ui_text_final(request_id, response, intent="deterministic")
-            await self._speak_response(response)
+            all_ok = all(r["ok"] for r in results) and len(results) == len(steps)
+            # Build one concise combined reply (spoken after execution)
+            if all_ok:
+                names = []
+                for s in steps:
+                    t = s.get("tool_name")
+                    a = s.get("tool_args") or {}
+                    if t == "open_application":
+                        n = a.get("name") or a.get("app_name") or "app"
+                        if isinstance(n, str) and n.startswith("__url__"):
+                            try:
+                                from urllib.parse import urlparse
+                                n = urlparse(n.replace("__url__", "", 1)).netloc or "site"
+                            except Exception:
+                                n = "site"
+                        names.append(f"opened {n}")
+                    elif t == "desktop_automation" and a.get("action") == "hotkey":
+                        k = str(a.get("text", "")).lower()
+                        names.append({"ctrl+n": "new note", "ctrl+t": "new tab", "ctrl+w": "closed tab", "alt+f4": "closed window", "alt+tab": "switched window"}.get(k, f"pressed {k}"))
+                    elif t == "desktop_automation" and a.get("action") in ("type", "paste"):
+                        txt = str(a.get("text", ""))
+                        names.append(f"typed '{txt[:40]}{'...' if len(txt) > 40 else ''}'")
+                    elif t == "window_manager":
+                        names.append(str(a.get('action', 'window action')).replace('_', ' '))
+                    elif t == "__local_clock__":
+                        pass
+                    else:
+                        names.append(s.get("intent") or t)
+                if names:
+                    seen = set(); compact = []
+                    for n in names:
+                        if n not in seen:
+                            compact.append(n); seen.add(n)
+                    response = "Done - " + ", then ".join(compact[:4]) + "."
+                else:
+                    response = "Done."
+            else:
+                failed = next((r for r in results if not r["ok"]), None)
+                if failed:
+                    response = f"I handled part of that, but {failed['tool']} failed{': ' + str(failed.get('error')) if failed.get('error') else ''}."
+                else:
+                    response = "I couldn't finish that chain."
+
+            response = sanitize_assistant_output(response) or "Done."
+            await emit_ui_text_final(request_id, response, intent="command")
+            # Speak AFTER chain execution (non-blocking so audio never delays execution)
+            asyncio.create_task(self._speak_response(response))
             await emit_ui_state(UIState.IDLE, "Ready", request_id)
-            state["final_response"] = response
-            state["intent"] = "simple_command"
-            state["llm_calls"] = 0
-            return
+            return {"final_response": response, "intent": "command", "llm_calls": 0}
 
-        # Execute tool with verification
-        tool_result = await self._execute_tool_verified(
-            request_id, tool_name, tool_args
-        )
+        await emit_ui_state(UIState.THINKING, f"Running {tool_name}...", request_id)
 
-        tracer.mark("tool_verified")
-
-        if tool_result.success and (
-            tool_result.verified
-            or (
-                tool_name != "open_application"
-                and tool_result.error is None
-                and "verified" not in str(tool_result.verification_detail or "").lower()
-            )
-        ):
-            response = format_fast_reply(
-                tool_name, tool_args, tool_result.result, success=True
-            )
+        tracer.mark("tool_call", tool=tool_name)
+        if tool_name == "__local_clock__":
+            # Handle locally (no registry tool)
+            mode = str((tool_args or {}).get("mode") or "time").lower()
+            txt = self._local_clock_response({"mode": mode})
+            class _R: success=True; result=txt; error=None; verified=True
+            result = _R()
         else:
-            response = format_fast_reply(
-                tool_name,
-                tool_args,
-                tool_result.result,
-                success=False,
-                error=tool_result.error or tool_result.result or "Verification failed",
-            )
+            result = await self._execute_tool_verified(request_id, tool_name, tool_args)
 
-        # Stream the template response (instant)
-        await emit_ui_text_delta(request_id, response, is_first=True)
-        await emit_ui_text_final(request_id, response, intent="deterministic")
+        if result.success:
+            if tool_name == "__local_clock__":
+                response = self._local_clock_response(tool_args)
+            else:
+                try:
+                    response = format_fast_reply(tool_name, tool_args, result.result)
+                except Exception:
+                    tmpl = TOOL_SUCCESS_TEMPLATES.get(tool_name, "Done.")
+                    try:
+                        response = tmpl.format(
+                            **tool_args, result=result.result or ""
+                        )
+                    except (KeyError, IndexError):
+                        response = f"Done. {result.result or ''}".strip()
+        else:
+            tmpl = TOOL_FAILURE_TEMPLATES.get(tool_name, "Error: {error}")
+            try:
+                response = tmpl.format(
+                    **tool_args, error=result.error or "Unknown error"
+                )
+            except (KeyError, IndexError):
+                response = f"Error: {result.error}"
+
+        response = sanitize_assistant_output(response) or "Done."
+        await emit_ui_text_final(request_id, response, intent="command")
         await self._speak_response(response)
         await emit_ui_state(UIState.IDLE, "Ready", request_id)
 
-        state["final_response"] = response
-        state["intent"] = "simple_command"
-        state["llm_calls"] = 0
+        return {
+            "final_response": response,
+            "intent": "command",
+            "llm_calls": 0,
+        }
 
     async def _execute_tool_verified(
         self,

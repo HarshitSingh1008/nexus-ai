@@ -98,10 +98,8 @@ TOPK_BENCHMARK_CASES: List[tuple[str, str]] = [
     ("Show my morning brief and priority todos from vault", "chief_of_staff"),
     ("Turn volume up and toggle dark mode", "device_control"),
     ("List pending medium risk approvals", "approval_guard"),
-    ("Run an authorized security header recon scan on demo.org", "security_recon"),
     ("Check upcoming calendar meetings for today", "calendar_manager"),
     ("Send a desktop toast notification saying Build Done", "notification_sender"),
-    ("Run saved workflow macro daily_report", "workflow_macro"),
     ("Find my saved walkthrough steps for notepad", "walkthrough"),
     ("List loaded SKILL.md skills from catalog", "skill_manager"),
     ("Search the web for latest Python 3.13 release notes", "web_search"),
@@ -158,7 +156,7 @@ class SelftestRunner:
             empty_descs = [
                 n for n in names if not (reg.get_metadata(n) and reg.get_metadata(n).description)
             ]
-            ok = loaded >= 40 and not dupes and not empty_descs
+            ok = loaded >= 37 and not dupes and not empty_descs
             dur = (time.perf_counter() - t0) * 1000
             return TestResult(
                 name="1. Tool Registry Integrity",

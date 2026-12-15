@@ -319,15 +319,23 @@ class ReflexRouter:
         if re.search(r"\b(?:keep me off|block|no more)\b.*\b(?:reels|instagram|tiktok|shorts|twitter|x|socials?)\b", low) or re.search(r"\b(?:ok\s+)?let me back\b", low):
             return ReflexDecision("focus_guard", "focus_guard", {"command": c}, 0.95, c)
 
-        # Window management
-        if re.search(r"\b(?:snap|move)\b.*\bleft\b", low):
-            return ReflexDecision("snap_left", "window_manager", {"action": "snap_left"}, 0.92, c)
-        if re.search(r"\b(?:snap|move)\b.*\bright\b", low):
-            return ReflexDecision("snap_right", "window_manager", {"action": "snap_right"}, 0.92, c)
+        # Window management / quick desktop hotkeys
+        if re.search(r"\b(?:snap|slide|move)\b.*\bleft\b", low):
+            return ReflexDecision("snap_left", "window_manager", {"action": "snap_left"}, 0.94, c)
+        if re.search(r"\b(?:snap|slide|move)\b.*\bright\b", low):
+            return ReflexDecision("snap_right", "window_manager", {"action": "snap_right"}, 0.94, c)
         if re.search(r"^(?:please\s+)?maximi[sz]e\b", low):
             return ReflexDecision("maximize", "window_manager", {"action": "maximize"}, 0.9, c)
         if re.search(r"^(?:please\s+)?minimi[sz]e\b", low):
             return ReflexDecision("minimize", "window_manager", {"action": "minimize"}, 0.9, c)
+        if re.fullmatch(r"(?:please\s+)?(?:close|exit)\s+(?:this|the|current|active)?\s*(?:window|app|application)", stripped):
+            return ReflexDecision("close_window", "desktop_automation", {"action": "hotkey", "text": "alt+f4"}, 0.95, c)
+        if re.fullmatch(r"(?:please\s+)?(?:open\s+)?(?:a\s+)?new\s+tab(?:\s+please)?", stripped):
+            return ReflexDecision("new_tab", "desktop_automation", {"action": "hotkey", "text": "ctrl+t"}, 0.95, c)
+        if re.fullmatch(r"(?:please\s+)?close\s+(?:this\s+|the\s+|current\s+)?tab(?:\s+please)?", stripped):
+            return ReflexDecision("close_tab", "desktop_automation", {"action": "hotkey", "text": "ctrl+w"}, 0.95, c)
+        if re.fullmatch(r"(?:please\s+)?(?:switch|next|change)\s+(?:window|app|application)", stripped):
+            return ReflexDecision("switch_window", "desktop_automation", {"action": "hotkey", "text": "alt+tab"}, 0.94, c)
 
         # Chief of staff shortcuts
         if re.search(r"\b(?:morning brief|daily brief|my brief|what'?s on my plate|my agenda)\b", low):
@@ -337,12 +345,60 @@ class ReflexRouter:
         if re.search(r"\bwhere (?:did i|was i) leave off\b", low):
             return ReflexDecision("leftoff", "chief_of_staff", {"action": "leftoff"}, 0.9, c)
 
-        # Sites
+        # Quick note/document creation (single-intent)
+        if re.fullmatch(r"(?:please\s+)?(?:create|make|open|start)\s+(?:a\s+)?(?:new\s+)?(?:note|file|document|doc)(?:\s+please)?", stripped):
+            return ReflexDecision("new_note", "desktop_automation", {"action": "hotkey", "text": "ctrl+n"}, 0.95, c)
+
+        # Quick typing clause (single-intent) - preserves casing/punctuation from original clause
+        m_type = re.match(r"^(?:please\s+)?(?:type|write)\s+(?:this\s+|the\s+following\s+)?(?P<txt>.+)$", c.strip(), re.I)
+        if m_type:
+            txt = m_type.group("txt").strip()
+            # avoid hijacking complex instructions like "write a python script ..." (heuristic: long or has 'that/which/about')
+            if txt and len(txt) <= 220 and not re.search(r"\b(?:script|program|code|function|essay|email\s+to|about|that|which|explain|summarize)\b", txt.lower()):
+                return ReflexDecision("quick_type", "desktop_automation", {"action": "paste", "text": txt}, 0.94, c)
+
+        # Direct real-browser search reflexes (zero-LLM, opens in user's default browser)
+        m_yt = re.search(r"\b(?:search\s+(?:in|on)\s+youtube(?:\s+for)?|youtube\s+search(?:\s+for)?|search\s+youtube(?:\s+for)?)\s+(?P<q>.+)$", c, re.I)
+        if m_yt:
+            q = m_yt.group("q").strip().strip('"\'')
+            if q:
+                return ReflexDecision("youtube_search", "open_application", {"name": f"__url__https://www.youtube.com/results?search_query={__import__('urllib.parse').parse.quote_plus(q)}"}, 0.96, c)
+        m_github = re.search(r"\bsearch\s+(?:in|on)\s+github(?:\s+for)?\s+(?P<q>.+)$", c, re.I)
+        if m_github:
+            q = m_github.group("q").strip().strip('"\'')
+            if q:
+                return ReflexDecision("github_search", "open_application", {"name": f"__url__https://github.com/search?q={__import__('urllib.parse').parse.quote_plus(q)}&type=repositories"}, 0.96, c)
+        m_spotify = re.search(r"\bsearch\s+(?:in|on)\s+spotify(?:\s+for)?\s+(?P<q>.+)$", c, re.I)
+        if m_spotify:
+            q = m_spotify.group("q").strip().strip('"\'')
+            if q:
+                return ReflexDecision("spotify_search", "open_application", {"name": f"__url__https://open.spotify.com/search/{__import__('urllib.parse').parse.quote(q)}"}, 0.96, c)
+        m_amazon = re.search(r"\bsearch\s+(?:in|on)\s+amazon(?:\s+for)?\s+(?P<q>.+)$", c, re.I)
+        if m_amazon:
+            q = m_amazon.group("q").strip().strip('"\'')
+            if q:
+                return ReflexDecision("amazon_search", "open_application", {"name": f"__url__https://www.amazon.com/s?k={__import__('urllib.parse').parse.quote_plus(q)}"}, 0.96, c)
+        m_google = re.search(r"\b(?:google|search\s+(?:for|on\s+google|google\s+for)?|look\s+up)\s+(?P<q>.+)$", c, re.I)
+        if m_google:
+            if re.search(
+                r"\b(?:my\s+(?:files?|emails?|inbox|drive|folder|folders|computer|pc|laptop|disk|memory|notes?|vault)|"
+                r"in\s+(?:my\s+)?(?:files?|emails?|inbox|drive|folder|folders|memory|vault)|"
+                r"(?:local|files?|folders?|emails?|memory|config\.json|\.py|\.txt|\.md|\.json|\.toml)\b)",
+                c,
+                re.I,
+            ):
+                return None
+            q = m_google.group("q").strip().strip('"\'')
+            # don't hijack "search in youtube/github/spotify/amazon ..." (already handled) or very generic desktop commands
+            if q and not re.match(r"^(?:in|on)\s+(?:youtube|github|spotify|amazon)\b", q, re.I) and not re.search(r"\b(file|folder|window|app|computer|pc)\b", q, re.I):
+                return ReflexDecision("google_search", "open_application", {"name": f"__url__https://www.google.com/search?q={__import__('urllib.parse').parse.quote_plus(q)}"}, 0.95, c)
+
+        # Sites (open directly in user's real default browser)
         m_site = _VERB_PREFIX_RE.match(low)
         if m_site:
             target = _TAIL_NOISE_RE.sub("", low[m_site.end():]).strip(".,!? ")
             if target in COMMON_SITES:
-                return ReflexDecision("open_site", "browser_ghost", {"action": "open", "url": COMMON_SITES[target]}, 0.93, c)
+                return ReflexDecision("open_site", "open_application", {"name": f"__url__{COMMON_SITES[target]}"}, 0.94, c)
 
         # Phonetic app recovery ('NordPad' -> Notepad)
         hit = sounds_like_app(c, apps=apps)
@@ -352,9 +408,15 @@ class ReflexRouter:
         return None
 
     def route(self, utterance: str, apps: Optional[Sequence[Dict[str, str]]] = None) -> List[ReflexDecision]:
+        clauses = split_clauses(utterance)
+        if not clauses:
+            return []
         decisions: List[ReflexDecision] = []
-        for clause in split_clauses(utterance):
+        for clause in clauses:
             dec = self.match_clause(clause, apps=apps)
-            if dec is not None:
-                decisions.append(dec)
+            if dec is None:
+                # Partial match in a multi-clause command is unsafe to execute as a chain.
+                # Return empty so the orchestrator falls back to the planner.
+                return [] if len(clauses) > 1 else []
+            decisions.append(dec)
         return decisions

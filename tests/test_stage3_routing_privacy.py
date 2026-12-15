@@ -19,7 +19,7 @@ class TestTopKToolRetrievalBenchmark:
 
         reg = ToolRegistry()
         loaded = reg.load_builtin_tools()
-        assert loaded >= 40
+        assert loaded >= 37
 
         benchmark_cases = [
             ("What's the weather forecast in Seattle today?", "get_weather"),
@@ -46,10 +46,8 @@ class TestTopKToolRetrievalBenchmark:
             ("Show my morning brief and priority todos from vault", "chief_of_staff"),
             ("Turn volume up and toggle dark mode", "device_control"),
             ("List pending medium risk approvals", "approval_guard"),
-            ("Run an authorized security header recon scan on demo.org", "security_recon"),
             ("Check upcoming calendar meetings for today", "calendar_manager"),
             ("Send a desktop toast notification saying Build Done", "notification_sender"),
-            ("Run saved workflow macro daily_report", "workflow_macro"),
             ("Find my saved walkthrough steps for notepad", "walkthrough"),
             ("List loaded SKILL.md skills from catalog", "skill_manager"),
             ("Search the web for latest Python 3.13 release notes", "web_search"),

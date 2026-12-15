@@ -18,7 +18,6 @@ if toml_file.exists():
     datas.append((str(toml_file), '.'))
 
 datas += collect_data_files('chromadb')
-datas += collect_data_files('customtkinter')
 
 hiddenimports = [
     'onnxruntime',
@@ -44,12 +43,10 @@ hiddenimports = [
     'nexus_memory.knowledge_graph',
     'nexus_memory.fact_extractor',
     'nexus_memory.user_profile',
-    'nexus_plugins.telegram_channel',
     'nexus_tools.security_guard',
     'nexus_tools.mcp_client',
     'nexus_tools.screen_probe',
     'nexus_tools.capability_synthesizer',
-    'nexus_tools.api_discovery',
     'httpx',
     'ddgs',
     'webview',
@@ -62,6 +59,9 @@ hiddenimports = [
     'pygame',
     'faster_whisper',
     'ctranslate2',
+    'webrtcvad',
+    'tiktoken_ext',
+    'tiktoken_ext.openai_public',
     'chromadb.api.segment',
     'chromadb.db.impl.sqlite',
     'chromadb.db.impl.sqlite_pool',
@@ -88,12 +88,11 @@ a = Analysis(
     binaries=[],
     datas=datas,
     hiddenimports=hiddenimports,
-    hookspath=[],
+    hookspath=[str(ROOT / 'pyinstaller_hooks')],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        'torch', 'tensorflow', 'scipy', 'webrtcvad', 'webrtcvad_wheels',
-        'webrtcvad-wheels', 'sklearn', 'pandas', 'transformers',
+        'torch', 'tensorflow', 'scipy', 'sklearn', 'pandas', 'transformers',
         'psycopg2', 'psycopg2_binary', 'asyncpg', 'sqlalchemy', 'alembic',
         'fastapi', 'uvicorn', 'starlette', 'stripe',
         'nexus_cloud_backend', 'nexus_enterprise', 'nexus_billing',

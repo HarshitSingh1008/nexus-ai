@@ -470,8 +470,6 @@ def main():
             overlay_proc=overlay_proc,
             dev=bool(getattr(args, "webview_dev", False)),
         )
-    elif args.ui_mode == "hud":
-        _run_hud_ui(orchestrator, loop)
     else:
         _run_headless_ui(orchestrator, loop)
 

@@ -96,7 +96,7 @@ class TestInstantReflexExpansion:
         "complex_utterance",
         [
             "what time is it in Tokyo and schedule a meeting",
-            "open notepad and mute",
+            "open notepad and then write me a poem about robots",
             "play bohemian rhapsody on youtube",
             "check cpu usage and explain why my fan is loud",
             "what time is the dentist meeting tomorrow",
@@ -317,6 +317,91 @@ class TestPersistentMemoryAndWebViewCacheBusting:
         assert _bust_stale_webview_cache(dist, storage) is True
         assert not stale_cache.exists()
 
+
+
+class TestReflexSpeedMultiClauseAndSearch:
+    def test_multi_clause_notepad_chain_routes_as_3_step_deterministic_with_zero_llm_calls(self):
+        from nexus_brain.orchestrator import AgentOrchestrator, RouteTier, route_request
+
+        tier, tool_name, tool_args = route_request("Open Notepad and create a new note, type Hello from Nexus")
+        assert tier is RouteTier.DETERMINISTIC
+        assert tool_name == "__reflex_chain__"
+        steps = (tool_args or {}).get("steps") or []
+        assert len(steps) == 3
+        assert steps[0]["tool_name"] == "open_application"
+        assert (steps[0]["tool_args"].get("name") or "").lower() == "notepad"
+        assert steps[1]["tool_name"] == "desktop_automation"
+        assert steps[1]["tool_args"].get("action") == "hotkey"
+        assert steps[1]["tool_args"].get("text") == "ctrl+n"
+        assert steps[2]["tool_name"] == "desktop_automation"
+        assert steps[2]["tool_args"].get("action") == "paste"
+        # preserve exact casing/punctuation of typed payload
+        assert steps[2]["tool_args"].get("text") == "Hello from Nexus"
+
+        # Execute the chain through the real deterministic path with mocked tool execution.
+        orch = AgentOrchestrator()
+        calls = []
+
+        async def fake_exec(request_id, tname, targs):
+            calls.append((tname, dict(targs)))
+            return SimpleNamespace(success=True, result="ok", error=None, verified=True)
+
+        orch._execute_tool_verified = fake_exec  # type: ignore[attr-defined]
+
+        async def fake_speak(_text):
+            return None
+
+        orch._speak_response = fake_speak  # type: ignore[attr-defined]
+
+        class _Tracer:
+            def mark(self, *a, **k):
+                return None
+
+        state = {"session_id": "t"}
+        out = asyncio.run(orch._run_deterministic_path(state, "req1", _Tracer(), tool_name, tool_args))
+        assert out["llm_calls"] == 0
+        assert out["intent"] == "command"
+        assert len(calls) == 3
+        assert calls[0][0] == "open_application"
+        assert calls[1] == ("desktop_automation", {"action": "hotkey", "text": "ctrl+n"})
+        assert calls[2] == ("desktop_automation", {"action": "paste", "text": "Hello from Nexus"})
+
+    def test_slide_left_close_window_and_youtube_search_route_deterministically_zero_llm(self):
+        from nexus_brain.orchestrator import RouteTier, route_request
+
+        tier, tool_name, tool_args = route_request("Slide it to the left")
+        assert tier is RouteTier.DETERMINISTIC
+        assert tool_name == "window_manager"
+        assert tool_args.get("action") == "snap_left"
+
+        tier2, tool_name2, tool_args2 = route_request("Close the window")
+        assert tier2 is RouteTier.DETERMINISTIC
+        assert tool_name2 == "desktop_automation"
+        assert tool_args2.get("action") == "hotkey"
+        assert tool_args2.get("text") == "alt+f4"
+
+        tier3, tool_name3, tool_args3 = route_request("Search in YouTube study music for locking in")
+        assert tier3 is RouteTier.DETERMINISTIC
+        assert tool_name3 == "open_application"
+        target = str(tool_args3.get("name") or "")
+        assert target.startswith("__url__https://www.youtube.com/results?search_query=")
+        assert "study+music+for+locking+in" in target
+
+    def test_direct_browser_site_reflex_uses_real_browser_not_playwright(self):
+        from nexus_brain.orchestrator import RouteTier, route_request
+
+        tier, tool_name, tool_args = route_request("open youtube")
+        assert tier is RouteTier.DETERMINISTIC
+        assert tool_name == "open_application"
+        assert tool_args.get("name") == "__url__https://www.youtube.com"
+
+    def test_partial_chain_falls_back_to_planner(self):
+        from nexus_brain.orchestrator import RouteTier, route_request
+
+        # second clause is not a reflex-matchable command -> must NOT hijack as deterministic chain
+        tier, tool_name, _args = route_request("open notepad and then write me a poem about robots")
+        assert tier is RouteTier.PLANNER
+        assert tool_name is None
 
 class TestAuditBugFixes:
     def test_real_knowledge_graph_entity_shows_up_in_persistent_memory_block(self, tmp_path, monkeypatch):

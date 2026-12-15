@@ -148,9 +148,17 @@ class WakeWordDaemon(ServiceBase):
         if not self._settings.ENABLE_WAKE_WORD:
             self._state = WakeWordState.DISABLED
         elif not self._settings.PORCUPINE_ACCESS_KEY:
-            logger.info("No PORCUPINE_ACCESS_KEY set; enabling keyless faster-whisper wake-word mode.")
-            self._keyless_mode = True
-            self._state = WakeWordState.IDLE
+            if getattr(self._settings, "ENABLE_KEYLESS_WAKE_WORD", False):
+                logger.info("No PORCUPINE_ACCESS_KEY set; enabling opt-in keyless faster-whisper wake-word mode.")
+                self._keyless_mode = True
+                self._state = WakeWordState.IDLE
+            else:
+                logger.info(
+                    "No PORCUPINE_ACCESS_KEY set and ENABLE_KEYLESS_WAKE_WORD=False; "
+                    "continuous wake-word polling disabled (use push-to-talk / hotkey)."
+                )
+                self._keyless_mode = False
+                self._state = WakeWordState.DISABLED
         else:
             self._state = WakeWordState.IDLE
     
@@ -247,6 +255,7 @@ class WakeWordDaemon(ServiceBase):
         target_bytes = int(2.2 * 16000) * 2  # ~2.2s PCM16 mono @ 16kHz
         pcm_chunks: List[bytes] = []
         buffered_bytes = 0
+        noise_floor = float(SILENCE_THRESHOLD) / 3.0
 
         self._set_state(WakeWordState.IDLE)
         while self._running:
@@ -278,7 +287,9 @@ class WakeWordDaemon(ServiceBase):
                     continue
 
                 rms = calculate_rms(pcm_data, sample_width=2)
-                if rms < SILENCE_THRESHOLD:
+                gate = max(SILENCE_THRESHOLD, noise_floor * 3.0)
+                if rms < gate:
+                    noise_floor = noise_floor * 0.85 + rms * 0.15
                     continue
 
                 boosted = normalize_audio(pcm_data, target_rms=0.15, max_gain=20.0)

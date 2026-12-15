@@ -437,12 +437,14 @@ class AudioCapture(ServiceBase):
         min_speech_duration: float = 0.3,
         on_frame: Optional[Callable[[bytes], None]] = None,
         on_transcribing: Optional[Callable[[], None]] = None,
+        hold_mode: bool = False,
     ) -> bool:
         """
         Capture one utterance with VAD endpointing (push-to-talk).
-        
+
         Runs in background thread, calls callback(transcript) when done.
         Returns True if capture session started, False otherwise.
+        hold_mode=True disables silence auto-finalize; caller must stop_capture() on release.
         """
         if not self.ensure_started():
             if callback:
@@ -453,7 +455,7 @@ class AudioCapture(ServiceBase):
             if self._capture_session and self._capture_session.active:
                 logger.warning("Capture session already active")
                 return False
-            
+
             session = _CaptureSession(
                 capture=self,
                 callback=callback,
@@ -463,6 +465,7 @@ class AudioCapture(ServiceBase):
                 vad=self._vad,
                 on_frame=on_frame,
                 on_transcribing=on_transcribing,
+                hold_mode=hold_mode,
             )
             self._capture_session = session
             session.start()
@@ -515,7 +518,7 @@ class AudioCapture(ServiceBase):
 
 class _CaptureSession:
     """Single push-to-talk capture session with VAD endpointing."""
-    
+
     def __init__(
         self,
         capture: AudioCapture,
@@ -526,6 +529,7 @@ class _CaptureSession:
         vad: VadDetector,
         on_frame: Optional[Callable[[bytes], None]] = None,
         on_transcribing: Optional[Callable[[], None]] = None,
+        hold_mode: bool = False,
     ):
         self.capture = capture
         self.callback = callback
@@ -535,6 +539,7 @@ class _CaptureSession:
         self.vad = vad
         self.on_frame = on_frame
         self.on_transcribing = on_transcribing
+        self.hold_mode = hold_mode
         
         self.active = False
         self._thread: Optional[threading.Thread] = None
@@ -654,8 +659,8 @@ class _CaptureSession:
                     if self._speech_started:
                         self._audio_buffer.append(frame)
                         
-                        # Check silence timeout
-                        if now - self._last_speech_time >= self.silence_timeout:
+                        # Check silence timeout (disabled in hold_mode; key release finalizes)
+                        if (not self.hold_mode) and (now - self._last_speech_time >= self.silence_timeout):
                             speech_duration = self._last_speech_time - self._speech_start_time
                             if speech_duration >= self.min_speech_duration:
                                 logger.info(f"Speech ended after {speech_duration:.1f}s, transcribing...")

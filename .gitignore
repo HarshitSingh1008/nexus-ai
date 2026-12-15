@@ -38,6 +38,8 @@ part*_test_output.txt
 part*_audit.txt
 test_output.txt
 voice_debug.txt
+mic_debug.txt
+mic_code.md
 
 # ── Editors / OS ──────────────────────────────────────────────────────────
 .idea/

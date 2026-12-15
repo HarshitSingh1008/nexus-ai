@@ -25,7 +25,6 @@ def test_registry_loads_at_tool_decorated_tools_and_skips_helpers():
         "run_system_command",
         "file_manager",
         "web_search",
-        "web_manager",
         "screen_probe",
         "window_manager",
         "capability_synthesizer",

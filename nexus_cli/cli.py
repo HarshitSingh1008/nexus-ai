@@ -139,9 +139,9 @@ def _cmd_serve(args: list, headless: bool = False) -> None:
 
 def _cmd_run(args: list, headless: bool = False) -> None:
     """Start the NEXUS AI agent."""
-    from nexus_ui.custom_hud import build_hud, run_hud
-    hud = build_hud()
-    run_hud(hud, headless=headless)
+    from main import main as boot_main
+    sys.argv = ["nexus", "--ui-mode", "headless" if headless else "web"] + list(args)
+    boot_main()
 
 
 def _cmd_health(args: list, headless: bool = False) -> None:
@@ -153,14 +153,9 @@ def _cmd_health(args: list, headless: bool = False) -> None:
 
 
 def _cmd_install(args: list, headless: bool = False) -> None:
-    """Install a plugin."""
-    if not args:
-        print("Usage: nexus install <plugin_name>")
-        sys.exit(1)
-    plugin_name = args[0]
-    from nexus_cli.installer import PluginInstaller
-    installer = PluginInstaller()
-    installer.install(plugin_name)
+    """Plugin installer removed (skills/MCP are configured via nexus.toml)."""
+    print("Plugin installer has been removed; configure skills and MCP servers in nexus.toml.")
+    sys.exit(0)
 
 
 def _cmd_workflow(args: list, headless: bool = False) -> None:

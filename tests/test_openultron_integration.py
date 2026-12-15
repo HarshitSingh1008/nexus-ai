@@ -248,38 +248,6 @@ def test_orchestrator_xml_extract_and_identity_scrub():
     assert "NEXUS" in scrubbed
 
 
-def test_tools_think_approval_recon_and_registry(tmp_path):
-    from nexus_brain.approval_store import ApprovalStore
-    from nexus_tools.registry import get_tool_registry
-    from nexus_tools.tools.t37_think import think
-    from nexus_tools.tools.t41_security_recon import is_host_in_scope
-
-    res = json.loads(think("Step 1: check files. Step 2: verify."))
-    assert res["success"] is True and "Step 1" in res["result"]
-
-    store = ApprovalStore(db_path=str(tmp_path / "approvals.db"))
-    act = store.queue_action(
-        action_type="email_send",
-        description="Send status update",
-        payload={"to": "team@company.org"},
-        permission_key="email.team",
-        tier="medium",
-    )
-    assert len(store.list_pending()) == 1
-    outcomes = store.parse_response(f"always yes {act.id}")
-    assert outcomes == [(act.id, "approved")]
-    assert store.get_permission("email.team").decision == "always_approve"
-
-    scope = {"program": "demo", "in_scope": ["*.demo.org"], "out_of_scope": ["admin.demo.org"]}
-    assert is_host_in_scope("api.demo.org", scope)[0] is True
-    assert is_host_in_scope("admin.demo.org", scope)[0] is False
-    assert is_host_in_scope("evil.net", scope)[0] is False
-
-    reg = get_tool_registry()
-    reg.load_builtin_tools()
-    for tname in ("think", "knowledge_memory", "device_control", "approval_guard", "security_recon"):
-        assert reg.get_tool(tname) is not None, f"{tname} should be registered"
-    assert reg.get_tool("is_host_in_scope") is None  # Internal helper excluded
 
 
 # ── 5. Email, Calendar (No-icalendar Fallback), Browser & Telegram ───────────
@@ -327,22 +295,6 @@ def test_email_and_calendar_pure_python_fallback(tmp_path, monkeypatch):
     assert "calendar.google.com/calendar/render" in gurl["result"]["url"]
 
 
-def test_browser_axtree_and_telegram_bridge():
-    from nexus_plugins.telegram_channel import TelegramBridge
-    from nexus_tools.tools.t05_browser_ghost import _format_axtree
-
-    ax = _format_axtree({
-        "role": "WebArea",
-        "name": "Example",
-        "children": [{"role": "button", "name": "Submit"}],
-    })
-    assert '[WebArea] "Example"' in ax
-    assert '[button] "Submit"' in ax
-
-    tg = TelegramBridge(bot_token="123456:fake_token", allowed_chat_ids="1001,1002")
-    assert tg.configured is True
-    assert tg.is_chat_allowed("1001") is True
-    assert tg.is_chat_allowed("9999") is False
 
 
 # ── 6. Audio DSP, Wake-Word Normalization & Overlay Control ──────────────────

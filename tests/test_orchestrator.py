@@ -340,12 +340,13 @@ class TestDeterministicPath:
         orch = make_orchestrator(mock_tool_executor_failing)
         state = make_initial_state(user_input="open notepad", session_id="s1")
 
-        await orch._run_deterministic_path(
+        res = await orch._run_deterministic_path(
             state, "req-1", FakeTracer(), "open_application", {"name": "notepad"}
         )
+        final = res["final_response"] if isinstance(res, dict) else state["final_response"]
 
-        assert state["final_response"].startswith("Couldn't open notepad.")
-        assert "ModuleNotFoundError" in state["final_response"]
+        assert final.startswith("Couldn't open notepad.")
+        assert "ModuleNotFoundError" in final
 
     @pytest.mark.asyncio
     async def test_deterministic_helper_reports_tool_call(self, mock_tool_executor):
