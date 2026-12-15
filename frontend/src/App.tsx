@@ -44,6 +44,10 @@ export default function App() {
   const [actionsLog, setActionsLog] = useState<AuditActionEntry[]>([])
   const [appUsage, setAppUsage] = useState<Array<{ app?: string; seconds?: number }>>([])
   const [stealthEnabled, setStealthEnabled] = useState(false)
+  const [liveAvailable, setLiveAvailable] = useState(false)
+  const [liveConnected, setLiveConnected] = useState(false)
+  const [privateMode, setPrivateMode] = useState(false)
+  const [visionWatch, setVisionWatch] = useState(false)
   const [constellationSources, setConstellationSources] = useState<ConstellationSource[]>([])
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([])
   const [editingApprovalId, setEditingApprovalId] = useState<string | null>(null)
@@ -196,6 +200,14 @@ export default function App() {
           if (typeof data.enabled === 'boolean' && data.applied !== false) {
             setStealthEnabled(Boolean(data.enabled))
           }
+        } else if (data.type === 'live_status') {
+          setLiveAvailable(Boolean(data.enabled))
+          setLiveConnected(Boolean(data.connected))
+          setPrivateMode(Boolean(data.private_mode))
+          if (typeof data.vision_watch === 'boolean') setVisionWatch(data.vision_watch)
+          if (data.private_mode) setVisionWatch(false)
+        } else if (data.type === 'vision_status') {
+          setVisionWatch(Boolean(data.enabled))
         } else if (data.type === 'models') {
           if (Array.isArray(data.models)) setModels(data.models)
           if (typeof data.current === 'string') setCurrentModel(data.current)
@@ -352,6 +364,19 @@ export default function App() {
     })
   }
 
+  const handleTogglePrivateMode = () => {
+    wsRef.current?.sendTogglePrivateMode()
+  }
+
+  const handleScreenVision = (event: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }) => {
+    // Click: one fresh JPEG. Shift/Ctrl-click: toggle 1 FPS watched vision.
+    if (event.shiftKey || event.ctrlKey || event.metaKey) {
+      wsRef.current?.sendScreenVision('toggle')
+    } else {
+      wsRef.current?.sendScreenVision('single')
+    }
+  }
+
   const handleToggleStealth = async () => {
     const next = !stealthEnabled
     try {
@@ -459,6 +484,65 @@ export default function App() {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+          <button
+            type="button"
+            onClick={handleTogglePrivateMode}
+            title={
+              privateMode
+                ? 'LOCAL private mode — Live disconnected'
+                : liveConnected
+                  ? 'Native Gemini Live full-duplex connected'
+                  : liveAvailable
+                    ? 'Native Gemini Live full-duplex — connecting…'
+                    : 'Gemini Live unavailable (check API key)'
+            }
+            aria-label={privateMode ? 'Enable local private mode' : 'Enable Gemini Live'}
+            style={{
+              height: '22px',
+              padding: '0 6px',
+              borderRadius: '6px',
+              border: privateMode
+                ? '1px solid rgba(255, 171, 63, 0.65)'
+                : liveConnected
+                  ? '1px solid rgba(63, 255, 176, 0.65)'
+                  : '1px solid rgba(63, 211, 255, 0.25)',
+              background: privateMode
+                ? 'rgba(90, 52, 10, 0.5)'
+                : liveConnected
+                  ? 'rgba(63, 255, 176, 0.16)'
+                  : 'rgba(10, 24, 42, 0.85)',
+              color: privateMode ? '#ffb83f' : liveConnected ? '#3fffb0' : '#8be9ff',
+              boxShadow: liveConnected && !privateMode ? '0 0 8px rgba(63,255,176,0.45)' : 'none',
+              cursor: 'pointer',
+              fontSize: '10px',
+              fontWeight: 700,
+              letterSpacing: '0.5px',
+            }}
+          >
+            {privateMode ? 'LOCAL' : 'LIVE'}
+          </button>
+          <button
+            type="button"
+            onClick={handleScreenVision}
+            title="EYE: click for one fresh screen JPEG; Shift-click toggles 1 FPS watch"
+            aria-label="Send screen vision frame"
+            style={{
+              height: '22px',
+              padding: '0 6px',
+              borderRadius: '6px',
+              border: visionWatch
+                ? '1px solid rgba(63, 255, 176, 0.8)'
+                : '1px solid rgba(63, 211, 255, 0.25)',
+              background: visionWatch ? 'rgba(63, 255, 176, 0.22)' : 'rgba(10, 24, 42, 0.85)',
+              color: visionWatch ? '#3fffb0' : '#8be9ff',
+              boxShadow: visionWatch ? '0 0 12px rgba(63,255,176,0.9)' : 'none',
+              cursor: 'pointer',
+              fontSize: '10px',
+              fontWeight: 700,
+            }}
+          >
+            EYE
+          </button>
           <button
             type="button"
             onClick={handleToggleStealth}

@@ -306,6 +306,24 @@ class OverlayWebSocketServer:
             json.dumps({"type": "set_stealth", "enabled": bool(enabled), "timestamp": time.time()})
         )
 
+    def send_live_status(self, status: Dict[str, Any]) -> None:
+        """Push native Live/LOCAL mode status to the HUD (non-blocking)."""
+        payload = dict(status or {})
+        payload.setdefault("type", "live_status")
+        self._enqueue(json.dumps(payload))
+
+    def send_vision_status(self, enabled: bool) -> None:
+        """Push EYE screen-vision state so the HUD can glow the indicator."""
+        self._enqueue(
+            json.dumps(
+                {
+                    "type": "vision_status",
+                    "enabled": bool(enabled),
+                    "timestamp": time.time(),
+                }
+            )
+        )
+
     def send_tool_event(
         self, tool: str, status: str, duration_ms: Optional[float] = None
     ) -> None:
@@ -677,6 +695,38 @@ class OverlayWebSocketServer:
                         await self._send_to_client(websocket, res)
                 except Exception as e:
                     logger.error("Stealth result callback error: %s", e)
+
+        elif msg_type in ("set_private_mode", "toggle_private_mode"):
+            if self._control_callback:
+                try:
+                    if msg_type == "toggle_private_mode":
+                        action = "toggle_private_mode"
+                    else:
+                        action = f"set_private_mode:{bool(data.get('enabled', True))}"
+                    res = await self._control_callback(action)
+                    if res is not None:
+                        await self._send_to_client(websocket, res)
+                except Exception as e:
+                    logger.error("Private-mode callback error: %s", e)
+
+        elif msg_type in ("screen_vision", "eye_vision"):
+            if self._control_callback:
+                try:
+                    mode = str(data.get("mode", "single") or "single")
+                    res = await self._control_callback(f"screen_vision:{mode}")
+                    if res is not None:
+                        await self._send_to_client(websocket, res)
+                except Exception as e:
+                    logger.error("Screen-vision callback error: %s", e)
+
+        elif msg_type == "live_toggle":
+            if self._control_callback:
+                try:
+                    res = await self._control_callback("toggle_live")
+                    if res is not None:
+                        await self._send_to_client(websocket, res)
+                except Exception as e:
+                    logger.error("Live toggle callback error: %s", e)
 
         elif msg_type == "get_config":
             # Client requesting config - already sent on connect via injection

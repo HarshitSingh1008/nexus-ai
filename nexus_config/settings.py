@@ -55,6 +55,11 @@ class Settings(BaseSettings):
     FALLBACK_MODEL: str = Field("llama3.2:3b-instruct-q4_K_M")
     INTENT_MODEL: str = Field("tinyllama:1.1b-chat-v1-q4_K_M")
     OPENAI_API_KEY: Optional[str] = Field(None)
+    GEMINI_API_KEY: Optional[str] = Field(
+        None,
+        description="Google GenAI API key for the native Gemini Live full-duplex spine."
+    )
+    GOOGLE_API_KEY: Optional[str] = Field(None)
 
     AGENT_MAX_RETRIES: int = Field(10, ge=1, le=10)
     AGENT_MAX_ITERATIONS: int = Field(50, ge=5, le=50)

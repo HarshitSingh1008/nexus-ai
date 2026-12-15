@@ -12,6 +12,8 @@ Executes whitelisted CLI commands via subprocess with strict security:
 
 import json
 import logging
+import re
+import shlex
 import subprocess
 import sys
 import time
@@ -53,6 +55,23 @@ ALLOWED_COMMANDS: Dict[str, Dict[str, Any]] = {
     "open":   {"flags": [], "desc": "Open file/app (macOS)"},
 }
 
+# Shell-wrapper bodies are deliberately narrow: a model may ask for a simple
+# PowerShell/cmd one-liner, but not for destructive or chainable shell payloads.
+_SHELL_INJECTION_CHARS = (";", "&", "|", ">", "<", "`", "\n", "\r")
+_DANGEROUS_SHELL_RE = re.compile(
+    r"(?<!-)\b(?:remove-item|ri|rm|del|erase|stop-process|taskkill|format|"
+    r"start-process|invoke-expression|iex|set-executionpolicy|shutdown|"
+    r"restart-computer)\b",
+    re.IGNORECASE,
+)
+
+
+def _unquote_token(token: str) -> str:
+    """Remove the outer quotes kept by shlex.split(..., posix=False)."""
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        return token[1:-1]
+    return token
+
 
 @tool
 def run_system_command(
@@ -90,7 +109,49 @@ def run_system_command(
         '{"success": false, "result": null, "error": "Command 'rm' is not in the whitelist", "returncode": -1}'
     """
     start = time.perf_counter()
-    
+
+    # Models often emit `powershell -Command "..."` as one command string.
+    # Parse it with Windows-style quoting before any whitelist/security check.
+    try:
+        parsed = shlex.split(str(command or ""), posix=False)
+    except ValueError as exc:
+        return json.dumps({
+            "success": False,
+            "result": None,
+            "error": f"Invalid command quoting: {exc}",
+            "returncode": -1,
+        })
+
+    if parsed:
+        parsed_args = [_unquote_token(token) for token in parsed[1:]]
+        if args:
+            parsed_args.extend(str(a) for a in args)
+        command = _unquote_token(parsed[0])
+        args = parsed_args
+    else:
+        command = str(command or "").strip()
+        args = [str(a) for a in (args or [])]
+
+    # Shell wrappers can run arbitrary code; reject chained/destructive bodies
+    # before the existing whitelist and flag validation runs.
+    if command in ("powershell", "cmd"):
+        for raw_arg in args:
+            arg_str = str(raw_arg)
+            if any(ch in arg_str for ch in _SHELL_INJECTION_CHARS):
+                return json.dumps({
+                    "success": False,
+                    "result": None,
+                    "error": f"Disallowed shell metacharacter in command body: {arg_str}",
+                    "returncode": -1,
+                })
+            if _DANGEROUS_SHELL_RE.search(arg_str):
+                return json.dumps({
+                    "success": False,
+                    "result": None,
+                    "error": f"Disallowed command in shell body: {arg_str}",
+                    "returncode": -1,
+                })
+
     # Validate command is whitelisted
     if command not in ALLOWED_COMMANDS:
         return json.dumps({

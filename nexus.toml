@@ -82,3 +82,12 @@ scrub_secrets_before_cloud = true
 vision_privacy_gate = "block_cloud"
 telemetry_enabled = true
 audit_log_max_bytes = 10485760
+
+[live]
+enabled = true
+model = "gemini-4-live"
+fallback_model = "gemini-3.8-live"
+voice = "Puck"
+thinking_level = "MINIMAL"
+affective_dialog = false
+vision_enabled = false

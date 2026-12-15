@@ -172,6 +172,22 @@ export class WsClient {
     return this.send({ type: 'stealth_result', ...result })
   }
 
+  sendSetPrivateMode(enabled: boolean): boolean {
+    return this.send({ type: 'set_private_mode', enabled })
+  }
+
+  sendTogglePrivateMode(): boolean {
+    return this.send({ type: 'toggle_private_mode' })
+  }
+
+  sendScreenVision(mode: 'single' | 'watch' | 'toggle' = 'single'): boolean {
+    return this.send({ type: 'screen_vision', mode })
+  }
+
+  sendLiveToggle(): boolean {
+    return this.send({ type: 'live_toggle' })
+  }
+
   close(): void {
     this.closedByUser = true
     if (this.reconnectTimer !== null) {

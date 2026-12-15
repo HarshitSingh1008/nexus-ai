@@ -74,6 +74,10 @@ class OverlayIntegration:
         self._hold_running = False
         self._hold_active = False
         self._hold_lock = threading.Lock()
+        # Native Gemini Live full-duplex spine (LOCAL/private mode toggles here)
+        self._live_session: Optional[Any] = None
+        self._live_spec: Optional[Any] = None
+        self._private_mode: bool = False
 
     def initialize(
         self, orchestrator=None, wake_word_daemon=None, tts_engine=None
@@ -107,6 +111,9 @@ class OverlayIntegration:
         self._ws_server.set_voice_input_callback(self._handle_voice_input)
         self._ws_server.set_control_callback(self._handle_control)
 
+        # Build (but do not connect) the native full-duplex Live spine here.
+        self._build_live_session()
+
         # Subscribe to EventBus once to broadcast clean final messages & tool status to overlay
         if not getattr(self, "_bus_subscribed", False):
             try:
@@ -123,6 +130,88 @@ class OverlayIntegration:
 
         logger.info("Overlay integration initialized")
         return True
+
+    def _push_live_status(self, payload: Dict[str, Any]) -> None:
+        ws = self._ws_server
+        if hasattr(ws, "send_live_status"):
+            ws.send_live_status(payload)
+        elif hasattr(ws, "_enqueue"):
+            ws._enqueue(json.dumps(payload))
+
+    def _push_vision_status(self, enabled: bool) -> None:
+        ws = self._ws_server
+        if hasattr(ws, "send_vision_status"):
+            ws.send_vision_status(enabled)
+        elif hasattr(ws, "_enqueue"):
+            ws._enqueue(json.dumps({"type": "vision_status", "enabled": bool(enabled)}))
+
+    def _build_live_session(self) -> Optional[Any]:
+        """Construct the Gemini Live spine from [live] config (no network yet)."""
+        try:
+            from nexus_brain.live_session import (
+                GeminiLiveSession,
+                LiveRuntimeConfig,
+                LiveSessionCallbacks,
+            )
+            from nexus_config.runtime_spec import load_runtime_spec
+
+            spec = load_runtime_spec().live
+            if not bool(getattr(spec, "enabled", True)):
+                return None
+            cfg = LiveRuntimeConfig.from_spec(spec)
+            self._live_spec = spec
+
+            def on_state(state: str) -> None:
+                self.set_state(state)
+
+            def on_user_transcript(text: str) -> None:
+                self._ws_server.send_message("user", text, source="voice")
+
+            def on_subtitle_delta(text: str, reset: bool) -> None:
+                self._ws_server.send_subtitle_delta(text, reset=bool(reset))
+
+            def on_tool_event(tool: str, status: str, duration_ms) -> None:
+                self._ws_server.send_tool_event(tool, status, duration_ms)
+
+            def on_audio_output(pcm: bytes) -> None:
+                self._audio_tap.push_tts_data(pcm)
+
+            def on_error(message: str) -> None:
+                self._ws_server.send_message("system", f"Gemini Live: {message}")
+
+            self._live_session = GeminiLiveSession(
+                cfg,
+                callbacks=LiveSessionCallbacks(
+                    on_state=on_state,
+                    on_user_transcript=on_user_transcript,
+                    on_subtitle_delta=on_subtitle_delta,
+                    on_tool_event=on_tool_event,
+                    on_status=self._push_live_status,
+                    on_vision_status=self._push_vision_status,
+                    on_audio_output=on_audio_output,
+                    on_error=on_error,
+                ),
+            )
+            return self._live_session
+        except Exception as exc:
+            logger.debug("Gemini Live spine unavailable: %s", exc)
+            return None
+
+    def _hook_live_barge_in(self) -> None:
+        """Route microphone VAD barge-in straight to the Live playback queue."""
+        live = self._live_session
+        if live is None:
+            return
+        try:
+            from nexus_audio.capture import get_audio_capture
+
+            capture = get_audio_capture()
+            capture.set_barge_in_handler(
+                lambda: live.flush_playback(),
+                is_speaking_fn=lambda: bool(live.is_playing()),
+            )
+        except Exception as exc:
+            logger.debug("Live barge-in hook failed: %s", exc)
 
     def start(self) -> bool:
         """Start all overlay services."""
@@ -151,6 +240,10 @@ class OverlayIntegration:
 
         self._start_hold_to_talk_hotkey()
 
+        if self._live_session is not None and not self._private_mode:
+            self._run_coro_threadsafe(self._live_session.start())
+            self._hook_live_barge_in()
+
         self.set_state("idle")
         logger.info("Overlay integration started")
         return success
@@ -163,6 +256,8 @@ class OverlayIntegration:
             self._monitor_thread.join(timeout=2.0)
         if self._hold_thread and self._hold_thread.is_alive():
             self._hold_thread.join(timeout=1.0)
+        if self._live_session is not None:
+            self._run_coro_threadsafe(self._live_session.stop())
         self._audio_tap.stop()
         self._ws_server.stop()
         logger.info("Overlay integration stopped")
@@ -410,8 +505,15 @@ class OverlayIntegration:
             time.sleep(0.5)
 
     async def _handle_control(self, action: str) -> Any:
-        """Handle overlay control actions (stop TTS, replay TTS, models)."""
+        """Handle overlay control actions (stop TTS, replay TTS, models, Live)."""
+        live = getattr(self, "_live_session", None)
+
         if action == "stop_speaking":
+            # Barge-in from the HUD must halt Live playback immediately.
+            if live is not None and live.connected:
+                live.flush_playback()
+                self.set_state("idle")
+                return None
             if self._tts_engine:
                 try:
                     await self._tts_engine.stop()
@@ -573,6 +675,65 @@ class OverlayIntegration:
                 "due_items": due_items,
             }
 
+        # ── Native Live / LOCAL private mode / EYE screen vision ─────────────
+        if action in ("toggle_private_mode", "set_private_mode") or action.startswith(
+            "set_private_mode:"
+        ):
+            if live is None:
+                status = {
+                    "type": "live_status",
+                    "enabled": False,
+                    "connected": False,
+                    "private_mode": True,
+                    "model": "",
+                    "vision_enabled": False,
+                    "vision_watch": False,
+                    "active": False,
+                }
+                self._private_mode = True
+                self._push_live_status(status)
+                return status
+            raw = action.split(":", 1)[1].strip().lower() if ":" in action else ""
+            enabled = (
+                (raw in ("1", "true", "yes", "on"))
+                if raw
+                else (not bool(live.private_mode) if action == "toggle_private_mode" else True)
+            )
+            status = await live.set_private_mode(enabled)
+            self._private_mode = bool(status.get("private_mode", enabled))
+            self._push_live_status(status)
+            self._push_vision_status(False)
+            return status
+
+        if action == "toggle_live":
+            if live is None:
+                return {"type": "live_status", "enabled": False, "connected": False}
+            if live.private_mode:
+                status = await live.set_private_mode(False)
+            elif live.connected:
+                await live.stop()
+                status = live._status()
+            else:
+                await live.start()
+                status = live._status()
+            self._private_mode = bool(status.get("private_mode", False))
+            self._push_live_status(status)
+            return status
+
+        if action == "screen_vision" or action.startswith("screen_vision:"):
+            mode = action.split(":", 1)[1].strip().lower() if ":" in action else "single"
+            if live is None or live.private_mode:
+                self._push_vision_status(False)
+                return {"type": "vision_status", "enabled": False, "reason": "private_mode"}
+            if mode == "toggle":
+                enabled = await live.set_vision_watch(not bool(getattr(live, "_vision_watch", False)))
+            elif mode == "watch":
+                enabled = await live.set_vision_watch(True)
+            else:
+                enabled = await live.send_screen_frame(watch=False)
+            self._push_vision_status(bool(enabled))
+            return {"type": "vision_status", "enabled": bool(enabled)}
+
         if action.startswith("toggle_stealth") or action.startswith("set_stealth"):
             raw_flag = action.split(":", 1)[1].strip().lower() if ":" in action else "true"
             enabled = raw_flag in ("1", "true", "yes", "on")
@@ -704,6 +865,39 @@ class OverlayIntegration:
             logger.debug("Hold-to-talk capture unavailable: %s", e)
             return
 
+        live = getattr(self, "_live_session", None)
+        if live is not None and live.connected and not live.private_mode:
+            # Full-duplex path: signal activity to Gemini instead of running a
+            # second local STT capture. The audio pump already streams mic PCM.
+            if phase == "down":
+                with self._hold_lock:
+                    if self._hold_active:
+                        return
+                    self._hold_active = True
+                if self._wake_word_daemon:
+                    pause_fn = getattr(self._wake_word_daemon, "pause", None)
+                    if callable(pause_fn):
+                        try:
+                            pause_fn()
+                        except Exception:
+                            pass
+            elif phase == "up":
+                with self._hold_lock:
+                    if not self._hold_active:
+                        return
+            await live.hold_activity(phase)
+            if phase == "up":
+                if self._wake_word_daemon:
+                    resume_fn = getattr(self._wake_word_daemon, "resume", None)
+                    if callable(resume_fn):
+                        try:
+                            resume_fn()
+                        except Exception:
+                            pass
+                with self._hold_lock:
+                    self._hold_active = False
+            return
+
         if phase == "down":
             with self._hold_lock:
                 if self._hold_active or capture.is_capturing() or getattr(self, "_mic_toggling", False):
@@ -801,6 +995,16 @@ class OverlayIntegration:
                 self._hold_active = False
 
     async def _handle_mic_toggle_inner(self, action: str) -> None:
+        live = getattr(self, "_live_session", None)
+        if live is not None and live.connected and not live.private_mode:
+            # HUD click-to-talk maps onto Gemini Live activity signals.
+            if action == "mic_stop":
+                await live.hold_activity("up")
+            else:
+                await live.toggle_activity()
+            self.set_state("listening" if live.activity_active else "thinking")
+            return
+
         if self._tts_engine and self._tts_engine.is_speaking():
             await self._handle_control("stop_speaking")
             if action == "mic_stop":

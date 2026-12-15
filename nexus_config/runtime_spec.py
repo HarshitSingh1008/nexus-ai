@@ -114,6 +114,20 @@ class AudioSpec(BaseModel):
     hold_to_talk_hotkey: str = Field("right_alt", min_length=1)
 
 
+class LiveSpec(BaseModel):
+    """Native full-duplex Gemini Live audio/vision spine configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    model: str = Field("gemini-4-live", min_length=1)
+    fallback_model: str = Field("gemini-3.8-live", min_length=1)
+    voice: str = Field("Puck", min_length=1)
+    thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"] = "MINIMAL"
+    affective_dialog: bool = False
+    vision_enabled: bool = False
+
+
 class UISpec(BaseModel):
     """Desktop HUD, overlay bridge, and local OpenAI endpoint settings."""
 
@@ -187,6 +201,7 @@ class NexusRuntimeSpec(BaseModel):
     learning: LearningSpec = Field(default_factory=LearningSpec)
     persona: PersonaSpec = Field(default_factory=PersonaSpec)
     privacy: PrivacySpec = Field(default_factory=PrivacySpec)
+    live: LiveSpec = Field(default_factory=LiveSpec)
 
 
 def resolve_toml_path(config_path: Optional[Path] = None) -> Optional[Path]:
@@ -268,6 +283,7 @@ def render_runtime_toml(
     _emit_section("learning", spec.learning.model_dump())
     _emit_section("persona", spec.persona.model_dump())
     _emit_section("privacy", spec.privacy.model_dump())
+    _emit_section("live", spec.live.model_dump())
     return "\n".join(lines).rstrip() + "\n"
 
 

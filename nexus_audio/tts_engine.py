@@ -18,6 +18,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import logging
 import os
 import queue
+import shutil
 import sys
 import tempfile
 import threading
@@ -149,6 +150,13 @@ def _decode_mp3_to_pcm(mp3_path: str) -> Optional[bytes]:
     
     Uses pydub with ffmpeg if available, falls back to None.
     """
+    # pydub's MP3 decoder shells out to ffmpeg/ffprobe. Do not import pydub
+    # unless both binaries exist, otherwise PyInstaller builds without ffmpeg
+    # emit NeedDownloadError/FileNotFoundError on every synthesis.
+    if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+        logger.debug("MP3 decode skipped: ffmpeg/ffprobe not available on PATH")
+        return None
+
     try:
         from pydub import AudioSegment
         

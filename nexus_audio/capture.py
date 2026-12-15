@@ -620,7 +620,8 @@ class _CaptureSession:
                         self._pre_speech_buffer.pop(0)
                     if len(self._calib_rms) >= self._calib_frames_target:
                         sorted_rms = sorted(self._calib_rms)
-                        self._noise_floor = sorted_rms[len(sorted_rms) // 2]
+                        # Cap the learned floor so a noisy room cannot desensitize VAD.
+                        self._noise_floor = min(sorted_rms[len(sorted_rms) // 2], 0.0018)
                         self._calibrated = True
                         logger.info(
                             "Mic noise floor calibrated: %.5f (start>=%.5f, stop>=%.5f)",

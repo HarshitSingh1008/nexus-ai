@@ -18,8 +18,10 @@ if toml_file.exists():
     datas.append((str(toml_file), '.'))
 
 datas += collect_data_files('chromadb')
+datas += collect_data_files('google.genai')
 
 hiddenimports = [
+    'nexus_brain.live_session',
     'onnxruntime',
     'onnxruntime.capi.onnxruntime_pybind11_state',
     'nexus_ui.webview_app',
@@ -81,6 +83,7 @@ hiddenimports = [
     'chromadb.telemetry.product.events',
 ]
 hiddenimports += collect_submodules('chromadb')
+hiddenimports += collect_submodules('google.genai')
 
 a = Analysis(
     ['main.py'],
