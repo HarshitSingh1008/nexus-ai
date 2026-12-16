@@ -767,8 +767,6 @@ class LLMRouter:
                     duration_ms=(time.perf_counter() - start) * 1000,
                 )
 
-        request_tags = {"role": resolved_role, "prefer_provider": prefer_provider or "auto"}
-
         model_order = await asyncio.to_thread(self._get_model_order, resolved_role)
         if prefer_provider == "ollama":
             model_order = self._get_lane_local_models(resolved_role)

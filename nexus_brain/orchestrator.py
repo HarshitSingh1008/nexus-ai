@@ -18,10 +18,35 @@ import time
 from enum import Enum
 from typing import Optional, Dict, Any, List, Tuple
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 from nexus_config.settings import get_settings
 from nexus_config.audit_logger import get_audit_logger
 from typing import TypedDict
+from nexus_brain.timing import get_tracer
+from nexus_brain.events import (
+    get_event_bus,
+    UIState,
+    ToolResult,
+    emit_ui_text_delta,
+    emit_ui_text_final,
+    emit_ui_state,
+    emit_user_message,
+    emit_tool_call,
+    emit_tool_result,
+)
+from nexus_tools.registry import (
+    get_tool_registry,
+    is_tool_output_success,
+)
+from nexus_audio.audio_processor import extract_ready_sentences
+from nexus_audio.tts_engine import get_tts_engine
+from nexus_brain.persona import (
+    build_voice_persona_prompt,
+    format_fast_reply,
+    get_conversational_temperature,
+    get_planning_temperature,
+)
 
 class NexusState(TypedDict, total=False):
     user_input: str
@@ -51,31 +76,6 @@ def create_initial_state(user_input: str = "", session_id: str = "", input_type:
     }
     state.update(kwargs)
     return state
-
-from nexus_brain.timing import get_tracer
-from nexus_brain.events import (
-    get_event_bus,
-    UIState,
-    ToolResult,
-    emit_ui_text_delta,
-    emit_ui_text_final,
-    emit_ui_state,
-    emit_user_message,
-    emit_tool_call,
-    emit_tool_result,
-)
-from nexus_tools.registry import (
-    get_tool_registry,
-    is_tool_output_success,
-)
-from nexus_audio.audio_processor import extract_ready_sentences
-from nexus_audio.tts_engine import get_tts_engine
-from nexus_brain.persona import (
-    build_voice_persona_prompt,
-    format_fast_reply,
-    get_conversational_temperature,
-    get_planning_temperature,
-)
 
 logger = logging.getLogger("nexus.orchestrator")
 
@@ -728,7 +728,7 @@ class AgentOrchestrator:
             await emit_ui_state(UIState.THINKING, f"Running {len(steps)} quick actions...", request_id)
             results = []
             opened_app = False
-            for i, step in enumerate(steps):
+            for step in steps:
                 s_tool = str(step.get("tool_name") or "")
                 s_args = dict(step.get("tool_args") or {})
                 # Smart settle delay: after opening an app, give the window a moment
@@ -739,8 +739,9 @@ class AgentOrchestrator:
                 if s_tool == "__local_clock__":
                     mode = str((s_args or {}).get("mode") or "time").lower()
                     txt = self._local_clock_response({"mode": mode})
-                    class _R: success=True; result=txt; error=None; verified=True
-                    res = _R()
+                    res = SimpleNamespace(
+                        success=True, result=txt, error=None, verified=True
+                    )
                 else:
                     res = await self._execute_tool_verified(request_id, s_tool, s_args)
                 ok = bool(getattr(res, "success", False))
@@ -782,10 +783,12 @@ class AgentOrchestrator:
                     else:
                         names.append(s.get("intent") or t)
                 if names:
-                    seen = set(); compact = []
+                    seen = set()
+                    compact = []
                     for n in names:
                         if n not in seen:
-                            compact.append(n); seen.add(n)
+                            compact.append(n)
+                            seen.add(n)
                     response = "Done - " + ", then ".join(compact[:4]) + "."
                 else:
                     response = "Done."
@@ -810,8 +813,9 @@ class AgentOrchestrator:
             # Handle locally (no registry tool)
             mode = str((tool_args or {}).get("mode") or "time").lower()
             txt = self._local_clock_response({"mode": mode})
-            class _R: success=True; result=txt; error=None; verified=True
-            result = _R()
+            result = SimpleNamespace(
+                success=True, result=txt, error=None, verified=True
+            )
         else:
             result = await self._execute_tool_verified(request_id, tool_name, tool_args)
 

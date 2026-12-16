@@ -255,7 +255,13 @@ def _macos_window_manager(action, window_title, x, y, width, height):
             return windowList
         end tell
         '''
-        result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=10)
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         windows = []
         for line in result.stdout.strip().split(","):
             if line.strip():
@@ -298,7 +304,13 @@ def _macos_window_manager(action, window_title, x, y, width, height):
             return json.dumps({"success": False, "result": None, "error": f"Action '{action}' not supported on macOS"})
         
         try:
-            subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=5)
+            subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             return json.dumps({"success": True, "result": f"{action} performed on {window_title}", "error": None})
         except Exception as e:
             return json.dumps({"success": False, "result": None, "error": str(e)})
@@ -312,7 +324,10 @@ def _linux_window_manager(action, window_title, x, y, width, height):
         if action == "list":
             result = subprocess.run(
                 ["wmctrl", "-l"],
-                capture_output=True, text=True, timeout=5
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             windows = []
             for line in result.stdout.strip().split("\n"):
@@ -332,13 +347,25 @@ def _linux_window_manager(action, window_title, x, y, width, height):
         elif action == "focus":
             if not window_title:
                 return json.dumps({"success": False, "result": None, "error": "window_title required"})
-            subprocess.run(["wmctrl", "-a", window_title], capture_output=True, text=True, timeout=5)
+            subprocess.run(
+                ["wmctrl", "-a", window_title],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             return json.dumps({"success": True, "result": f"Focused: {window_title}", "error": None})
         
         elif action == "close":
             if not window_title:
                 return json.dumps({"success": False, "result": None, "error": "window_title required"})
-            subprocess.run(["wmctrl", "-c", window_title], capture_output=True, text=True, timeout=5)
+            subprocess.run(
+                ["wmctrl", "-c", window_title],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             return json.dumps({"success": True, "result": f"Closed: {window_title}", "error": None})
         
         else:

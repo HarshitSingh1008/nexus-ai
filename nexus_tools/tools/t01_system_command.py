@@ -236,7 +236,7 @@ def run_system_command(
             )
             if k in os.environ
         }
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if is_shell_wrapper else 0
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
         proc = subprocess.run(
             cmd_list,

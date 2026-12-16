@@ -336,7 +336,11 @@ def _launch_via_popen_detached(cmd: List[str]) -> Optional[int]:
     DETACHED_PROCESS = 0x00000008
     CREATE_NEW_PROCESS_GROUP = 0x00000200
     
-    flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    flags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        | DETACHED_PROCESS
+        | CREATE_NEW_PROCESS_GROUP
+    )
     
     try:
         proc = subprocess.Popen(
@@ -359,7 +363,7 @@ def _launch_via_shell_start(app_name: str) -> bool:
     try:
         subprocess.Popen(
             ["cmd", "/c", "start", "", app_name],
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

@@ -9,6 +9,7 @@ pydantic-settings>=2.1.0,<3.0.0
 
 # ── Vector Store & Memory ──────────────────────────────────────────────────
 chromadb>=0.4.22,<0.5.0
+requests>=2.31.0,<3.0.0  # transitive dep for chromadb; removed in Upgrade #5
 sentence-transformers>=2.2.0,<3.0.0
 
 # ── Audio & Voice ──────────────────────────────────────────────────────────

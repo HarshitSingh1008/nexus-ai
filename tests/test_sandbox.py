@@ -11,9 +11,7 @@ Tests for the SecureSandbox class covering:
 - Memory limits
 """
 
-import pytest
 import json
-import os
 import sys
 
 

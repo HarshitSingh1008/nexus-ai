@@ -40,7 +40,7 @@ _TOOL_SYNONYMS: Dict[str, str] = {
     "web_fetch": "fetch url webpage scrape html article download website link content",
     "browser_ghost": "browser webpage site chrome click button fill form login playwright automate web tab",
     "desktop_automation": "click mouse type text hotkey shortcut press key coordinates gui input desktop",
-    "python_interpreter": "python math calculate compute script code evaluate formula plot statistics json",
+    "python_interpreter": "python math calculate compute script code evaluate formula plot statistics json pdf document image csv excel powerpoint",
     "document_builder": "document word docx pdf report powerpoint pptx slides deck build file",
     "pdf_reader": "pdf read extract pages contract invoice resume document text",
     "window_manager": "window snap left right minimize maximize switch focus foreground resize close",
@@ -68,15 +68,12 @@ _TOOL_SYNONYMS: Dict[str, str] = {
     "walkthrough": "walkthrough tutorial steps guide record replay app ui",
     "focus_guard": "focus pomodoro distraction block site unblock timer concentrate",
     "chief_of_staff": "brief morning capture vault todo task deadline notes priority",
-    "knowledge_memory": "knowledge graph entity relation connect project person graph recall",
-    "device_control": "volume mute unmute brightness dark mode light mode screenshot lock screen media",
+    "knowledge_memory": "knowledge graph entity relation connect project person graph recall facts USER.md profile vector clipboard remember notes",
+    "device_control": "volume mute unmute brightness dark mode light mode screenshot lock screen media system monitor cpu ram memory battery startup",
     "approval_guard": "approval approve deny permission pending guard confirmation",
     "security_recon": "security recon vulnerability port scan scope domain header check",
     "web_tools": "search web news latest fetch url webpage extract http api request weather forecast temperature browser playwright site",
     "personal_ops": "email inbox draft calendar event meeting scheduler reminder deadline brief todo focus pomodoro approval",
-    "device_control": "volume mute brightness lock system monitor cpu ram memory battery startup media",
-    "knowledge_memory": "facts USER.md profile knowledge graph vector recall clipboard remember notes entity relation",
-    "python_interpreter": "python math calculate compute script code evaluate formula plot statistics json pdf document image csv excel powerpoint",
 }
 
 

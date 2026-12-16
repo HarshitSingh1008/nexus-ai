@@ -245,7 +245,9 @@ def main():
             )
             if args.webview_dev:
                 cmd.append("--dev")
-            overlay_proc = subprocess.Popen(cmd)
+            overlay_proc = subprocess.Popen(
+                cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
             logger.info("Web UI process launched early (PID: %d)", overlay_proc.pid)
         except Exception as e:
             logger.warning("Early overlay launch skipped: %s", e)
@@ -482,7 +484,9 @@ def _run_overlay_ui(orchestrator, overlay_integration, overlay_proc=None, dev: b
         if dev:
             cmd.append("--dev")
 
-        overlay_proc = subprocess.Popen(cmd)
+        overlay_proc = subprocess.Popen(
+            cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
         logger.info("Web UI process started (PID: %d)", overlay_proc.pid)
 
     try:

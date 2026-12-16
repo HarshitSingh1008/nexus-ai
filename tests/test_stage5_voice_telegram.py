@@ -160,7 +160,6 @@ class TestQuietMicCalibrationAndAutoGain:
         assert all(-32768 <= s <= 32767 for s in unpacked)
 
     def test_capture_session_adaptive_noise_floor_detects_quiet_speech(self, monkeypatch):
-        import queue
         import struct
         from nexus_audio.capture import AudioConfig, AudioCapture, VadDetector, _CaptureSession
 

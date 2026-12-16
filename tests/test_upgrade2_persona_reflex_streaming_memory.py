@@ -282,7 +282,7 @@ class TestPersistentMemoryAndWebViewCacheBusting:
             await asyncio.sleep(0.05)
             return st
 
-        state = asyncio.run(_run_and_flush())
+        asyncio.run(_run_and_flush())
         assert "Persistent Memory" in captured_prompts[0]
         assert "User builds desktop AI agents on Windows" in captured_prompts[0]
         assert "Prefers crisp spoken answers" in captured_prompts[0]

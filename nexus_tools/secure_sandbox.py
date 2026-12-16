@@ -86,6 +86,7 @@ def run_in_subprocess(code_str: str, timeout: int = 30, max_memory_mb: int = 512
             text=True,
             timeout=timeout,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return {
             "success": proc.returncode == 0,

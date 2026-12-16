@@ -7,7 +7,6 @@ Optimized for CPU-only operation on low-power hardware.
 """
 
 import logging
-import math
 import re
 import struct
 from typing import Tuple, List, Optional

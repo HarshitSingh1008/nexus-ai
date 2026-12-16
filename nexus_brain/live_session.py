@@ -16,7 +16,6 @@ this class is only instantiated when `[live].enabled = true`.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import io
 import logging
 import os
@@ -25,9 +24,9 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from websockets.exceptions import ConnectionClosed
 
@@ -396,12 +395,20 @@ class GeminiLiveSession:
 
         self._running = False
         self._private_mode = False
+        self._state = "idle"
         self._activity_active = False
         self._activity_generation = 0
         self._auto_stop_on_silence = False
         self._activity_started_at = 0.0
-        self._speech_duration_s = 0.0
-        self._silence_duration_s = 0.0
+        self._speech_seen = False
+        self._speech_ms = 0
+        self._silence_ms = 0
+        self._listen_started_at = 0.0
+        self.max_listen_s = 20.0
+        self.thinking_timeout_s = 12.0
+        self._last_server_message_at = 0.0
+        self._thinking_started_at = 0.0
+        self._thinking_watchdog_task: Optional[asyncio.Task] = None
         self._click_vad: Optional[Any] = None
         self._click_vad_initialized = False
         self._receive_task: Optional[asyncio.Task] = None
@@ -447,13 +454,68 @@ class GeminiLiveSession:
     def _set_state(self, state: str) -> None:
         if state not in VALID_STATES:
             return
+        self._state = state
+        if state != "thinking":
+            self._cancel_thinking_watchdog()
         self._emit("on_state", state)
+
+    def _cancel_thinking_watchdog(self) -> None:
+        task = self._thinking_watchdog_task
+        self._thinking_watchdog_task = None
+        if task is None or task.done():
+            return
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is not current:
+            loop = task.get_loop()
+            if loop.is_running():
+                if current is None:
+                    loop.call_soon_threadsafe(task.cancel)
+                else:
+                    task.cancel()
+
+    def _start_thinking_watchdog(self) -> None:
+        self._cancel_thinking_watchdog()
+        self._thinking_started_at = time.monotonic()
+        self._last_server_message_at = self._thinking_started_at
+        self._thinking_watchdog_task = asyncio.create_task(
+            self._thinking_watchdog(), name="nexus-live-thinking-watchdog"
+        )
+
+    async def _thinking_watchdog(self) -> None:
+        try:
+            await asyncio.sleep(self.thinking_timeout_s)
+            if not self._running or self._state != "thinking":
+                return
+            logger.warning(
+                "Gemini Live produced no response within %.1fs; resetting thinking state",
+                self.thinking_timeout_s,
+            )
+            if self._thinking_watchdog_task is asyncio.current_task():
+                self._thinking_watchdog_task = None
+            self._set_state("idle")
+            if (
+                self._session is not None
+                and self._last_server_message_at <= self._thinking_started_at
+            ):
+                reason = RuntimeError(
+                    "Gemini Live receive loop had no server activity during thinking watchdog"
+                )
+                logger.warning("%s; dropping session for reconnect", reason)
+                await self._handle_disconnect(reason)
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._thinking_watchdog_task is asyncio.current_task():
+                self._thinking_watchdog_task = None
 
     def _status(self) -> Dict[str, Any]:
         return {
             "type": "live_status",
             "enabled": self.config.enabled and not self._private_mode,
-            "connected": bool(self._session),
+            "connected": self.connected,
             "private_mode": self._private_mode,
             "model": self._active_model,
             "voice": self.config.voice,
@@ -477,7 +539,13 @@ class GeminiLiveSession:
 
     @property
     def connected(self) -> bool:
-        return self._session is not None
+        return bool(
+            self._session is not None
+            and self._receive_task is not None
+            and not self._receive_task.done()
+            and self._audio_task is not None
+            and not self._audio_task.done()
+        )
 
     @property
     def private_mode(self) -> bool:
@@ -503,7 +571,7 @@ class GeminiLiveSession:
         if self.quota_cooldown_active:
             self._emit_status()
             return False
-        if self._session is not None and self._running:
+        if self.connected and self._running:
             self._emit_status()
             return True
         if not self.config.api_key:
@@ -516,6 +584,8 @@ class GeminiLiveSession:
             for task in (self._receive_task, self._audio_task)
             if task is not None and task is not asyncio.current_task() and not task.done()
         ]
+        if old_tasks:
+            self._running = False
         for task in old_tasks:
             task.cancel()
         if old_tasks:
@@ -523,6 +593,8 @@ class GeminiLiveSession:
         self._receive_task = None
         self._audio_task = None
         await self._close_session()
+        if self._state != "idle":
+            self._set_state("idle")
         self._setup_ready.clear()
 
         try:
@@ -635,6 +707,7 @@ class GeminiLiveSession:
         for task in (
             self._audio_task,
             self._receive_task,
+            self._thinking_watchdog_task,
             self._vision_task,
             *tuple(self._memory_tasks),
         ):
@@ -653,6 +726,7 @@ class GeminiLiveSession:
 
         self._receive_task = None
         self._audio_task = None
+        self._thinking_watchdog_task = None
         self._vision_task = None
         await self._close_session()
         self._stop_output_stream()
@@ -680,6 +754,25 @@ class GeminiLiveSession:
     # ── Inbound Gemini Live stream ─────────────────────────────────────────────
 
     async def _receive_loop(self) -> None:
+        try:
+            await self._receive_messages()
+        except asyncio.CancelledError:
+            if self._running and self._session is not None:
+                reason = RuntimeError("Gemini Live receive loop was cancelled unexpectedly")
+                logger.warning("%s; dropping session for reconnect", reason)
+                await asyncio.shield(self._handle_disconnect(reason))
+            raise
+        except Exception as exc:
+            logger.warning("Gemini Live receive loop exited unexpectedly: %s", exc)
+            if self._running and self._session is not None:
+                await self._handle_disconnect(exc)
+        finally:
+            if self._running and self._session is not None:
+                reason = RuntimeError("Gemini Live receive loop exited unexpectedly")
+                logger.warning("%s; dropping session for reconnect", reason)
+                await self._handle_disconnect(reason)
+
+    async def _receive_messages(self) -> None:
         """
         Keep consuming messages across every turn.
 
@@ -745,6 +838,7 @@ class GeminiLiveSession:
     async def _handle_disconnect(self, reason: Optional[BaseException] = None) -> None:
         """Close a dead Live session and mark it disconnected for auto-reconnect."""
         async with self._connect_lock:
+            self._cancel_thinking_watchdog()
             if reason is not None and self._is_invalid_resumption_error(reason):
                 self._resumption_handle = None
             self._activity_active = False
@@ -762,6 +856,7 @@ class GeminiLiveSession:
     async def _handle_message(self, message: Any) -> None:
         if message is None:
             return
+        self._last_server_message_at = time.monotonic()
         if getattr(message, "setup_complete", None):
             self._setup_ready.set()
             self._set_state("idle")
@@ -773,6 +868,7 @@ class GeminiLiveSession:
         tool_call = getattr(message, "tool_call", None)
         calls = list(getattr(tool_call, "function_calls", None) or [])
         if calls:
+            self._cancel_thinking_watchdog()
             await self._dispatch_tool_calls(calls)
 
         resumption = getattr(message, "session_resumption_update", None)
@@ -789,23 +885,28 @@ class GeminiLiveSession:
             return
 
         if getattr(content, "interrupted", False):
+            self._cancel_thinking_watchdog()
             self.flush_playback()
             self._set_state("idle")
             return
 
         has_output_transcription = self._handle_transcriptions(content)
+        if has_output_transcription:
+            self._cancel_thinking_watchdog()
 
         model_turn = getattr(content, "model_turn", None)
         for part in list(getattr(model_turn, "parts", None) or []):
             inline = getattr(part, "inline_data", None)
             data = getattr(inline, "data", None) if inline else None
             if data:
+                self._cancel_thinking_watchdog()
                 self.enqueue_audio(bytes(data))
             text = getattr(part, "text", None)
             if text and not has_output_transcription:
                 self._assistant_text += text
 
         if getattr(content, "turn_complete", False):
+            self._cancel_thinking_watchdog()
             self._output_turn_started = False
             self._mark_output_turn_complete()
             self._schedule_memory_extraction()
@@ -1027,28 +1128,49 @@ class GeminiLiveSession:
         if not self._auto_stop_on_silence or not self._activity_active:
             return None
 
-        elapsed = time.monotonic() - self._activity_started_at
-        frame_duration = min(len(frame) / (16000 * 2), 0.03) if frame else 0.0
+        elapsed = time.monotonic() - self._listen_started_at
+        if elapsed >= self.max_listen_s:
+            return "max_listen"
         if frame:
             if self._is_speech_frame(frame):
-                self._speech_duration_s += frame_duration
-                self._silence_duration_s = 0.0
-            elif self._speech_duration_s >= 0.15:
-                self._silence_duration_s += frame_duration
+                self._speech_seen = True
+                self._speech_ms += 30
+                self._silence_ms = 0
+            elif self._speech_ms >= 150:
+                self._silence_ms += 30
 
-        if self._speech_duration_s >= 0.15:
-            if self._silence_duration_s >= self.config.silence_stop_s:
+        if self._speech_seen and self._speech_ms >= 150:
+            if self._silence_ms >= self.config.silence_stop_s * 1000:
                 return "silence"
-        elif elapsed >= self.config.no_speech_timeout_s:
+        elif self._speech_ms < 150 and elapsed >= self.config.no_speech_timeout_s:
             return "no_speech"
         return None
 
     async def _finish_auto_stop(self, reason: str) -> None:
         await self.hold_activity("up")
-        if reason == "no_speech":
+        if reason in ("no_speech", "max_listen"):
             self._set_state("idle")
 
     async def _audio_pump_loop(self) -> None:
+        try:
+            await self._run_audio_pump()
+        except asyncio.CancelledError:
+            if self._running and self._session is not None:
+                reason = RuntimeError("Gemini Live audio pump was cancelled unexpectedly")
+                logger.warning("%s; dropping session for reconnect", reason)
+                await asyncio.shield(self._handle_disconnect(reason))
+            raise
+        except Exception as exc:
+            logger.warning("Gemini Live audio pump exited unexpectedly: %s", exc)
+            if self._running and self._session is not None:
+                await self._handle_disconnect(exc)
+        finally:
+            if self._running and self._session is not None:
+                reason = RuntimeError("Gemini Live audio pump exited unexpectedly")
+                logger.warning("%s; dropping session for reconnect", reason)
+                await self._handle_disconnect(reason)
+
+    async def _run_audio_pump(self) -> None:
         capture = self._get_audio_capture()
         if capture is None:
             return
@@ -1155,6 +1277,11 @@ class GeminiLiveSession:
         if phase == "down":
             if self._activity_active:
                 return
+            self._cancel_thinking_watchdog()
+            self._speech_seen = False
+            self._speech_ms = 0
+            self._silence_ms = 0
+            self._listen_started_at = time.monotonic()
             await self._wait_setup_ready()
             if self._session is not session:
                 return
@@ -1169,9 +1296,7 @@ class GeminiLiveSession:
             self._drain_mic_frames()
             self._activity_active = True
             self._auto_stop_on_silence = bool(auto_stop)
-            self._activity_started_at = time.monotonic()
-            self._speech_duration_s = 0.0
-            self._silence_duration_s = 0.0
+            self._activity_started_at = self._listen_started_at
             self._set_state("listening")
         elif phase == "up":
             if not self._activity_active:
@@ -1186,6 +1311,7 @@ class GeminiLiveSession:
             except Exception as exc:
                 logger.debug("Live activity_end failed: %s", exc)
             self._set_state("thinking")
+            self._start_thinking_watchdog()
         self._emit_status()
 
     async def toggle_activity(self) -> bool:

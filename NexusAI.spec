@@ -99,7 +99,7 @@ a = Analysis(
         'nexus_cloud_backend', 'nexus_enterprise', 'nexus_billing',
         'langchain', 'langgraph', 'langchain_core', 'langchain_groq', 'langchain_openai',
         'customtkinter', 'tkinter', 'matplotlib', 'docx', 'pptx', 'openpyxl',
-        'pypdf2', 'pytesseract', 'plyer', 'click', 'aiohttp', 'requests',
+        'pypdf2', 'pytesseract', 'plyer', 'click', 'aiohttp',
         'beautifulsoup4', 'readability_lxml', 'posthog', 'python_dotenv',
     ],
     noarchive=False,

@@ -573,6 +573,8 @@ class ToolRegistry(ServiceBase):
         Returns:
             Sorted list of tool names.
         """
+        if not self._builtins_loaded:
+            self.load_builtin_tools()
         with self._lock:
             if source:
                 return sorted([

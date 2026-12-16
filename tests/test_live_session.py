@@ -26,6 +26,12 @@ from nexus_config.runtime_spec import LiveSpec, NexusRuntimeSpec
 from nexus_tools.tools.t01_system_command import run_system_command
 
 
+def test_fresh_tool_registry_lists_exact_canonical_surface():
+    from nexus_tools.registry import ToolRegistry
+
+    assert len(ToolRegistry().list_tools()) == 12
+
+
 class _FakeStream:
     def __init__(self):
         self.aborts = 0
@@ -547,6 +553,21 @@ async def test_private_mode_disconnects_and_blocks_screen_frames(monkeypatch):
     await live.stop()
 
 
+async def test_connected_requires_live_receive_and_audio_tasks():
+    live, fake, _connect, _client = _make_session()
+    assert await live.start() is True
+    assert live.connected is True
+    await asyncio.sleep(0.01)
+
+    receive_task = live._receive_task
+    receive_task.cancel()
+    await asyncio.gather(receive_task, return_exceptions=True)
+
+    assert live.connected is False
+    assert fake.closed is True
+    await live.stop()
+
+
 # ── 5. Windows PowerShell command parsing regression ──────────────────────────
 
 
@@ -782,6 +803,55 @@ async def test_click_to_talk_no_speech_timeout_returns_to_idle():
     assert live.activity_active is False
     assert states[-1] == "idle"
     assert any("activity_end" in call for call in fake.realtime)
+    await live.stop()
+
+
+async def test_click_to_talk_max_listen_time_ends_stuck_listening():
+    capture = _QueuedCapture()
+    cfg = LiveRuntimeConfig(api_key="test-key", no_speech_timeout_s=60.0)
+    states = []
+    live, fake, _connect, _client = _make_session(
+        cfg=cfg,
+        capture=capture,
+        callbacks=LiveSessionCallbacks(on_state=states.append),
+    )
+    live.max_listen_s = 0.06
+    assert await live.start() is True
+    for _ in range(50):
+        if capture.live_queue is not None:
+            break
+        await asyncio.sleep(0.01)
+    assert capture.live_queue is not None
+
+    assert await live.toggle_activity() is True
+    for _ in range(50):
+        if not live.activity_active:
+            break
+        await asyncio.sleep(0.01)
+
+    assert live.activity_active is False
+    assert states[-1] == "idle"
+    assert any("activity_end" in call for call in fake.realtime)
+    await live.stop()
+
+
+async def test_thinking_watchdog_resets_state_and_drops_unresponsive_session(caplog):
+    states = []
+    live, fake, _connect, _client = _make_session(
+        callbacks=LiveSessionCallbacks(on_state=states.append)
+    )
+    live.thinking_timeout_s = 0.2
+    assert await live.start() is True
+
+    await live.hold_activity("down")
+    await live.hold_activity("up")
+    assert states[-1] == "thinking"
+    await asyncio.sleep(0.25)
+
+    assert states[-1] == "idle"
+    assert fake.closed is True
+    assert live.connected is False
+    assert "Gemini Live produced no response" in caplog.text
     await live.stop()
 
 
