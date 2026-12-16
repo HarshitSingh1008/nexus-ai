@@ -90,6 +90,7 @@ voice = "Puck"
 thinking_level = "MINIMAL"
 affective_dialog = false
 vision_enabled = false
+proactive_video_enabled = true
 google_search_grounding = false
 silence_stop_s = 0.8
 no_speech_timeout_s = 6.0

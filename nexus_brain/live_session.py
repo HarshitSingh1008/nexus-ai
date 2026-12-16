@@ -122,6 +122,7 @@ class LiveRuntimeConfig:
     thinking_level: str = "MINIMAL"
     affective_dialog: bool = False
     vision_enabled: bool = False
+    proactive_video_enabled: bool = True
     google_search_grounding: bool = False
     silence_stop_s: float = 0.8
     no_speech_timeout_s: float = 6.0
@@ -161,6 +162,7 @@ class LiveRuntimeConfig:
             thinking_level=str(getattr(live, "thinking_level", "MINIMAL") or "MINIMAL").upper(),
             affective_dialog=bool(getattr(live, "affective_dialog", False)),
             vision_enabled=bool(getattr(live, "vision_enabled", False)),
+            proactive_video_enabled=bool(getattr(live, "proactive_video_enabled", True)),
             google_search_grounding=bool(
                 getattr(live, "google_search_grounding", False)
             ),
@@ -324,6 +326,7 @@ def build_live_connect_config(
     spec: LiveRuntimeConfig,
     *,
     resumption_handle: Optional[str] = None,
+    vision_watch_enabled: Optional[bool] = None,
 ) -> Any:
     """
     Build a schema-clean `LiveConnectConfig`.
@@ -363,6 +366,26 @@ def build_live_connect_config(
         kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=level)
     if spec.affective_dialog:
         kwargs["enable_affective_dialog"] = True
+
+    if hasattr(types, "ProactivityConfig"):
+        watch_on = bool(spec.vision_enabled if vision_watch_enabled is None else vision_watch_enabled)
+        pro_video = bool(watch_on and getattr(spec, "proactive_video_enabled", True))
+        try:
+            kwargs["proactivity"] = types.ProactivityConfig(
+                proactive_audio=True,
+                proactive_video=pro_video,
+            )
+        except TypeError:
+            kwargs["proactivity"] = types.ProactivityConfig(proactive_audio=True)
+
+    turn_cov = getattr(types, "TurnCoverage", None)
+    if turn_cov is not None and hasattr(turn_cov, "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO"):
+        try:
+            rt_cfg = kwargs.get("realtime_input_config")
+            if rt_cfg is not None and hasattr(rt_cfg, "turn_coverage"):
+                rt_cfg.turn_coverage = turn_cov.TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO
+        except Exception:
+            pass
 
     return types.LiveConnectConfig(**kwargs)
 

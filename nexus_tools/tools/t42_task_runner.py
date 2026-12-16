@@ -105,7 +105,18 @@ def task_runner(
                 summary = await _summarize_once({"summary": tail[-12000:]})
                 return {"summary": summary, "tail": tail[-12000:]}
 
-            workers = {"disk_scan": disk_worker, "log_watch": log_worker, "command": command_worker, "agent": agent_worker}
+            async def superhuman_worker(meta):
+                from nexus_brain.superhuman_controller import SuperhumanController
+                goal = str(meta.get("goal") or meta.get("prompt") or title or "")
+                return await SuperhumanController().run(goal, metadata=meta)
+
+            workers = {
+                "disk_scan": disk_worker,
+                "log_watch": log_worker,
+                "command": command_worker,
+                "agent": agent_worker,
+                "superhuman": superhuman_worker,
+            }
             if kind not in workers:
                 return json.dumps({"success": False, "error": f"Unknown job_type: {kind}"})
             tid = kernel.spawn_layer(title or kind, resource_type, workers[kind], metadata=params)
@@ -152,6 +163,13 @@ def task_runner(
             from nexus_memory.memory_store import get_memory_store
             rows = get_memory_store().recall_tasks(query or "", hours_back=hours_back, limit=limit)
             return json.dumps({"success": True, "tasks": rows}, ensure_ascii=False)
+        if action == "sandbox_start":
+            from nexus_tools.live_sandbox import get_live_sandbox
+            name = str(params.get("name") or title or "default")
+            return json.dumps(get_live_sandbox().start(name), ensure_ascii=False)
+        if action == "sandbox_stop":
+            from nexus_tools.live_sandbox import get_live_sandbox
+            return json.dumps(get_live_sandbox().stop(), ensure_ascii=False)
         return json.dumps({"success": False, "error": f"Unknown action: {action}"})
     except Exception as exc:
         return json.dumps({"success": False, "error": f"{type(exc).__name__}: {exc}"})

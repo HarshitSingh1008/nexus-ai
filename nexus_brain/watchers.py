@@ -180,7 +180,7 @@ async def watch_screen_region_settle(
                 shot = sct.grab(monitor)
                 image = Image.frombytes("RGB", shot.size, shot.rgb).resize((64, 36))
             if previous is not None:
-                diff = sum(abs(a - b) for pa, pb in zip(previous.getdata(), image.getdata()) for a, b in zip(pa, pb))
+                diff = sum(abs(a - b) for pa, pb in zip(previous.getdata(), image.getdata(), strict=False) for a, b in zip(pa, pb, strict=False))
                 diff /= max(1, 64 * 36 * 3)
                 if diff < diff_threshold:
                     if stable_since is not None and time.monotonic() - stable_since >= stable_s:

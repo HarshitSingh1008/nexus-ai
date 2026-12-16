@@ -93,6 +93,8 @@ def desktop_automation(
     window_title: Optional[str] = None,
     width: Optional[int] = None,
     height: Optional[int] = None,
+    shapes: Optional[List[Dict[str, Any]]] = None,
+    preset: Optional[str] = None,
 ) -> str:
     """
     Control mouse and keyboard for desktop GUI automation and Windows UIA controls.
@@ -650,7 +652,41 @@ def desktop_automation(
                 result = f"Released key: {text}"
                 verified = True
                 post_state = {"key": text, "state": "up"}
-            
+
+            elif action == "canvas_annotate":
+                from nexus_ui.canvas_overlay import get_canvas_overlay
+                res = get_canvas_overlay().annotate(shapes or [])
+                return json.dumps({
+                    "success": bool(res.get("success")),
+                    "result": res,
+                    "error": res.get("error"),
+                    "verified": True,
+                    "post_state": res,
+                })
+
+            elif action == "canvas_mode":
+                from nexus_ui.canvas_overlay import get_canvas_overlay
+                canvas_m = (mode or target or "click_through").strip().lower()
+                res = get_canvas_overlay().set_mode(canvas_m, preset=preset)  # type: ignore[arg-type]
+                return json.dumps({
+                    "success": bool(res.get("success")),
+                    "result": res,
+                    "error": res.get("error"),
+                    "verified": bool(res.get("success")),
+                    "post_state": res,
+                })
+
+            elif action == "canvas_clear":
+                from nexus_ui.canvas_overlay import get_canvas_overlay
+                res = get_canvas_overlay().clear()
+                return json.dumps({
+                    "success": bool(res.get("success")),
+                    "result": res,
+                    "error": res.get("error"),
+                    "verified": True,
+                    "post_state": res,
+                })
+
             else:
                 return json.dumps({
                     "success": False, "result": None, "verified": False, "post_state": {},

@@ -901,6 +901,19 @@ class OverlayIntegration:
                 "broadcast": broadcast,
             }
 
+        if action.startswith("canvas_user_input:"):
+            raw_json = action[len("canvas_user_input:") :].strip()
+            try:
+                parsed = json.loads(raw_json) if raw_json else {}
+            except Exception:
+                parsed = {}
+            if live is not None and live.connected and hasattr(live, "send_text_turn"):
+                try:
+                    await live.send_text_turn(f"[Canvas User Input] {json.dumps(parsed)}")
+                except Exception:
+                    pass
+            return {"type": "canvas_user_input_ack", "received": parsed}
+
         if action.startswith("stealth_result:"):
             raw_json = action[len("stealth_result:") :].strip()
             try:

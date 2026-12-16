@@ -89,7 +89,7 @@ TOPK_BENCHMARK_CASES: List[tuple[str, str]] = [
     ("Find a process using high CPU and terminate it safely", "run_system_command"),
     ("Show my current CPU, RAM, and battery usage", "device_control"),
     ("Open README.md in VS Code", "open_application"),
-    ("Maximize the active window and snap it left", "window_manager"),
+    ("Maximize the active window and snap it left", "desktop_automation"),
     ("Open the browser and fill out the signup form", "web_tools"),
     ("Send a GET API request to https://api.github.com", "web_tools"),
     ("Apply this unified diff patch to main.py", "file_manager"),

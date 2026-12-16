@@ -131,6 +131,7 @@ class LiveSpec(BaseModel):
     thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"] = "MINIMAL"
     affective_dialog: bool = False
     vision_enabled: bool = False
+    proactive_video_enabled: bool = True
     google_search_grounding: bool = False
     silence_stop_s: float = Field(0.8, gt=0.0)
     no_speech_timeout_s: float = Field(6.0, gt=0.0)

@@ -60,7 +60,7 @@ _VALID_TOOL_ACTIONS: Dict[str, Tuple[str, ...]] = {
         "mkdir", "exists", "info", "apply_patch", "undo", "undo_history",
     ),
     "web_tools": ("search", "fetch", "http_request", "weather", "browser_ghost", "cdp_status", "launch_debug_browser"),
-    "personal_ops": ("reminder", "chief_of_staff", "focus_guard", "email", "calendar", "approval", "undo", "undo_history"),
+    "personal_ops": ("remind", "reminder", "minutes", "schedule", "chief_of_staff", "focus_guard", "email", "calendar", "approval", "undo", "undo_history"),
     "device_control": (
         "media", "brightness", "lock_pc", "app_usage", "startup_apps",
         "set_startup_app", "clean_temp_files", "find_user_files", "system_monitor",

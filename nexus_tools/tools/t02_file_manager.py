@@ -154,6 +154,11 @@ def file_manager(
                 if parsed.get("success"):
                     parsed["verified"] = True
                     parsed["post_state"] = _verify_path(p, expected_exists=True)["post_state"]
+                    try:
+                        from nexus_tools.live_sandbox import get_live_sandbox
+                        get_live_sandbox().notify_reload(str(p))
+                    except Exception:
+                        pass
                 else:
                     parsed["verified"] = False
                     parsed["post_state"] = {}
@@ -233,6 +238,11 @@ def file_manager(
             try:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(content, encoding=encoding)
+                try:
+                    from nexus_tools.live_sandbox import get_live_sandbox
+                    get_live_sandbox().notify_reload(str(p))
+                except Exception:
+                    pass
                 return json.dumps({
                     "success": True,
                     "result": f"Written {len(content)} bytes to {path}",
