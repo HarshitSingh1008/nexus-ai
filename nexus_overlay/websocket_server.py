@@ -831,6 +831,36 @@ class OverlayWebSocketServer:
             # Client requesting config - already sent on connect via injection
             pass
 
+        elif msg_type in ("get_routines", "get_clocks"):
+            if self._control_callback:
+                await self._schedule_callback(
+                    websocket,
+                    self._control_callback,
+                    msg_type,
+                    msg_type,
+                )
+
+        elif msg_type == "run_routine":
+            name = str(data.get("name") or "")
+            params = data.get("params") or {}
+            if self._control_callback:
+                await self._schedule_callback(
+                    websocket,
+                    self._control_callback,
+                    "Run routine",
+                    f"run_routine:{json.dumps({'name': name, 'params': params})}",
+                )
+
+        elif msg_type == "control":
+            action = str(data.get("action") or "")
+            if action and self._control_callback:
+                await self._schedule_callback(
+                    websocket,
+                    self._control_callback,
+                    "Control",
+                    action,
+                )
+
         elif msg_type == "get_layers":
             try:
                 from nexus_brain.task_kernel import get_task_kernel

@@ -23,7 +23,7 @@ from enum import Enum
 from typing import Optional, Callable, Dict, Any, List
 from functools import lru_cache
 
-from nexus_config.settings import get_settings
+from nexus_config.settings import APP_ROOT, get_settings
 from nexus_brain.service_lifecycle import ServiceBase
 
 logger = logging.getLogger("nexus.wake_word")
@@ -132,6 +132,8 @@ class WakeWordDaemon(ServiceBase):
         # Porcupine and recorder instances
         self._porcupine = None
         self._recorder = None
+        self._keyword_spotter = None
+        self._kws_ring = []
         self._whisper_model = None
         
         # Control flags
@@ -344,24 +346,16 @@ class WakeWordDaemon(ServiceBase):
     async def _health_check(self) -> tuple[bool, str, Dict[str, Any]]:
         """Check wake word health."""
         if self._state == WakeWordState.DISABLED:
-            return False, "Wake word disabled", {"enabled": False, "porcupine_key": False}
-        
-        if not self._settings.PORCUPINE_ACCESS_KEY:
-            return False, "No Porcupine access key", {"porcupine_key": False}
-        
+            return False, "Wake word disabled", {"enabled": False, "kws": False}
         if not self._running:
             return False, "Daemon not running", {"running": False}
-        
-        # Check Porcupine import
-        import importlib.util
-
-        if importlib.util.find_spec("pvporcupine") is not None:
+        if self._keyword_spotter is not None:
             return True, "Wake word healthy", {
                 "running": True,
-                "porcupine_key": True,
+                "kws": True,
                 "state": self._state.value,
             }
-        return False, "pvporcupine not installed", {"pvporcupine": False}
+        return False, "sherpa-onnx keyword spotter unavailable", {"kws": False}
     
     # ── Public API (legacy sync methods for compatibility) ──────────────────
     
@@ -480,24 +474,35 @@ class WakeWordDaemon(ServiceBase):
                 logger.error("Wake word callback error: %s", e)
     
     def _init_porcupine(self) -> None:
-        """Initialize Porcupine wake word engine with configured keywords."""
-        import pvporcupine
-
-        sensitivities = [self._settings.WAKE_WORD_SENSITIVITY] * len(self._settings.WAKE_WORDS)
-        
-        self._porcupine = pvporcupine.create(
-            access_key=self._settings.PORCUPINE_ACCESS_KEY,
-            keywords=self._settings.WAKE_WORDS,
-            sensitivities=sensitivities,
-        )
-        
-        # Initialize recorder
-        import pvrecorder
-        self._recorder = pvrecorder.PvRecorder(
-            frame_length=512,
-            device_index=-1,  # Default mic
-        )
-        logger.debug("Porcupine initialized (frame_length=%d)", self._porcupine.frame_length)
+        """Initialize sherpa-onnx keyword spotting from the local model directory."""
+        try:
+            import sherpa_onnx
+            model_root = APP_ROOT / "models" / "kws"
+            if not model_root.exists():
+                return
+            encoder = model_root / "encoder.onnx"
+            decoder = model_root / "decoder.onnx"
+            joiner = model_root / "joiner.onnx"
+            tokens = model_root / "tokens.txt"
+            if not all(p.exists() for p in (encoder, decoder, joiner, tokens)):
+                return
+            keywords = model_root / "keywords.txt"
+            if not keywords.exists():
+                phrase = getattr(self._settings, "WAKE_PHRASE", "hey nexus")
+                keywords.write_text(f"{phrase}\n", encoding="utf-8")
+            transducer = sherpa_onnx.OnlineTransducerModelConfig(
+                encoder=str(encoder), decoder=str(decoder), joiner=str(joiner)
+            )
+            model_config = sherpa_onnx.OnlineModelConfig(
+                transducer=transducer, tokens=str(tokens), num_threads=1, provider="cpu"
+            )
+            config = sherpa_onnx.KeywordSpotterConfig(
+                model_config=model_config, keywords_file=str(keywords)
+            )
+            self._keyword_spotter = sherpa_onnx.KeywordSpotter(config)
+            logger.debug("Sherpa-onnx keyword spotter initialized")
+        except Exception as exc:
+            logger.warning("Sherpa-onnx KWS unavailable: %s", exc)
     
     def _detection_loop(self) -> None:
         """

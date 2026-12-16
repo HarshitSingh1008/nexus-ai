@@ -78,6 +78,8 @@ async def watch_process_exit(
     timeout_s: Optional[float] = None, cancel_event: Optional[asyncio.Event] = None,
     pause_event: Optional[asyncio.Event] = None
 ) -> bool:
+    if pid is None and process_name is None:
+        raise ValueError("pid or process_name is required")
     started = time.monotonic()
     while True:
         if await _pause(pause_event, cancel_event):
@@ -125,7 +127,7 @@ async def watch_uia_condition(
         if timeout_s is not None and time.monotonic() - started >= timeout_s:
             raise TimeoutError("watch_uia_condition timed out")
         try:
-            from nexus_tools.screen_probe import uia_find_control
+            from nexus_tools.uia_worker import uia_find_control
             found = bool(uia_find_control(target_name, app=app, max_items=60))
         except Exception:
             found = False
@@ -145,8 +147,9 @@ async def watch_dom_condition(
         if timeout_s is not None and time.monotonic() - started >= timeout_s:
             raise TimeoutError("watch_dom_condition timed out")
         try:
-            import nexus_brain.browser_ghost as browser_ghost
-            for page in getattr(browser_ghost, "ACTIVE_PAGES", []):
+            from nexus_tools.tools.t05_browser_ghost import _SESSION
+            page = getattr(_SESSION, "_page", None)
+            if page is not None:
                 result = await asyncio.to_thread(page.query_selector, selector)
                 if result is not None and state in ("visible", "attached"):
                     return True
@@ -170,15 +173,17 @@ async def watch_screen_region_settle(
         if timeout_s is not None and time.monotonic() - started >= timeout_s:
             raise TimeoutError("watch_screen_region_settle timed out")
         try:
-            import mss
-            from PIL import Image
-            with mss.mss() as sct:
-                monitor = sct.monitors[1] if region is None else {
-                    "left": region[0], "top": region[1],
-                    "width": region[2], "height": region[3],
-                }
-                shot = sct.grab(monitor)
-                image = Image.frombytes("RGB", shot.size, shot.rgb).resize((64, 36))
+            def capture():
+                import mss
+                from PIL import Image
+                with mss.mss() as sct:
+                    monitor = sct.monitors[1] if region is None else {
+                        "left": region[0], "top": region[1],
+                        "width": region[2], "height": region[3],
+                    }
+                    shot = sct.grab(monitor)
+                    return Image.frombytes("RGB", shot.size, shot.rgb).resize((64, 36))
+            image = await asyncio.to_thread(capture)
             if previous is not None:
                 diff = sum(abs(a - b) for pa, pb in zip(previous.getdata(), image.getdata(), strict=False) for a, b in zip(pa, pb, strict=False))
                 diff /= max(1, 64 * 36 * 3)

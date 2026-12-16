@@ -85,7 +85,7 @@ def _verify_path(p: Path, expected_exists: bool = True) -> Dict[str, Any]:
 
 def file_manager(
     operation: str,
-    path: str,
+    path: str = "",
     content: Optional[str] = None,
     destination: Optional[str] = None,
     pattern: Optional[str] = None,

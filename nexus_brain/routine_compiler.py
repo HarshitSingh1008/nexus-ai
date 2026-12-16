@@ -312,11 +312,22 @@ class RoutineRunner:
         results: List[Dict[str, Any]] = []
         llm_calls = 0
         healed = False
+        cur_version = int(row.get("version", 1))
+        cur_heal_count = int(row.get("heal_count", 0))
 
         for idx, step in enumerate(rendered_steps):
             tool_name = str(step["tool"])
             tool_args = dict(step.get("args") or {})
             is_ui = int(step.get("tier", 0)) >= 2
+            if step.get("watch"):
+                try:
+                    import nexus_brain.watchers as watchers
+                    watch_name = str(step["watch"].get("name") or step["watch"].get("type") or "")
+                    watch_method = getattr(watchers, f"watch_{watch_name}", None)
+                    if watch_method is not None:
+                        await watch_method(**dict(step["watch"].get("args") or {}))
+                except Exception as exc:
+                    return {"success": False, "failed_step": idx, "error": f"Watch failed: {exc}", "llm_calls": llm_calls}
             s0 = time.perf_counter()
             raw = await registry.execute(tool_name, tool_args, is_ui=is_ui)
             dispatch_ms = (time.perf_counter() - s0) * 1000.0
@@ -388,6 +399,8 @@ class RoutineRunner:
                 # Persist repaired Step k into SQLite routines (version += 1, heal_count += 1)
                 steps[idx] = repaired
                 healed = True
+                cur_version += 1
+                cur_heal_count += 1
                 mem.save_routine(
                     routine_id=row["routine_id"],
                     name=name,
@@ -395,8 +408,8 @@ class RoutineRunner:
                     trigger_phrases=json.loads(row.get("trigger_phrases_json", "[]")),
                     params_schema=json.loads(row.get("params_schema_json", "{}")),
                     steps=steps,
-                    version=int(row.get("version", 1)) + 1,
-                    heal_count=int(row.get("heal_count", 0)) + 1,
+                    version=cur_version,
+                    heal_count=cur_heal_count,
                 )
                 results.append({"step": idx, "tool": repaired["tool"], "healed": True, "result": parsed2})
                 continue

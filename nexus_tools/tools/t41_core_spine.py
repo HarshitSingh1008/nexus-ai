@@ -154,6 +154,8 @@ async def personal_ops(
 ) -> str:
     """Manage reminders, briefs, focus, email/calendar drafts, approvals, and undo operations."""
     operation = (action or "").strip().lower()
+    if operation in ("remind", "schedule"):
+        operation = "reminder"
     if operation not in _PERSONAL_ACTIONS:
         return _invalid_action(operation, _PERSONAL_ACTIONS)
     if operation == "reminder":
@@ -217,10 +219,12 @@ async def personal_ops(
         )
     if operation == "undo":
         from nexus_brain.action_policy import journal_undo
-        return await asyncio.to_thread(journal_undo, steps=steps)
+        result = await asyncio.to_thread(journal_undo, steps=steps)
+        return json.dumps(result)
     if operation == "undo_history":
         from nexus_brain.action_policy import journal_history
-        return await asyncio.to_thread(journal_history, limit=limit)
+        result = await asyncio.to_thread(journal_history, limit=limit)
+        return json.dumps(result)
     
     from nexus_tools.tools.t40_approval_guard import approval_guard
 

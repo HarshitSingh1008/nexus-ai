@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import os
 import queue
@@ -594,6 +595,7 @@ class GeminiLiveSession:
         return time.monotonic() < self._quota_cooldown_until
 
     async def start(self) -> bool:
+        self._running_loop = asyncio.get_running_loop()
         """Connect the Live session and start audio I/O. No-op in private mode."""
         async with self._connect_lock:
             return await self._start_locked()
@@ -709,7 +711,9 @@ class GeminiLiveSession:
             if model != candidates[0]:
                 self._resumption_handle = None
             config = build_live_connect_config(
-                self.config, resumption_handle=self._resumption_handle
+                self.config,
+                resumption_handle=self._resumption_handle,
+                vision_watch_enabled=self._vision_watch_enabled,
             )
             try:
                 cm = self._client.aio.live.connect(model=model, config=config)
@@ -1681,6 +1685,37 @@ class GeminiLiveSession:
         thumb_array = np.array(thumb_gray, dtype=np.float32)  # 0-255
         return jpeg_bytes, thumb_array
 
+    async def send_text_turn(self, text: str) -> bool:
+        if not text or self._session is None:
+            return False
+        try:
+            await self._session.send_client_content(
+                turns={"role": "user", "parts": [{"text": json.loads(json.dumps(text))}]},
+                turn_complete=True,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Live text turn failed: %s", exc)
+            return False
+
+    def push_video_frame_threadsafe(self, jpeg_bytes: bytes) -> bool:
+        if not jpeg_bytes:
+            return False
+        loop = getattr(self, "_running_loop", None)
+        if loop is None or not loop.is_running():
+            return False
+        try:
+            asyncio.run_coroutine_threadsafe(self._push_video_frame(jpeg_bytes), loop)
+            return True
+        except Exception:
+            return False
+
+    async def _push_video_frame(self, jpeg_bytes: bytes) -> None:
+        if self._session is not None:
+            await self._session.send_realtime_input(
+                video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
+            )
+
     async def send_screen_frame(self, *, watch: bool = False) -> bool:
         """Send one fresh JPEG, or start/stop a 1 FPS watch stream."""
         if watch:
@@ -1781,11 +1816,8 @@ class GeminiLiveSession:
                             self._last_sent_thumbnail = None
                             # Trigger reconnect with resumption handle
                             await self._handle_disconnect(RuntimeError("EYE rollover reconnect"))
-                            # Wait for reconnect
-                            for _ in range(50):  # 5s max
-                                if self._session is not None and self._setup_ready.is_set():
-                                    break
-                                await asyncio.sleep(0.1)
+                            self._vision_watch_enabled = True
+                            await self.start()
                             if self._session is not None:
                                 # Restart vision watch
                                 self._vision_watch = True

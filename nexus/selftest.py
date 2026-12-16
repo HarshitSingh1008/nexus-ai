@@ -195,6 +195,7 @@ class SelftestRunner:
             from nexus_brain.reflex_router import ReflexRouter
 
             router = ReflexRouter()
+            router.route("open notepad")
             queries = [
                 "open notepad",
                 "open nordpad",

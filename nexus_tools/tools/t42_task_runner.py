@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -86,9 +87,9 @@ def task_runner(
             async def command_worker(meta):
                 command = meta.get("command")
                 if isinstance(command, list):
-                    proc = await asyncio.create_subprocess_exec(*[str(x) for x in command], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                    proc = await asyncio.create_subprocess_exec(*[str(x) for x in command], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 else:
-                    proc = await asyncio.create_subprocess_shell(str(command), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                    proc = await asyncio.create_subprocess_shell(str(command), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 stdout, stderr = await proc.communicate()
                 return {"success": proc.returncode == 0, "exit_code": proc.returncode, "stdout": stdout.decode(errors="replace")[-12000:], "stderr": stderr.decode(errors="replace")[-12000:]}
 
@@ -98,21 +99,21 @@ def task_runner(
                 res = await get_llm_router().generate([{"role": "user", "content": prompt}], role="planner", max_tokens=int(meta.get("max_tokens", 1200)))
                 return {"summary": getattr(res, "content", "")[:500], "output": getattr(res, "content", "")}
 
-            async def log_worker(meta):
+            async def log_worker(meta, cancel_event=None, pause_event=None):
                 from nexus_brain.watchers import watch_file_marker, watch_process_exit
                 tail = ""
                 if meta.get("marker") and meta.get("path"):
-                    tail = await watch_file_marker(meta["path"], meta["marker"], poll_s=float(meta.get("poll_s", 2)), timeout_s=meta.get("timeout_s"))
+                    tail = await watch_file_marker(meta["path"], meta["marker"], poll_s=float(meta.get("poll_s", 2)), timeout_s=meta.get("timeout_s"), cancel_event=cancel_event, pause_event=pause_event)
                 elif meta.get("pid") or meta.get("process_name"):
-                    await watch_process_exit(pid=meta.get("pid"), process_name=meta.get("process_name"), poll_s=float(meta.get("poll_s", 1)), timeout_s=meta.get("timeout_s"))
+                    await watch_process_exit(pid=meta.get("pid"), process_name=meta.get("process_name"), poll_s=float(meta.get("poll_s", 1)), timeout_s=meta.get("timeout_s"), cancel_event=cancel_event, pause_event=pause_event)
                     tail = "Process exited"
                 summary = await _summarize_once({"summary": tail[-12000:]})
                 return {"summary": summary, "tail": tail[-12000:]}
 
-            async def superhuman_worker(meta):
+            async def superhuman_worker(meta, task_id=None):
                 from nexus_brain.superhuman_controller import SuperhumanController
                 goal = str(meta.get("goal") or meta.get("prompt") or title or "")
-                return await SuperhumanController().run(goal, metadata=meta)
+                return await SuperhumanController().run(goal, task_id=task_id, metadata=meta)
 
             workers = {
                 "disk_scan": disk_worker,
@@ -141,8 +142,8 @@ def task_runner(
             if kind not in methods:
                 return json.dumps({"success": False, "error": f"Unknown watch_type: {watch_type}"})
 
-            async def watcher(meta):
-                result = await methods[kind](**meta)
+            async def watcher(meta, cancel_event=None, pause_event=None, task_id=None):
+                result = await methods[kind](**meta, cancel_event=cancel_event, pause_event=pause_event)
                 if on_complete_prompt:
                     try:
                         from nexus_brain.llm_router import get_llm_router

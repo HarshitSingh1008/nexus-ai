@@ -159,6 +159,15 @@ def desktop_automation(
     start_time = time.perf_counter()
 
     window_actions = {
+        "list": "list",
+        "focus": "focus",
+        "minimize": "minimize",
+        "maximize": "maximize",
+        "restore": "restore",
+        "move": "move",
+        "resize": "resize",
+        "close": "close",
+        "exists": "exists",
         "list_windows": "list",
         "focus_window": "focus",
         "snap_left": "snap_left",
@@ -204,8 +213,17 @@ def desktop_automation(
         # Import automation guard
         from nexus_tools.automation_guard import (
             guard_arm, guard_disarm, guard_begin_action, guard_end_action,
-            guard_check_abort, guard_check_yield, guard_reset_abort
+            guard_check_abort, guard_check_yield
         )
+
+        if guard_check_abort():
+            return json.dumps({
+                "success": False,
+                "aborted": True,
+                "verified": False,
+                "post_state": {},
+                "error": "Automation halted by Double-Escape kill switch",
+            })
         
         # Arm guard for mutating actions
         is_mutating = action in ("click", "double_click", "right_click", "click_element", "click_mark", 
@@ -213,7 +231,18 @@ def desktop_automation(
                                 "scroll", "keypress", "hold", "release")
         if is_mutating and not dry_run:
             guard_arm()
-            guard_reset_abort()  # Reset at start of user turn
+
+        observation_differ = None
+        ui_before = None
+        if is_mutating and not dry_run:
+            try:
+                from nexus_tools.observation_diff import ObservationDiffer
+                from nexus_tools.screen_probe import list_foreground_controls
+                observation_differ = ObservationDiffer()
+                ui_before = list_foreground_controls(max_items=80, include_text=True).get("controls", [])
+                observation_differ.diff("desktop_automation", ui_before)
+            except Exception:
+                observation_differ = None
         
         try:
             # ─── Dry-run mode: resolve and highlight only ─────────────────────────
@@ -300,23 +329,32 @@ def desktop_automation(
                 cx, cy = ctrl["cx"], ctrl["cy"]
                 
                 if control_mode == "drive":
-                    guard_begin_action(cx, cy)
-                    win32_click_at(cx, cy, double=(clicks > 1), right=(button == "right"), restore_cursor=True)
-                    guard_end_action()
-                    if guard_check_yield(cx, cy):
-                        return json.dumps({"success": False, "yielded_to_user": True, "error": "Yielded control: user moved the mouse", "verified": False, "post_state": {}})
+                    from nexus_tools.automation_guard import get_cursor_pos
+                    orig_x, orig_y = get_cursor_pos() or (cx, cy)
+                    guard_begin_action(orig_x, orig_y)
+                    try:
+                        win32_click_at(cx, cy, double=(clicks > 1), right=(button == "right"), restore_cursor=True)
+                        if guard_check_yield(orig_x, orig_y):
+                            return json.dumps({"success": False, "yielded_to_user": True, "error": "Yielded control: user moved the mouse", "verified": False, "post_state": {}})
+                    finally:
+                        guard_end_action()
                 else:
                     # Background mode: use UIA InvokePattern via uia_invoke_control
                     from nexus_tools.screen_probe import uia_invoke_control
                     uia_result = uia_invoke_control(elem_name, app=app or "")
                     if not uia_result.get("success"):
-                        # Fallback to cursor-free click if UIA fails
-                        win32_click_at(cx, cy, double=(clicks > 1), right=(button == "right"), restore_cursor=True)
+                        return json.dumps({
+                            "success": False,
+                            "verified": False,
+                            "post_state": {},
+                            "error": "Background cursor-free UIA invoke failed; this action requires mode='drive'",
+                        })
                 
                 result = f"Clicked UI element '{ctrl.get('name', elem_name)}' at ({cx}, {cy})"
-                verified = True
-                post_state = _verify_foreground_window()
-                post_state.update(_verify_uia_focus_or_value(elem_name, app=app or ""))
+                fg_verify = _verify_foreground_window()
+                uia_verify = _verify_uia_focus_or_value(elem_name, app=app or "")
+                verified = bool(fg_verify.get("verified") and uia_verify.get("verified"))
+                post_state = {**fg_verify, **uia_verify}
             
             elif action == "click_mark":
                 if mark_id is None:
@@ -328,22 +366,42 @@ def desktop_automation(
                 cx, cy = ctrl["cx"], ctrl["cy"]
                 
                 if control_mode == "drive":
-                    guard_begin_action(cx, cy)
-                    win32_click_at(cx, cy, double=(clicks > 1), right=(button == "right"), restore_cursor=True)
-                    guard_end_action()
-                    if guard_check_yield(cx, cy):
-                        return json.dumps({"success": False, "yielded_to_user": True, "error": "Yielded control: user moved the mouse", "verified": False, "post_state": {}})
+                    from nexus_tools.automation_guard import get_cursor_pos
+                    orig_x, orig_y = get_cursor_pos() or (cx, cy)
+                    guard_begin_action(orig_x, orig_y)
+                    try:
+                        win32_click_at(cx, cy, double=(clicks > 1), right=(button == "right"), restore_cursor=True)
+                        if guard_check_yield(orig_x, orig_y):
+                            return json.dumps({"success": False, "yielded_to_user": True, "error": "Yielded control: user moved the mouse", "verified": False, "post_state": {}})
+                    finally:
+                        guard_end_action()
                 else:
                     # Background mode: try UIA invoke first
                     from nexus_tools.screen_probe import uia_invoke_control
                     uia_result = uia_invoke_control(ctrl.get("name", ""), app=app or "")
                     if not uia_result.get("success"):
-                        win32_click_at(cx, cy, double=(clicks > 1), right=(button == "right"), restore_cursor=True)
+                        return json.dumps({
+                            "success": False,
+                            "verified": False,
+                            "post_state": {},
+                            "error": "Background cursor-free UIA invoke failed; this action requires mode='drive'",
+                        })
+                    if text:
+                        from nexus_tools.screen_probe import uia_set_value
+                        set_result = uia_set_value(ctrl.get("name", ""), str(text), app=app or "")
+                        if not set_result.get("success"):
+                            return json.dumps({
+                                "success": False,
+                                "verified": False,
+                                "post_state": {},
+                                "error": "Could not type text after focusing/invoking click mark",
+                            })
                 
                 result = f"Clicked mark #{mark_id} '{ctrl.get('name', '')}' at ({cx}, {cy})"
-                verified = True
-                post_state = _verify_foreground_window()
-                post_state.update(_verify_uia_focus_or_value(ctrl.get("name", ""), app=app or ""))
+                fg_verify = _verify_foreground_window()
+                uia_verify = _verify_uia_focus_or_value(ctrl.get("name", ""), app=app or "")
+                verified = bool(fg_verify.get("verified") and uia_verify.get("verified"))
+                post_state = {**fg_verify, **uia_verify}
             
             elif action == "click_control":
                 if not target:
@@ -355,20 +413,30 @@ def desktop_automation(
                 cx, cy = ctrl["cx"], ctrl["cy"]
                 
                 if control_mode == "drive":
-                    guard_begin_action(cx, cy)
-                    win32_click_at(cx, cy, double=(clicks > 1), right=(button == "right"), restore_cursor=True)
-                    guard_end_action()
-                    if guard_check_yield(cx, cy):
-                        return json.dumps({"success": False, "yielded_to_user": True, "error": "Yielded control: user moved the mouse", "verified": False, "post_state": {}})
+                    from nexus_tools.automation_guard import get_cursor_pos
+                    orig_x, orig_y = get_cursor_pos() or (cx, cy)
+                    guard_begin_action(orig_x, orig_y)
+                    try:
+                        win32_click_at(cx, cy, double=(clicks > 1), right=(button == "right"), restore_cursor=True)
+                        if guard_check_yield(orig_x, orig_y):
+                            return json.dumps({"success": False, "yielded_to_user": True, "error": "Yielded control: user moved the mouse", "verified": False, "post_state": {}})
+                    finally:
+                        guard_end_action()
                 else:
                     uia_result = uia_invoke_control(target, app=app or "")
                     if not uia_result.get("success"):
-                        win32_click_at(cx, cy, double=(clicks > 1), right=(button == "right"), restore_cursor=True)
+                        return json.dumps({
+                            "success": False,
+                            "verified": False,
+                            "post_state": {},
+                            "error": "Background cursor-free UIA invoke failed; this action requires mode='drive'",
+                        })
                 
                 result = f"Clicked control '{target}' at ({cx}, {cy})"
-                verified = True
-                post_state = _verify_foreground_window()
-                post_state.update(_verify_uia_focus_or_value(target, app=app or ""))
+                fg_verify = _verify_foreground_window()
+                uia_verify = _verify_uia_focus_or_value(target, app=app or "")
+                verified = bool(fg_verify.get("verified") and uia_verify.get("verified"))
+                post_state = {**fg_verify, **uia_verify}
             
             elif action in ("click", "double_click", "right_click"):
                 # Grounding lock for raw coordinate clicks
@@ -385,16 +453,20 @@ def desktop_automation(
                 
                 if control_mode == "drive":
                     if x is not None and y is not None:
-                        guard_begin_action(x, y)
-                        if action == "click":
-                            win32_click_at(x, y, double=(clicks > 1), right=(button == "right"), restore_cursor=True)
-                        elif action == "double_click":
-                            win32_click_at(x, y, double=True, right=False, restore_cursor=True)
-                        else:  # right_click
-                            win32_click_at(x, y, double=False, right=True, restore_cursor=True)
-                        guard_end_action()
-                        if guard_check_yield(x, y):
-                            return json.dumps({"success": False, "yielded_to_user": True, "error": "Yielded control: user moved the mouse", "verified": False, "post_state": {}})
+                        from nexus_tools.automation_guard import get_cursor_pos
+                        orig_x, orig_y = get_cursor_pos() or (x, y)
+                        guard_begin_action(orig_x, orig_y)
+                        try:
+                            if action == "click":
+                                win32_click_at(x, y, double=(clicks > 1), right=(button == "right"), restore_cursor=True)
+                            elif action == "double_click":
+                                win32_click_at(x, y, double=True, right=False, restore_cursor=True)
+                            else:
+                                win32_click_at(x, y, double=False, right=True, restore_cursor=True)
+                            if guard_check_yield(orig_x, orig_y):
+                                return json.dumps({"success": False, "yielded_to_user": True, "error": "Yielded control: user moved the mouse", "verified": False, "post_state": {}})
+                        finally:
+                            guard_end_action()
                         result = f"{action.replace('_', ' ').title()} at ({x}, {y})"
                     else:
                         # Current position
@@ -403,15 +475,17 @@ def desktop_automation(
                         ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
                         cx, cy = pt.x, pt.y
                         guard_begin_action(cx, cy)
-                        if action == "click":
-                            win32_click_at(cx, cy, double=(clicks > 1), right=(button == "right"), restore_cursor=True)
-                        elif action == "double_click":
-                            win32_click_at(cx, cy, double=True, right=False, restore_cursor=True)
-                        else:
-                            win32_click_at(cx, cy, double=False, right=True, restore_cursor=True)
-                        guard_end_action()
-                        if guard_check_yield(cx, cy):
-                            return json.dumps({"success": False, "yielded_to_user": True, "error": "Yielded control: user moved the mouse", "verified": False, "post_state": {}})
+                        try:
+                            if action == "click":
+                                win32_click_at(cx, cy, double=(clicks > 1), right=(button == "right"), restore_cursor=True)
+                            elif action == "double_click":
+                                win32_click_at(cx, cy, double=True, right=False, restore_cursor=True)
+                            else:
+                                win32_click_at(cx, cy, double=False, right=True, restore_cursor=True)
+                            if guard_check_yield(cx, cy):
+                                return json.dumps({"success": False, "yielded_to_user": True, "error": "Yielded control: user moved the mouse", "verified": False, "post_state": {}})
+                        finally:
+                            guard_end_action()
                         result = f"{action.replace('_', ' ').title()} at current position ({cx}, {cy})"
                 else:
                     # Background mode: reject physical clicks
@@ -420,8 +494,9 @@ def desktop_automation(
                         "error": f"Physical {action} requires 'drive' mode. Use click_control/click_mark for cursor-free UIA, or set mode='drive'."
                     })
                 
-                verified = True
-                post_state = _verify_foreground_window()
+                fg_verify = _verify_foreground_window()
+                verified = bool(fg_verify.get("verified"))
+                post_state = fg_verify
             
             elif action == "type_element":
                 from nexus_tools.screen_probe import (
@@ -449,22 +524,22 @@ def desktop_automation(
                         uia_result = uia_set_value(field_name, str(text), app=app or "")
                         if uia_result.get("success"):
                             result = f"Set value via UIA on '{field_name}'"
-                            verified = True
                             post_state = _verify_uia_focus_or_value(field_name, app=app or "", expected_value=str(text))
+                            verified = bool(post_state.get("verified"))
                         else:
-                            # Fallback to focus + type
-                            win32_click_at(ctrl["cx"], ctrl["cy"])
-                            win32_type_unicode(str(text))
-                            result = f"Typed {len(str(text))} chars into '{field_name}' (fallback)"
-                            verified = True
-                            post_state = _verify_uia_focus_or_value(field_name, app=app or "", expected_value=str(text))
+                            return json.dumps({
+                                "success": False,
+                                "verified": False,
+                                "post_state": {},
+                                "error": "Background cursor-free UIA set_value failed; this action requires mode='drive'",
+                            })
                     else:
                         # Drive mode: click + type
                         win32_click_at(ctrl["cx"], ctrl["cy"])
                         win32_type_unicode(str(text))
                         result = f"Typed {len(str(text))} chars into '{field_name}'"
-                        verified = True
                         post_state = _verify_uia_focus_or_value(field_name, app=app or "", expected_value=str(text))
+                        verified = bool(post_state.get("verified"))
                 else:
                     win32_type_unicode(str(text))
                     result = f"Typed {len(str(text))} chars into focused field"
@@ -702,6 +777,14 @@ def desktop_automation(
                 })
             
             duration_ms = int((time.perf_counter() - start_time) * 1000)
+
+            if observation_differ is not None:
+                try:
+                    from nexus_tools.screen_probe import list_foreground_controls
+                    ui_after = list_foreground_controls(max_items=80, include_text=True).get("controls", [])
+                    post_state["ui_diff"] = observation_differ.diff("desktop_automation", ui_after)
+                except Exception:
+                    pass
             
             return json.dumps({
                 "success": True, "result": result, "error": None,

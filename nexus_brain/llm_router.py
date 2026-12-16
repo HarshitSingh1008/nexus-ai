@@ -447,7 +447,9 @@ class LLMRouter:
         ready = 0
         for slot in self._model_slots:
             configured = not slot.env_var or bool(keys.get(slot.env_var))
-            cooldown = max(0.0, self._slot_cooldowns.get(slot.name, 0.0) - now)
+            cooldown_keys = [slot.name] + [k for k in self._slot_cooldowns if k.startswith(f"{slot.name}:key")]
+            cooldown_values = [max(0.0, self._slot_cooldowns[k] - now) for k in cooldown_keys]
+            cooldown = min(cooldown_values) if cooldown_values else 0.0
             if cooldown > 0:
                 state = "cooldown"
             elif not configured and slot.name != "ollama":
@@ -616,6 +618,17 @@ class LLMRouter:
         t0 = time.perf_counter()
         candidates = self._select_hydra_candidates(role, messages)
         last_error = "No configured Hydra slots available"
+        try:
+            messages = self._check_and_prepare_cloud_payload(
+                candidates[0][0].provider if candidates else "hydra",
+                messages,
+                base_url=candidates[0][3] if candidates else "",
+            )
+        except PermissionError as exc:
+            return LLMResponse(
+                content="", provider="privacy_gate", model="none", role=role,
+                success=False, error=str(exc), duration_ms=(time.perf_counter() - t0) * 1000,
+            )
 
         for slot, cd_key, api_key, url in candidates:
             sem = self._slot_semaphores.setdefault(slot.name, asyncio.Semaphore(slot.max_concurrent))
@@ -686,6 +699,14 @@ class LLMRouter:
         the millisecond `\n` arrives. Falls back to next slot if stream fails before yielding.
         """
         candidates = self._select_hydra_candidates(role, messages)
+        try:
+            messages = self._check_and_prepare_cloud_payload(
+                candidates[0][0].provider if candidates else "hydra",
+                messages,
+                base_url=candidates[0][3] if candidates else "",
+            )
+        except PermissionError:
+            return
         for slot, cd_key, api_key, url in candidates:
             sem = self._slot_semaphores.setdefault(slot.name, asyncio.Semaphore(slot.max_concurrent))
             headers = {"Content-Type": "application/json"}
@@ -1115,6 +1136,27 @@ class LLMRouter:
         routing_policy, cfg_fallback_order = self._get_runtime_routing_spec()
         if prefer_provider is None and routing_policy == "local_only":
             prefer_provider = "ollama"
+
+        hydra_candidates = self._select_hydra_candidates(resolved_role, messages)
+        has_hydra_key = any(bool(candidate[2]) for candidate in hydra_candidates)
+        legacy_groq_override = "_call_groq" in getattr(self, "__dict__", {})
+        if routing_policy != "local_only" and prefer_provider != "ollama" and model is None and has_hydra_key and not legacy_groq_override:
+            try:
+                hydra_response = await self.hydra_generate(
+                    messages,
+                    role=resolved_role,
+                    temperature=temp,
+                    max_tokens=max_tok,
+                )
+                if hydra_response.success and hydra_response.content.strip():
+                    hydra_response.duration_ms = (time.perf_counter() - start) * 1000
+                    return hydra_response
+            except PermissionError as priv_err:
+                return LLMResponse(
+                    content="", provider="privacy_gate", model="none", role=resolved_role,
+                    success=False, error=str(priv_err),
+                    duration_ms=(time.perf_counter() - start) * 1000,
+                )
 
         # If caller explicitly named a non-Groq cloud model (OpenRouter/OpenAI/Anthropic/Gemini/NVIDIA/OmniRoute)
         if model and self._detect_extra_cloud_provider(model):
@@ -1763,6 +1805,9 @@ class LLMRouter:
         )
 
 
+_LLM_ROUTER_INSTANCE: Optional[LLMRouter] = None
+
+
 def get_llm_router() -> LLMRouter:
     """
     Return the singleton LLMRouter instance.
@@ -1773,7 +1818,15 @@ def get_llm_router() -> LLMRouter:
     Returns:
         LLMRouter: The singleton router instance.
     """
-    return LLMRouter()
+    global _LLM_ROUTER_INSTANCE
+    if _LLM_ROUTER_INSTANCE is None:
+        _LLM_ROUTER_INSTANCE = LLMRouter()
+    return _LLM_ROUTER_INSTANCE
+
+
+def reset_llm_router() -> None:
+    global _LLM_ROUTER_INSTANCE
+    _LLM_ROUTER_INSTANCE = None
 
 
 HydraRouter = LLMRouter

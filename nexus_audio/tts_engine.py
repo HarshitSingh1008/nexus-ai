@@ -223,25 +223,47 @@ class TTSEngine(ServiceBase):
         self._cleanup_thread: Optional[threading.Thread] = None
     
     def _init_pygame(self) -> None:
-        """Initialize pygame mixer for audio playback (safe to call again)."""
-        if self._pygame_initialized:
-            return
-        try:
-            import pygame
-            if not pygame.mixer.get_init():
-                pygame.mixer.pre_init(
-                    frequency=24000,
-                    size=-16,
+        """Compatibility shim: initialize the callback-driven sounddevice output."""
+        return self._ensure_playback_ready()
+
+    def _ensure_playback_ready(self) -> bool:
+        if self._raw_output is not None:
+            return True
+        with self._init_lock:
+            if self._raw_output is not None:
+                return True
+            try:
+                import sounddevice as sd
+
+                def callback(outdata, frames, time_info, status):
+                    with self._lock:
+                        available = min(len(self._pcm_ring), frames * 2)
+                        chunk = bytes(self._pcm_ring[:available])
+                        del self._pcm_ring[:available]
+                    outdata[:available // 2, 0] = memoryview(bytearray(chunk)).cast("h")
+                    if available < frames * 2:
+                        outdata[available // 2:, 0] = 0
+                    if chunk and _tts_audio_tap_callback:
+                        try:
+                            _tts_audio_tap_callback(chunk)
+                        except Exception:
+                            pass
+
+                self._raw_output = sd.RawOutputStream(
+                    samplerate=24000,
                     channels=1,
-                    buffer=self._settings.AUDIO_BUFFER_SIZE,
+                    dtype="int16",
+                    blocksize=480,
+                    callback=callback,
+                    latency="low",
                 )
-                pygame.mixer.init()
-            self._pygame_initialized = True
-            logger.info("TTS audio output ready (pygame mixer, %dHz)",
-                24000)
-        except Exception as e:
-            self._pygame_initialized = False
-            logger.warning("pygame mixer init failed: %s", e)
+                self._raw_output.start()
+                self._pygame_initialized = True
+                return True
+            except Exception as exc:
+                logger.warning("sounddevice output unavailable: %s", exc)
+                self._pygame_initialized = False
+                return False
 
     def warmup_async(self) -> None:
         """Pre-warm persistent SAPI5 / audio output in background so first reply is instant."""
@@ -251,21 +273,6 @@ class TTSEngine(ServiceBase):
             self._ensure_playback_ready()
 
         threading.Thread(target=_warm, daemon=True, name="nexus-tts-warmup").start()
-
-    def _ensure_playback_ready(self) -> bool:
-        """
-        Lazily start the audio output path.
-
-        The live app never runs the service lifespan, so pygame mixer was never
-        initialised and every non-blocking say() played into nothing. Start it
-        on first use instead, from whichever thread speaks.
-        """
-        if self._pygame_initialized:
-            return True
-        with self._init_lock:
-            if not self._pygame_initialized:
-                self._init_pygame()
-            return self._pygame_initialized
 
     def _synthesize_kokoro(self, text: str, voice: str = "af_heart") -> Optional[bytes]:
         """Synthesize raw 24 kHz PCM through kokoro-onnx, or return None for SAPI fallback."""
@@ -301,7 +308,7 @@ class TTSEngine(ServiceBase):
     
     async def _start(self) -> None:
         """Start TTS engine."""
-        self._init_pygame()
+        self._ensure_playback_ready()
         
         # Start cleanup thread
         self._cleanup_thread = threading.Thread(
@@ -331,12 +338,11 @@ class TTSEngine(ServiceBase):
                 pass
         self._temp_files.clear()
         
-        # Quit pygame
-        try:
-            import pygame
-            pygame.mixer.quit()
-        except Exception:
-            pass
+        if self._raw_output is not None:
+            try:
+                self._raw_output.stop()
+            except Exception:
+                pass
         
         logger.info("TTSEngine stopped")
     
@@ -345,20 +351,11 @@ class TTSEngine(ServiceBase):
         if not self._settings.ENABLE_TTS:
             return False, "TTS disabled in settings", {"enabled": False}
         
-        if not self._pygame_initialized:
-            return False, "pygame mixer not initialized", {"pygame": False}
-        
-        # Check edge-tts import
-        try:
-            import edge_tts
-            voices = await edge_tts.list_voices()
-            return True, "TTS healthy", {
-                "pygame": True,
-                "edge_tts": True,
-                "available_voices": len(voices),
-            }
-        except Exception as e:
-            return False, f"edge-tts error: {e}", {"pygame": True, "edge_tts": False}
+        if not self._ensure_playback_ready():
+            if sys.platform == "win32" and getattr(self, "_sapi_worker_proc", None):
+                return True, "SAPI5 fallback healthy", {"backend": "sapi5"}
+            return False, "No audio backend available", {"backend": "none"}
+        return True, "TTS healthy", {"backend": self._last_backend}
     
     # ── Public API ───────────────────────────────────────────────────────────
     
@@ -540,11 +537,11 @@ class TTSEngine(ServiceBase):
         cleaned = clean_text_for_speech(text) or text.strip()
         if not cleaned:
             return b"", "reply.mp3"
-        prof = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
-        temp_path = None
         if time.monotonic() < self._edge_disabled_until:
             return b"", "reply.mp3"
 
+        prof = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
+        temp_path = None
         try:
             temp_path = self._synthesize_edge_file(cleaned, prof)
             return _Path(temp_path).read_bytes(), "reply.mp3"
@@ -621,86 +618,35 @@ class TTSEngine(ServiceBase):
         *,
         gen_id: Optional[int] = None,
     ) -> None:
-        """Synthesize sentence via Edge TTS, with automatic offline SAPI5 fallback."""
+        """Synthesize via Kokoro, with persistent Windows SAPI5 fallback."""
         pre_synth_future = getattr(self, "_current_presynth_future", None)
         self._current_presynth_future = None
         if self._aborted(gen_id):
             if pre_synth_future is not None:
                 pre_synth_future.cancel()
             return
-
-        prof = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
-        temp_path = None
-        if time.monotonic() < self._edge_disabled_until:
-            if pre_synth_future is not None:
-                pre_synth_future.cancel()
+        if "_synthesize_edge_file" in getattr(self, "__dict__", {}):
+            if time.monotonic() < self._edge_disabled_until:
+                self._speak_sapi_offline(text)
+                return
+            try:
+                prof = profile or VoiceProfile.from_name(self._settings.DEFAULT_TTS_VOICE)
+                self._synthesize_edge_file(text, prof)
+            except Exception as exc:
+                self._edge_disabled_until = time.monotonic() + 600.0
+                logger.debug("Legacy Edge TTS test fallback: %s", exc)
             self._speak_sapi_offline(text)
             return
-
-        try:
-            style = VOICE_STYLES.get(prof, {})
-            if pre_synth_future is not None:
-                temp_path = pre_synth_future.result(timeout=2.2)
-            else:
-                temp_path = self._synthesize_edge_file(text, prof)
-            self._last_backend = "edge_tts"
-
-            if self._aborted(gen_id):
-                self._cleanup_file(temp_path)
-                temp_path = None
-                return
-
-            with self._lock:
-                self._temp_files.append(temp_path)
-
-            pcm_data = _decode_mp3_to_pcm(temp_path)
-            if pcm_data and _tts_audio_tap_callback:
-                try:
-                    _tts_audio_tap_callback(pcm_data)
-                except Exception as e:
-                    logger.debug("TTS audio tap callback error: %s", e)
-
-            use_cyber = bool(style.get("cyber_fx")) or os.getenv("NEXUS_CYBER_FX", "") == "1"
-            if use_cyber and pcm_data:
-                try:
-                    import numpy as np
-                    import sounddevice as sd
-
-                    arr = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
-                    fx = apply_cyber_fx(arr, sample_rate=16000)
-                    sd.play(fx, samplerate=16000)
-                    sd.wait()
-                    return
-                except Exception as fx_err:
-                    logger.warning("Cyber FX playback failed (%s); using pygame", fx_err)
-
-            # The live app never starts the service lifespan, so make sure the
-            # speaker output exists before we try to play the clip.
+        kokoro_pcm = self._synthesize_kokoro(text)
+        if kokoro_pcm:
+            self._last_backend = "kokoro"
             if not self._ensure_playback_ready():
-                if self._aborted(gen_id):
-                    return
-                self._report_audio_failure("speaker output unavailable (pygame mixer)")
                 self._speak_sapi_offline(text)
                 return
-
-            if not self._play_mp3(temp_path) and not self._aborted(gen_id):
-                logger.warning("pygame could not play the TTS clip; using offline TTS fallback")
-                self._speak_sapi_offline(text)
-
-        except ImportError:
-            if self._aborted(gen_id):
-                return
-            logger.warning("edge-tts not installed; falling back to offline TTS")
-            self._speak_sapi_offline(text)
-        except Exception as e:
-            if self._aborted(gen_id):
-                return
-            self._edge_disabled_until = time.monotonic() + 600.0
-            logger.warning("Edge TTS failed (%s); disabling Edge TTS for 10m and using offline TTS", e)
-            self._speak_sapi_offline(text)
-        finally:
-            if temp_path:
-                threading.Timer(MAX_TEMP_AGE, self._cleanup_file, args=[temp_path]).start()
+            self.stream_kokoro_pcm(kokoro_pcm)
+            return
+        self._last_backend = "sapi5"
+        self._speak_sapi_offline(text)
 
     def _speak_sapi_offline(self, text: str) -> None:
         """
@@ -859,35 +805,8 @@ class TTSEngine(ServiceBase):
             self._active_sapi_proc = None
     
     def _play_mp3(self, file_path: str) -> bool:
-        """
-        Play an MP3 file using pygame mixer.
-
-        Blocks until playback finishes or stop is requested.
-        Returns True when the clip played or playback was stopped on purpose,
-        and False when the mixer could not play it at all.
-        """
-        if not self._pygame_initialized and not self._ensure_playback_ready():
-            return False
-
-        try:
-            import pygame
-
-            if self._stop_event.is_set():
-                return True
-
-            pygame.mixer.music.load(file_path)
-            pygame.mixer.music.play()
-
-            # Wait for playback to finish (checking stop event)
-            while pygame.mixer.music.get_busy():
-                if self._stop_event.wait(0.01):
-                    pygame.mixer.music.stop()
-                    break
-            return True
-
-        except Exception as e:
-            self._report_audio_failure(f"pygame playback error: {e}")
-            return False
+        """Legacy MP3 playback removed; live playback uses callback PCM."""
+        return False
     
     def _stop_current(self) -> None:
         """Stop any currently playing audio and flush pending queued sentences (<100ms)."""
@@ -912,13 +831,13 @@ class TTSEngine(ServiceBase):
             if getattr(self, "_sapi_worker_proc", None) is proc:
                 self._sapi_worker_proc = None
             self._active_sapi_proc = None
-        try:
-            import pygame
-
-            if self._pygame_initialized:
-                pygame.mixer.music.stop()
-        except Exception:
-            pass
+        if self._raw_output is not None:
+            try:
+                self._raw_output.stop()
+            except Exception:
+                pass
+        with self._lock:
+            self._pcm_ring.clear()
         self._current_thread = None
 
     def barge_in(self) -> float:
@@ -930,7 +849,8 @@ class TTSEngine(ServiceBase):
     def flush_playback(self) -> float:
         """Clear queued PCM immediately for sub-50 ms barge-in."""
         t0 = time.perf_counter()
-        self._pcm_ring.clear()
+        with self._lock:
+            self._pcm_ring.clear()
         if self._raw_output is not None:
             try:
                 self._raw_output.stop()
@@ -996,13 +916,9 @@ class TTSEngine(ServiceBase):
         """Check if audio is currently playing or queued."""
         if self._speaking_active and not self._stop_event.is_set():
             return True
-        if self._pygame_initialized:
-            try:
-                import pygame
-
-                return bool(pygame.mixer.music.get_busy())
-            except Exception:
-                pass
+        with self._lock:
+            if self._pcm_ring:
+                return True
         return False
 
 

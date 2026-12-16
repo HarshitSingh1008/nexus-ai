@@ -117,7 +117,7 @@ def bench_task_kernel_12_layers() -> Dict[str, Any]:
         deadline = time.perf_counter() + 15.0
         while time.perf_counter() < deadline:
             layers = {r["task_id"]: r for r in kernel.list_layers(include_finished=True)}
-            if all(layers.get(tid, {}).get("status") in ("completed", "failed", "cancelled") for tid in tids):
+            if all(str(layers.get(tid, {}).get("status", "")).lower() in ("done", "completed", "failed", "cancelled") for tid in tids):
                 break
             await asyncio.sleep(0.01)
         return (time.perf_counter() - t0) * 1000.0
@@ -125,6 +125,7 @@ def bench_task_kernel_12_layers() -> Dict[str, Any]:
     wall_ms = round(asyncio.run(_run()), 3)
     gui_intervals.sort()
     gui_overlap = False
+    assert len(gui_intervals) == 2
     if len(gui_intervals) == 2:
         gui_overlap = gui_intervals[0][1] > gui_intervals[1][0] + 1e-6
 

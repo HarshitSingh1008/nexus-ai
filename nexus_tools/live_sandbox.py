@@ -130,7 +130,7 @@ class LiveSandbox:
 
                 rel = path_only.lstrip("/") or "index.html"
                 target = (root / rel).resolve()
-                if not str(target).startswith(str(root.resolve())) or not target.is_file():
+                if not target.is_relative_to(root.resolve()) or not target.is_file():
                     self.send_error(404)
                     return
 
@@ -164,7 +164,7 @@ class LiveSandbox:
             return False
         if changed_path and self._root is not None:
             try:
-                if not str(Path(changed_path).resolve()).startswith(str(self._root.resolve())):
+                if not Path(changed_path).resolve().is_relative_to(self._root.resolve()):
                     return False
             except Exception:
                 pass

@@ -293,7 +293,10 @@ def main():
             task_kernel = get_task_kernel()
             import asyncio as _asyncio
             _asyncio.run(task_kernel.recover_crashed_layers())
-            task_kernel.start_audio_bus()
+            if overlay_integration is not None:
+                async def _start_task_kernel_audio():
+                    task_kernel.start_audio_bus()
+                overlay_integration._run_coro_threadsafe(_start_task_kernel_audio())
         except Exception as exc:
             logger.debug("TaskKernel startup recovery skipped: %s", exc)
     except Exception as e:
@@ -417,7 +420,11 @@ def main():
         try:
             try:
                 from nexus_brain.task_kernel import get_task_kernel
-                asyncio.run(get_task_kernel().shutdown())
+                kernel = get_task_kernel()
+                if overlay_integration is not None:
+                    overlay_integration._run_coro_threadsafe(kernel.shutdown())
+                else:
+                    asyncio.run(kernel.shutdown())
             except Exception:
                 pass
             from nexus_memory.memory_store import get_memory_store

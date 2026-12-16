@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import logging
 import os
 from typing import Any, Dict, Optional, Tuple
@@ -86,7 +88,7 @@ class ComputerUseFallback:
         """Propose a Tier-3 UI action using native Gemini Computer Use or Hydra vision fallback."""
         from nexus_tools.automation_guard import get_automation_guard
         guard = get_automation_guard()
-        if getattr(guard, "abort_requested", False) or (callable(getattr(guard, "is_aborted", None)) and guard.is_aborted()):
+        if guard.check_abort():
             return {"success": False, "aborted": True, "error": "AutomationGuard aborted"}
 
         if self.supports_native_computer_use() and screenshot_b64:
@@ -108,7 +110,8 @@ class ComputerUseFallback:
                     ]
                 )
                 img_bytes = base64.b64decode(screenshot_b64)
-                resp = client.models.generate_content(
+                resp = await asyncio.to_thread(
+                    client.models.generate_content,
                     model="gemini-4-hydrogen",
                     contents=[
                         types.Part.from_bytes(data=img_bytes, mime_type="image/png"),

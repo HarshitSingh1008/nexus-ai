@@ -199,14 +199,12 @@ class AutomationGuard:
                 return False
         
         try:
-            import ctypes
-            import ctypes.wintypes as w
-            pt = w.POINT()
-            if not self._GetCursorPos(ctypes.byref(pt)):
+            position = self.get_cursor_pos()
+            if position is None:
                 return False
-            
-            dx = pt.x - check_pos[0]
-            dy = pt.y - check_pos[1]
+
+            dx = position[0] - check_pos[0]
+            dy = position[1] - check_pos[1]
             dist_sq = dx * dx + dy * dy
             threshold_sq = MOUSE_YIELD_THRESHOLD_PX * MOUSE_YIELD_THRESHOLD_PX
             
@@ -217,6 +215,20 @@ class AutomationGuard:
             pass
         
         return False
+
+    def get_cursor_pos(self) -> Optional[Tuple[int, int]]:
+        """Get the real Win32 cursor position."""
+        if not self._windows:
+            return None
+        try:
+            import ctypes
+            import ctypes.wintypes as w
+            pt = w.POINT()
+            if not self._GetCursorPos(ctypes.byref(pt)):
+                return None
+            return int(pt.x), int(pt.y)
+        except Exception:
+            return None
     
     def get_status(self) -> Dict[str, Any]:
         """Get current guard status for debugging/HUD."""
@@ -232,34 +244,33 @@ class AutomationGuard:
     
     def _escape_monitor_loop(self) -> None:
         """Background thread: polls Escape key state for double-press detection."""
-        while True:
-            with self._state_lock:
-                if not self._state.armed:
-                    break
-                armed = self._state.armed
-            
-            if not armed:
-                break
-            
-            try:
-                # GetAsyncKeyState: high bit (0x8000) = key currently down
-                key_state = self._GetAsyncKeyState(VK_ESCAPE)
-                if key_state & 0x8000:
-                    now = time.monotonic()
-                    with self._state_lock:
-                        if self._state.last_escape_time > 0:
-                            elapsed_ms = (now - self._state.last_escape_time) * 1000
-                            if elapsed_ms <= DOUBLE_ESCAPE_WINDOW_MS:
-                                # Double-Escape detected!
-                                self._state.abort_event.set()
-                                logger.warning("AutomationGuard: Double-Escape kill switch triggered!")
-                                # Notify HUD via event bus (if available)
-                                self._emit_hud_alert("Automation halted (Double-Escape)")
-                        self._state.last_escape_time = now
-            except Exception:
-                pass
-            
-            time.sleep(0.02)  # 20ms polling = 50Hz
+        was_down = False
+        try:
+            while True:
+                with self._state_lock:
+                    if not self._state.armed:
+                        break
+
+                try:
+                    key_state = self._GetAsyncKeyState(VK_ESCAPE)
+                    is_down = bool(key_state & 0x8000)
+                    if is_down and not was_down:
+                        now = time.monotonic()
+                        with self._state_lock:
+                            if self._state.last_escape_time > 0:
+                                elapsed_ms = (now - self._state.last_escape_time) * 1000
+                                if elapsed_ms <= DOUBLE_ESCAPE_WINDOW_MS:
+                                    self._state.abort_event.set()
+                                    logger.warning("AutomationGuard: Double-Escape kill switch triggered!")
+                                    self._emit_hud_alert("Automation halted (Double-Escape)")
+                            self._state.last_escape_time = now
+                    was_down = is_down
+                except Exception:
+                    pass
+
+                time.sleep(0.02)
+        finally:
+            self._monitoring = False
     
     def _emit_hud_alert(self, message: str) -> None:
         """Emit status alert to HUD via OverlayIntegration if available."""
@@ -314,6 +325,11 @@ def guard_check_yield(expected_x: Optional[int] = None, expected_y: Optional[int
     """Check if user moved mouse (Mouse Always Wins)."""
     pos = (expected_x, expected_y) if expected_x is not None and expected_y is not None else None
     return get_automation_guard().check_yield(pos)
+
+
+def get_cursor_pos() -> Optional[Tuple[int, int]]:
+    """Get the real cursor position from the active automation guard."""
+    return get_automation_guard().get_cursor_pos()
 
 
 def guard_status() -> Dict[str, Any]:

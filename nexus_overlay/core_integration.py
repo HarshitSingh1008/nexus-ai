@@ -202,6 +202,11 @@ class OverlayIntegration:
                     on_error=on_error,
                 ),
             )
+            try:
+                from nexus_tools.screen_probe import set_active_live_session
+                set_active_live_session(self._live_session)
+            except Exception:
+                pass
             return self._live_session
         except Exception as exc:
             logger.debug("Gemini Live spine unavailable: %s", exc)
@@ -334,10 +339,20 @@ class OverlayIntegration:
 
         self.set_state("idle")
         logger.info("Overlay integration started")
+        try:
+            from nexus_brain.task_kernel import set_task_kernel_broadcast_enabled
+            set_task_kernel_broadcast_enabled(True)
+        except Exception:
+            pass
         return success
 
     def stop(self) -> None:
         """Stop all overlay services."""
+        try:
+            from nexus_brain.task_kernel import set_task_kernel_broadcast_enabled
+            set_task_kernel_broadcast_enabled(False)
+        except Exception:
+            pass
         self._monitor_running = False
         self._hold_running = False
         if self._monitor_thread and self._monitor_thread.is_alive():
@@ -346,6 +361,11 @@ class OverlayIntegration:
             self._hold_thread.join(timeout=1.0)
         if self._live_session is not None:
             self._run_coro_threadsafe(self._live_session.stop())
+        try:
+            from nexus_tools.screen_probe import set_active_live_session
+            set_active_live_session(None)
+        except Exception:
+            pass
         self._audio_tap.stop()
         self._ws_server.stop()
         logger.info("Overlay integration stopped")
@@ -1047,6 +1067,8 @@ class OverlayIntegration:
 
     async def _handle_hold_to_talk(self, phase: str) -> None:
         """Start/stop hold-to-talk capture (global hotkey)."""
+        if phase == "down":
+            self.on_user_turn_start()
         try:
             from nexus_audio.capture import get_audio_capture
             capture = get_audio_capture()
@@ -1195,6 +1217,7 @@ class OverlayIntegration:
                 self._hold_active = False
 
     async def _handle_mic_toggle_inner(self, action: str) -> None:
+        self.on_user_turn_start()
         live = getattr(self, "_live_session", None)
         if live is not None and not live.private_mode and self._live_enabled():
             # HUD click-to-talk maps onto Gemini Live activity signals. A
@@ -1401,6 +1424,7 @@ class OverlayIntegration:
     async def _process_text_input(
         self, text: str, input_type: str = "text"
     ) -> str:
+        self.on_user_turn_start()
         """Route transcribed or typed text through the orchestrator."""
         if not self._orchestrator:
             ready_ev = getattr(self, "_ready_event", None)
@@ -1555,7 +1579,7 @@ class OverlayIntegration:
 
             # Emit Approval Diff Card for DESTRUCTIVE_OR_EXTERNAL actions requiring approval
             try:
-                preview = str(getattr(event, "result_preview", "") or "")
+                preview = str(getattr(event, "result", "") or "")
                 if preview and preview.strip().startswith("{"):
                     parsed = json.loads(preview)
                     if isinstance(parsed, dict):
@@ -1578,7 +1602,7 @@ class OverlayIntegration:
                 pass
 
             try:
-                preview = str(getattr(event, "result_preview", "") or "")
+                preview = str(getattr(event, "result", "") or "")
                 if tool_name in ("screen_probe", "desktop_automation") and preview:
                     parsed = json.loads(preview) if preview.strip().startswith("{") else {}
                     res = parsed.get("result") if isinstance(parsed, dict) else None

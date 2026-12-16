@@ -32,8 +32,13 @@ from functools import lru_cache
 from nexus_config.settings import get_settings, APP_ROOT
 from nexus_config.audit_logger import get_audit_logger
 from nexus_brain.service_lifecycle import ServiceBase
-from nexus_brain.action_policy import ActionRiskClassifier, RiskLevel, get_undo_journal
-from nexus_brain.approval_store import get_approval_store, TIER_HIGH
+from nexus_brain.action_policy import ActionRiskClassifier
+from nexus_brain.approval_store import (
+    get_approval_store,
+    TIER_HIGH,
+    DECISION_ALWAYS_APPROVE,
+    DECISION_ALWAYS_DENY,
+)
 
 logger = logging.getLogger("nexus.registry")
 
@@ -54,7 +59,11 @@ CANONICAL_LLM_TOOLS: Tuple[str, ...] = (
     "task_runner",
 )
 _VALID_TOOL_ACTIONS: Dict[str, Tuple[str, ...]] = {
-    "task_runner": ("spawn", "watch", "status", "pause", "resume", "cancel", "recall"),
+    "task_runner": (
+        "spawn", "watch", "status", "pause", "resume", "cancel", "recall",
+        "list_routines", "compile_routine", "run_routine", "delete_routine",
+        "sandbox_start", "sandbox_stop",
+    ),
     "file_manager": (
         "read", "write", "copy", "move", "delete", "list", "search",
         "mkdir", "exists", "info", "apply_patch", "undo", "undo_history",
@@ -681,60 +690,24 @@ class ToolRegistry(ServiceBase):
         
         needs_approval = ActionRiskClassifier.requires_approval(tool_name, action, approval_mode)
         
-        # Snapshot for reversible writes BEFORE execution
-        undo_journal = get_undo_journal()
-        if risk == RiskLevel.REVERSIBLE_WRITE:
-            if tool_name == "file_manager" and action in ("write", "copy", "move", "delete", "apply_patch"):
-                file_path = tool_input.get("path") or tool_input.get("file_path") or tool_input.get("destination")
-                if file_path:
-                    from pathlib import Path
-                    p = Path(file_path)
-                    if action == "delete":
-                        # Snapshot before delete (if exists)
-                        if p.exists():
-                            undo_journal.snapshot_file(p, tool_name, action, f"Delete {p.name}", created=False)
-                    elif action == "move":
-                        src = tool_input.get("path") or tool_input.get("source")
-                        dst = tool_input.get("destination") or tool_input.get("file_path")
-                        if src and dst:
-                            undo_journal.snapshot_file(Path(src), tool_name, action, f"Move {src} -> {dst}", 
-                                                                   metadata={"source": src, "destination": dst}, created=False)
-                    elif action == "write":
-                        # Snapshot before overwrite (if exists) or mark as created
-                        created = not p.exists()
-                        undo_journal.snapshot_file(p, tool_name, action, f"Write {p.name}", created=created)
-                    else:
-                        created = not p.exists()
-                        undo_journal.snapshot_file(p, tool_name, action, f"{action.capitalize()} {p.name}", created=created)
-            
-            elif tool_name == "knowledge_memory" and action == "clipboard_write":
-                text = tool_input.get("text", "")
-                if text:
-                    import pyperclip
-                    try:
-                        prior = pyperclip.paste()
-                        if prior:
-                            undo_journal.snapshot_clipboard(prior)
-                    except Exception:
-                        pass
-            
-            elif tool_name == "window_manager" and action in ("move", "resize", "minimize", "maximize", "restore", "close", "focus", "snap_left", "snap_right"):
-                hwnd = tool_input.get("hwnd") or tool_input.get("window_title")
-                if hwnd:
-                    # hwnd might be title, need to resolve
-                    pass  # Simplified - window snapshots would need hwnd resolution
-            
-            elif tool_name == "open_application" and action == "open":
-                # Snapshot will be handled by open_application tool itself
-                pass
-        
         # Check if approval needed
-        if needs_approval and risk == RiskLevel.DESTRUCTIVE_OR_EXTERNAL:
-            # Queue for approval
+        if needs_approval:
             approval_store = get_approval_store()
             permission_key = f"{tool_name}:{action}"
             tier = TIER_HIGH
-            
+            permission = approval_store.get_permission(permission_key)
+            if permission is not None:
+                if permission.decision == DECISION_ALWAYS_APPROVE:
+                    needs_approval = False
+                elif permission.decision == DECISION_ALWAYS_DENY:
+                    return json.dumps({
+                        "success": False,
+                        "result": None,
+                        "error": "Permission denied by approval memory",
+                        "permission_denied": True,
+                        "permission_key": permission_key,
+                    })
+        if needs_approval:
             pending = approval_store.queue_action(
                 action_type=f"{tool_name}:{action}",
                 description=f"{tool_name}.{action}",
@@ -790,24 +763,6 @@ class ToolRegistry(ServiceBase):
             
             duration_ms = (time.perf_counter() - start) * 1000
 
-            try:
-                from nexus_brain.six_clocks import ActionClockRecord, get_six_clocks
-                act = str(tool_input.get("action") or tool_input.get("operation") or "")
-                get_six_clocks().record(
-                    ActionClockRecord(
-                        tool=tool_name,
-                        action=act,
-                        tier=2 if (is_ui or is_ui_op) else 0,
-                        provider_slot="registry",
-                        dispatch_ms=round(duration_ms, 3),
-                        verified=True,
-                        success=True,
-                        zero_llm=False,
-                    )
-                )
-            except Exception:
-                pass
-            
             # Redact leaked API keys / tokens / OTPs / cards from tool output before returning
             if isinstance(result, str):
                 from nexus_tools.security_guard import log_action, redact_secrets
@@ -824,6 +779,30 @@ class ToolRegistry(ServiceBase):
                     )
 
             ok_out, out_err = is_tool_output_success(result)
+            parsed_verified = False
+            try:
+                parsed = json.loads(result) if isinstance(result, str) else result
+                if isinstance(parsed, dict):
+                    parsed_verified = bool(parsed.get("verified", False))
+            except Exception:
+                parsed_verified = False
+            try:
+                from nexus_brain.six_clocks import ActionClockRecord, get_six_clocks
+                act = str(tool_input.get("action") or tool_input.get("operation") or "")
+                get_six_clocks().record(
+                    ActionClockRecord(
+                        tool=tool_name,
+                        action=act,
+                        tier=2 if (is_ui or is_ui_op) else 0,
+                        provider_slot="registry",
+                        dispatch_ms=round(duration_ms, 3),
+                        verified=parsed_verified,
+                        success=ok_out,
+                        zero_llm=False,
+                    )
+                )
+            except Exception:
+                pass
             self._audit_logger.log(
                 event_type="TOOL_SUCCESS" if ok_out else "TOOL_FAILURE",
                 data=audit_data,
@@ -838,6 +817,23 @@ class ToolRegistry(ServiceBase):
         
         except Exception as e:
             duration_ms = (time.perf_counter() - start) * 1000
+            try:
+                from nexus_brain.six_clocks import ActionClockRecord, get_six_clocks
+                act = str(tool_input.get("action") or tool_input.get("operation") or "")
+                get_six_clocks().record(
+                    ActionClockRecord(
+                        tool=tool_name,
+                        action=act,
+                        tier=2 if (is_ui or is_ui_op) else 0,
+                        provider_slot="registry",
+                        dispatch_ms=round(duration_ms, 3),
+                        verified=False,
+                        success=False,
+                        zero_llm=False,
+                    )
+                )
+            except Exception:
+                pass
 
             try:
                 from nexus_brain.six_clocks import ActionClockRecord, get_six_clocks
@@ -1008,6 +1004,10 @@ class ToolRegistry(ServiceBase):
         else:
             unexpected = set(tool_input) - expected
         missing = sorted(name for name in required if name not in tool_input)
+        if tool_name == "file_manager" and "path" not in tool_input:
+            action_value = tool_input.get("operation", tool_input.get("action"))
+            if str(action_value).lower() not in ("undo", "undo_history"):
+                missing.append("path")
         valid_actions = _VALID_TOOL_ACTIONS.get(tool_name, ())
         action_value = tool_input.get("action", tool_input.get("operation"))
         invalid_action = bool(

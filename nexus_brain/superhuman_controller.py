@@ -296,6 +296,25 @@ class SuperhumanController:
             except Exception:
                 pass
 
+            if parsed_res.get("success") is not False:
+                try:
+                    mem = self._get_memory()
+                    if mem is not None and hasattr(mem, "record_task_step"):
+                        mem.record_task_step(
+                            task_id=task_id,
+                            step_index=len(dispatched),
+                            tool_name=tool_name,
+                            status="completed",
+                            output_payload={
+                                "tool": tool_name,
+                                "tier": int(action_obj.get("tier", milestone.preferred_tier)),
+                                "args": tool_args,
+                                "result": parsed_res,
+                            },
+                        )
+                except Exception:
+                    pass
+
             dispatched.append({"tool": tool_name, "args": tool_args, "result": parsed_res or raw_res})
 
             if parsed_res.get("requires_approval") is True:

@@ -218,10 +218,30 @@ export default function App() {
           if (typeof data.enabled === 'boolean' && data.applied !== false) {
             setStealthEnabled(Boolean(data.enabled))
           }
+        } else if (data.type === 'status_alert') {
+          setStatusNote(String(data.message || ''))
+        } else if (data.type === 'approval_diff_card') {
+          setPendingApprovals((prev) => [
+            ...prev.filter((item) => item.id !== data.action_id),
+            {
+              id: String(data.action_id || ''),
+              action_type: String(data.description || data.action_type || 'Pending approval'),
+              description: String(data.description || 'Pending approval'),
+              payload: data.payload || {},
+              permission_key: String(data.permission_key || ''),
+              tier: String(data.tier || data.risk || 'high'),
+              status: 'pending',
+              created_at: String(data.timestamp || ''),
+              expires_at: '',
+            },
+          ])
         } else if (data.type === 'live_status') {
           setLiveAvailable(Boolean(data.enabled))
           setLiveConnected(Boolean(data.connected))
           setPrivateMode(Boolean(data.private_mode))
+          setHandsFreeEnabled(Boolean(data.hands_free))
+          if (typeof data.vision_watch === 'boolean') setVisionWatch(data.vision_watch)
+          if (data.private_mode) setVisionWatch(false)
         } else if (data.type === 'layer_update' && data.layer) {
           const incoming = data.layer as MissionLayer
           setMissionLayers((prev) => {
@@ -238,8 +258,6 @@ export default function App() {
           setReadyProviders(typeof data.ready === 'number' ? data.ready : 0)
         } else if (data.type === 'hands_free_status') {
           setHandsFreeEnabled(Boolean(data.enabled))
-          if (typeof data.vision_watch === 'boolean') setVisionWatch(data.vision_watch)
-          if (data.private_mode) setVisionWatch(false)
         } else if (data.type === 'vision_status') {
           setVisionWatch(Boolean(data.enabled))
         } else if (data.type === 'models') {

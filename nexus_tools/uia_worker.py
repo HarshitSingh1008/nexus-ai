@@ -15,13 +15,13 @@ import queue
 import threading
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from nexus_config.settings import APP_ROOT
 
 logger = logging.getLogger("nexus.uia_worker")
 
 # Global constants
-APP_ROOT = Path(__file__).resolve().parent.parent
 COMTYPES_GEN_DIR = APP_ROOT / "comtypes_gen"
 COMTYPES_GEN_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -83,12 +83,14 @@ class UIAWorker:
         self._last_foreground_hwnd = 0
         self._last_foreground_title = ""
         self._last_foreground_pid = 0
+        self._init_ok = False
         
     def start(self) -> bool:
         """Start the COM STA worker thread."""
         if self._running and self._thread and self._thread.is_alive():
-            return True
-            
+            return bool(self._init_ok)
+
+        self._init_ok = False
         self._running = True
         self._ready_event.clear()
         self._thread = threading.Thread(target=self._run, name="nexus-uia-worker", daemon=True)
@@ -99,7 +101,10 @@ class UIAWorker:
             logger.error("UIAWorker failed to start within 10 seconds")
             self._running = False
             return False
-            
+
+        if not self._init_ok:
+            self._running = False
+            return False
         logger.info("UIAWorker started successfully")
         return True
     
@@ -116,6 +121,7 @@ class UIAWorker:
         self._iu = None
         self._mod = None
         self._coinitialized = False
+        self._init_ok = False
         logger.info("UIAWorker stopped")
     
     def _run(self) -> None:
@@ -140,7 +146,7 @@ class UIAWorker:
                 self._mod.IUIAutomation,
                 1  # CLSCTX_INPROC_SERVER
             )
-            
+            self._init_ok = True
             logger.debug("UIAWorker: CUIAutomation created successfully")
             self._ready_event.set()
             
@@ -278,12 +284,16 @@ class UIAWorker:
         max_items = max(1, min(int(max_items), 150))
         
         # Get root element
+        if hwnd is None:
+            hwnd = ctypes.windll.user32.GetForegroundWindow()
         if hwnd:
             root = self._iu.ElementFromHandle(hwnd)
-        else:
+        elif hwnd == 0:
             root = self._iu.GetFocusedElement()
             if not root:
                 root = self._iu.GetRootElement()
+        else:
+            root = None
         
         if not root:
             return {"error": "Could not get UIA root element", "controls": []}
@@ -341,14 +351,14 @@ class UIAWorker:
                 rect = el.CurrentBoundingRectangle
                 x = y = w = h = cx = cy = 0
                 has_rect = False
-                if rect and not (rect.left == 0 and rect.top == 0 and rect.width == 0 and rect.height == 0):
+                if rect:
                     x = int(round(rect.left))
                     y = int(round(rect.top))
-                    w = int(round(rect.width))
-                    h = int(round(rect.height))
+                    w = int(round(rect.right - rect.left))
+                    h = int(round(rect.bottom - rect.top))
                     cx = x + w // 2
                     cy = y + h // 2
-                    has_rect = True
+                    has_rect = w > 0 and h > 0
                 
                 # Control type name
                 ctype_name = self._control_type_name(ctype_id)
@@ -370,6 +380,12 @@ class UIAWorker:
                     "cx": cx, "cy": cy,
                     "processId": proc_id,
                 }
+                try:
+                    from nexus_tools.screen_probe import is_sensitive_element
+                    if is_sensitive_element(item):
+                        continue
+                except Exception:
+                    pass
                 
                 # Try to get value for Edit/ComboBox
                 if ctype_id in (self._mod.UIA_EditControlTypeId, self._mod.UIA_ComboBoxControlTypeId):
@@ -392,7 +408,7 @@ class UIAWorker:
     
     def _do_invoke_control(self, target: str, app: str, control_type: str) -> Dict[str, Any]:
         """Invoke a control by name."""
-        ctrl = self._find_control_by_name(target, app)
+        ctrl = self._do_find_control(target, app, 120)
         if not ctrl:
             return {"success": False, "error": f"Control '{target}' not found"}
         
@@ -434,7 +450,7 @@ class UIAWorker:
     
     def _do_set_value(self, target: str, value: str, app: str) -> Dict[str, Any]:
         """Set value on a control via ValuePattern."""
-        ctrl = self._find_control_by_name(target, app)
+        ctrl = self._do_find_control(target, app, 120)
         if not ctrl:
             return {"success": False, "error": f"Control '{target}' not found"}
         

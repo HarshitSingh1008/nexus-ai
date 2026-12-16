@@ -8,6 +8,7 @@ import logging
 import time
 import threading
 import uuid
+import inspect
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Dict, Optional
@@ -15,6 +16,13 @@ from typing import Any, Callable, Dict, Optional
 from nexus_memory.memory_store import get_memory_store
 
 logger = logging.getLogger("nexus.task_kernel")
+_OVERLAY_INTEGRATION_CACHE = None
+_OVERLAY_BROADCAST_ENABLED = False
+
+
+def set_task_kernel_broadcast_enabled(enabled: bool) -> None:
+    global _OVERLAY_BROADCAST_ENABLED
+    _OVERLAY_BROADCAST_ENABLED = bool(enabled)
 
 
 class ResourceType(str, Enum):
@@ -44,6 +52,7 @@ class TaskKernel:
         self.memory = get_memory_store()
         self.gui_lock = asyncio.Lock()
         self.audio_queue: asyncio.Queue[LayerAnnouncement] = asyncio.Queue()
+        self._gui_loop = None
         self._user_busy = False
         self._tasks: Dict[str, asyncio.Task] = {}
         self._pause_events: Dict[str, asyncio.Event] = {}
@@ -55,9 +64,14 @@ class TaskKernel:
         self._user_busy = bool(busy)
 
     def _broadcast(self, payload: Dict[str, Any]) -> None:
+        if not _OVERLAY_BROADCAST_ENABLED:
+            return
         try:
-            from nexus_overlay.core_integration import get_overlay_integration
-            integration = get_overlay_integration()
+            global _OVERLAY_INTEGRATION_CACHE
+            if _OVERLAY_INTEGRATION_CACHE is None:
+                from nexus_overlay.core_integration import get_overlay_integration
+                _OVERLAY_INTEGRATION_CACHE = get_overlay_integration()
+            integration = _OVERLAY_INTEGRATION_CACHE
             ws = getattr(integration, "_ws_server", None)
             if ws and hasattr(ws, "send_json"):
                 ws.send_json(payload)
@@ -105,11 +119,38 @@ class TaskKernel:
     async def _run_layer(self, task_id: str, title: str, lane: ResourceType, worker_fn: Callable[..., Any], metadata: Dict[str, Any]) -> Any:
         cancel_event = self._cancel_events[task_id]
         pause_event = self._pause_events[task_id]
+        if lane == ResourceType.GUI:
+            active_loop = asyncio.get_running_loop()
+            if getattr(self, "_gui_loop", None) is not active_loop:
+                self._gui_loop = active_loop
+                self.gui_lock = asyncio.Lock()
         try:
             self.memory.upsert_task(task_id, title, lane.value, "RUNNING")
             self._broadcast({"type": "layer_update", "layer": self.memory.get_task(task_id)})
 
             async def guarded_worker():
+                async def invoke_worker():
+                    try:
+                        sig = inspect.signature(worker_fn)
+                        params = list(sig.parameters)
+                        kwargs = {}
+                        if "metadata" in params:
+                            kwargs["metadata"] = metadata
+                        if "cancel_event" in params:
+                            kwargs["cancel_event"] = cancel_event
+                        if "pause_event" in params:
+                            kwargs["pause_event"] = pause_event
+                        if "task_id" in params:
+                            kwargs["task_id"] = task_id
+                        args = [] if kwargs else [metadata]
+                        if asyncio.iscoroutinefunction(worker_fn):
+                            return await worker_fn(*args, **kwargs)
+                        return await asyncio.to_thread(worker_fn, *args, **kwargs)
+                    except (TypeError, ValueError):
+                        if asyncio.iscoroutinefunction(worker_fn):
+                            return await worker_fn(metadata)
+                        return await asyncio.to_thread(worker_fn, metadata)
+
                 if lane == ResourceType.GUI:
                     async with self.gui_lock:
                         from nexus_tools.automation_guard import guard_check_yield
@@ -119,14 +160,12 @@ class TaskKernel:
                             await asyncio.sleep(0.05)
                         if cancel_event.is_set():
                             raise asyncio.CancelledError
-                        return await worker_fn(metadata) if asyncio.iscoroutinefunction(worker_fn) else await asyncio.to_thread(worker_fn, metadata)
+                        return await invoke_worker()
                 while pause_event.is_set() and not cancel_event.is_set():
                     await asyncio.sleep(0.05)
                 if cancel_event.is_set():
                     raise asyncio.CancelledError
-                if asyncio.iscoroutinefunction(worker_fn):
-                    return await worker_fn(metadata)
-                return await asyncio.to_thread(worker_fn, metadata)
+                return await invoke_worker()
 
             output = await guarded_worker()
             if isinstance(output, str):
@@ -207,6 +246,10 @@ class TaskKernel:
     async def audio_bus_loop(self) -> None:
         while True:
             announcement = await self.audio_queue.get()
+            try:
+                self.audio_queue.task_done()
+            except Exception:
+                pass
             while self._user_busy:
                 await asyncio.sleep(0.25)
             try:
@@ -219,10 +262,13 @@ class TaskKernel:
             except Exception as exc:
                 logger.debug("Layer audio announcement skipped: %s", exc)
 
+    async def run_step(self, task_id: str, step_id: str, idempotency_key: str, fn):
+        return await self.memory.run_step(task_id, step_id, idempotency_key, fn)
+
     async def shutdown(self) -> None:
         for task_id in list(self._tasks):
             self.cancel_layer(task_id)
-        asyncio_tasks = [task for task in list(self._tasks.values()) if hasattr(task, "cancel") and hasattr(task, "add_done_callback") is False]
+        asyncio_tasks = [task for task in list(self._tasks.values()) if isinstance(task, asyncio.Task)]
         if asyncio_tasks:
             await asyncio.gather(*asyncio_tasks, return_exceptions=True)
         if self._audio_task:

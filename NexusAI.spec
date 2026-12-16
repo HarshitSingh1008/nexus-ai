@@ -80,7 +80,15 @@ hiddenimports = [
     'tiktoken_ext.openai_public',
     'sherpa_onnx',
     'kokoro_onnx',
+    'comtypes',
+    'comtypes.client',
+    'comtypes.gen',
 ]
+try:
+    datas += collect_dynamic_libs('sherpa_onnx')
+    datas += collect_dynamic_libs('kokoro_onnx')
+except Exception:
+    pass
 hiddenimports += collect_submodules('google.genai')
 hiddenimports += collect_submodules('mcp')
 

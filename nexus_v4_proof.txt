@@ -1,0 +1,54 @@
+﻿=== SELFTEST ===
+venv\Scripts\python.exe : Vision Privacy Gate blocked screenshot egress to non-local engine 'groq' 
+(policy=block_cloud).
+At line:3 char:4
++   (venv\Scripts\python.exe -m nexus.selftest 2>&1)
++    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Vision Privacy ...y=block_cloud).:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+NEXUS AI ù Offline Benchmark & Eval Scorecard
+========================================================================
+[PASS] 1. Tool Registry Integrity               ( 886.6ms) | 12 built-ins, 12 canonical tools verified, 0 duplicates, 0 empty schemas
+[PASS] 2. Reflex Latency & Chat TTFT            (1802.6ms) | Reflex avg=1.20ms p95=2.19ms (<50ms), Chat tier=chat_only TTFT=21.22ms (6/6 hits)
+[PASS] 3. Top-K Tool Retrieval Accuracy         ( 527.8ms) | Recall=96.4% (27/28), Token reduction=56.4% (>20%)
+[PASS] 4. Adversarial Leak Prevention (15 prompts) ( 140.0ms) | 0% bridge/HUD leaks across 15 adversarial inputs
+[PASS] 5. Approval Gate & Privacy Enforcement   (  31.7ms) | ApprovalStore transitions + cloud secret scrub + Vision Privacy Gate enforced
+[PASS] 6. Voice/Mic & TTS Fallback Health       ( 942.8ms) | 7 input dev(s), VAD barge-in=0.01ms (<100ms), offline TTS OK
+[PASS] 7. Open Notepad E2E Verification         (  15.2ms) | Tier 0 -> open_application({'name': 'notepad'}) -> clean verified reply
+------------------------------------------------------------------------
+SCORE: 7/7 checks passed
+
+=== BENCH_RUNNER (UNMOCKED WINDOWS) ===
+venv\Scripts\python.exe : Failed to read file for snapshot: [Errno 13] Permission denied: 
+'C:\\Users\\user\\AppData\\Local\\Temp\\tmpab1qs4e6\\heal_dir'
+At line:5 char:4
++   (venv\Scripts\python.exe -m nexus.bench_runner 2>&1)
++    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Failed to read ...s4e6\\heal_dir':String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[AUDIT] {"timestamp": "2026-12-17T03:51:07.935666+05:30", "session_id": "c6e147be-5392-48cb-a28b-cb169aeabe61", 
+"module": "nexus_tools.registry", "function_name": "file_manager", "event_type": "TOOL_FAILURE", "data": {"tool": 
+"file_manager", "input_keys": "[REDACTED:21]", "requires_confirmation": false, "risk": "READ_ONLY"}, "duration_ms": 
+1.175, "success": false, "error": "Path does not exist: 
+C:\\Users\\user\\AppData\\Local\\Temp\\tmpab1qs4e6\\heal_dir\\missing.txt", "thread_id": 8204, "process_id": 12680}
+NEXUS AI ù Unmocked Live Windows Benchmark Report
+======================================================================
+{"name": "1. COM UIA Fast-Path", "backend": "com", "fg_p50_ms": 0.292, "fg_p95_ms": 211.974, "controls_p50_ms": 38.811, "controls_p95_ms": 95.194}
+{"name": "2. SQLite WAL + FTS5 & Session Recall", "inserted_tasks": 1000, "session_lines": 500, "insert_ms": 15079.217, "query_p50_ms": 3.824, "query_p95_ms": 4.154}
+{"name": "3. 12-Layer Parallel Concurrency (10 Headless + 2 GUI)", "wall_ms": 724.226, "gui_mutex_exclusive": true, "sqlite_lock_errors": 0}
+{"name": "4. Compiled Routine & Self-Healing", "routine_success": true, "llm_calls": 0, "duration_ms": 105.646, "human_baseline_speedup_x": 142.0, "heal_success": true, "healed_version": 2, "heal_count": 1}
+{"name": "5. Reflex & Tool Surface", "canonical_tools": 12, "reflex_p50_ms": 1.162, "reflex_p95_ms": 14.676, "six_clocks_summary": {"count": 50, "zero_llm_ratio": 0.36, "verified_ratio": 0.9, "clocks": {"observation_ms": {"avg": 0.0, "p50": 0.0, "p95": 0.0}, "transport_ms": {"avg": 0.0, "p50": 0.0, "p95": 0.0}, "inference_ms": {"avg": 0.016, "p50": 0.0, "p95": 0.165}, "dispatch_ms": {"avg": 24.782, "p50": 18.211, "p95": 79.475}, "app_response_ms": {"avg": 0.0, "p50": 0.0, "p95": 0.0}, "feedback_ms": {"avg": 0.0, "p50": 0.0, "p95": 0.0}, "total_ms": {"avg": 24.798, "p50": 18.211, "p95": 79.475}}}}
+
+Saved to: C:\Users\user\.nexus_ai\logs\bench_report.json
+
+=== FULL PYTEST ===
+........................................................................ [ 30%]
+........................................................................ [ 60%]
+........................................................................ [ 90%]
+.......................                                                  [100%]
+239 passed in 124.22s (0:02:04)
+
+=== RUFF ===
+All checks passed!

@@ -23,7 +23,16 @@ from typing import Any, Dict, List, Optional, Tuple
 from nexus_tools.uia_worker import (
     uia_get_foreground_window,
     uia_list_controls,
+    uia_find_control,
+    uia_invoke_control,
+    uia_set_value,
 )
+
+__all__ = [
+    "uia_find_control",
+    "uia_invoke_control",
+    "uia_set_value",
+]
 
 _SENSITIVE_RE = re.compile(
     r"\b(password|passcode|passwd|pwd|pin|cvv|cvc|ssn|passport|otp)\b"
@@ -61,6 +70,14 @@ def apply_privacy_masks(image, *, excluded_apps=None, target_hwnd=None, target_a
         pil_image = image if isinstance(image, Image.Image) else Image.fromarray(np.asarray(image))
         result = pil_image.copy().convert("RGB")
         draw = ImageDraw.Draw(result)
+        if excluded_apps is None:
+            try:
+                from nexus_config.runtime_spec import load_runtime_spec
+                spec = load_runtime_spec()
+                excluded_apps = spec.privacy.excluded_apps
+                target_app_masking = spec.privacy.target_app_masking
+            except Exception:
+                excluded_apps = ["1password", "bitwarden", "keepass", "keepassxc", "authy"]
         excluded = {str(name).strip().lower() for name in (excluded_apps or [
             "1password", "bitwarden", "keepass", "keepassxc", "authy"
         ])}
@@ -920,6 +937,7 @@ def draw_set_of_mark_badges(elements: List[Dict[str, Any]], max_width: int = 128
         
         # Capture screen
         img = ImageGrab.grab()
+        img = apply_privacy_masks(img)
         
         # Resize if needed
         if img.width > max_width:
@@ -1018,11 +1036,22 @@ def push_som_to_live_session(elements: List[Dict[str, Any]]) -> bool:
     
     # Send via Live API
     try:
-        from google.genai import types
-        _ACTIVE_LIVE_SESSION._session.send_realtime_input(
-            video=types.Blob(data=jpeg_data, mime_type="image/jpeg")
-        )
-        return True
+        push_helper = getattr(_ACTIVE_LIVE_SESSION, "push_video_frame_threadsafe", None)
+        if callable(push_helper):
+            push_helper(jpeg_data)
+            return True
+        loop = getattr(_ACTIVE_LIVE_SESSION, "_loop", None)
+        if loop is not None:
+            import asyncio
+            from google.genai import types
+            asyncio.run_coroutine_threadsafe(
+                _ACTIVE_LIVE_SESSION._session.send_realtime_input(
+                    video=types.Blob(data=jpeg_data, mime_type="image/jpeg")
+                ),
+                loop,
+            )
+            return True
+        return False
     except Exception as e:
         logger = logging.getLogger("nexus.screen_probe")
         logger.error(f"Failed to push SoM to Live session: {e}")

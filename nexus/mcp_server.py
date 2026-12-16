@@ -20,7 +20,7 @@ def create_server():
         return await registry.execute(name, payload, is_ui=False)
 
     @server.tool()
-    async def screen_probe(action: str = "probe", **kwargs: Any) -> str:
+    async def screen_probe(action: str = "see", **kwargs: Any) -> str:
         return await execute("screen_probe", {"action": action, **kwargs})
 
     @server.tool()
@@ -36,8 +36,9 @@ def create_server():
         return await execute("knowledge_memory", {"action": action, **kwargs})
 
     @server.tool()
-    async def file_manager(action: str, **kwargs: Any) -> str:
-        return await execute("file_manager", {"action": action, **kwargs})
+    async def file_manager(operation: str, path: str = "", **kwargs: Any) -> str:
+        payload = {"operation": operation, "path": path, **kwargs}
+        return await execute("file_manager", payload)
 
     return server
 

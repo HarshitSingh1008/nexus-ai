@@ -13,6 +13,11 @@ from typing import Any, Dict, List, Optional
 from nexus_config.settings import APP_ROOT
 
 
+def _sanitize_fts_query(query: str) -> str:
+    tokens = str(query or "").split()
+    return " ".join(f'"{token.replace(chr(34), " ").strip()}"' for token in tokens if token.strip())
+
+
 class MemoryStore:
     def __init__(self, db_path: Optional[Path] = None, tmp_dir: Optional[Path] = None):
         self.db_path = Path(db_path or APP_ROOT / "db" / "nexus_memory.db")
@@ -124,7 +129,7 @@ class MemoryStore:
         return cur.rowcount > 0
 
     def search(self, query: str, collection: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
-        terms = " ".join((query or "").split())
+        terms = _sanitize_fts_query(query)
         if not terms:
             return []
         sql = "SELECT m.rowid, m.doc_id, m.collection, m.document, m.metadata_json, bm25(memories_bm25) AS score " \
@@ -314,13 +319,14 @@ class MemoryStore:
     def get_active_tasks(self) -> List[Dict[str, Any]]:
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT * FROM tasks WHERE status NOT IN ('done','completed','failed','cancelled') "
+                "SELECT * FROM tasks WHERE LOWER(status) NOT IN ('done','completed','failed','cancelled') "
                 "ORDER BY updated_at DESC"
             ).fetchall()
         return [dict(r) for r in rows]
 
     def recall_tasks(self, query: str = "", hours_back: Optional[float] = None, limit: int = 20) -> List[Dict[str, Any]]:
         if query:
+            query = _sanitize_fts_query(query)
             with closing(self._connect()) as conn:
                 rows = conn.execute(
                     "SELECT t.* FROM memory_fts f JOIN tasks t ON t.task_id=f.ref_id "
@@ -338,6 +344,7 @@ class MemoryStore:
 
     def recall_permanent(self, query: str = "", limit: int = 20) -> List[Dict[str, Any]]:
         if query:
+            query = _sanitize_fts_query(query)
             with closing(self._connect()) as conn:
                 rows = conn.execute(
                     "SELECT n.* FROM memory_fts f JOIN permanent_notes n ON n.note_id=f.ref_id "

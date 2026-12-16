@@ -16,10 +16,10 @@ class ObservationDiffer:
 
     @staticmethod
     def _item_key(item: Dict[str, Any], idx: int) -> str:
-        eid = item.get("id") or item.get("uid") or item.get("automation_id")
+        eid = item.get("id") or item.get("uid") or item.get("automationId") or item.get("automation_id")
         if eid:
             return str(eid)
-        role = str(item.get("role") or item.get("control_type") or item.get("tag") or "el")
+        role = str(item.get("role") or item.get("control_type") or item.get("type") or item.get("tag") or "el")
         name = str(item.get("name") or item.get("title") or item.get("text") or "")[:40]
         if name:
             return f"{role}:{name}"
@@ -28,7 +28,7 @@ class ObservationDiffer:
     @staticmethod
     def _compact_item(item: Dict[str, Any]) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
-        for k in ("role", "control_type", "tag", "name", "title", "text", "value", "enabled", "focused", "cx", "cy"):
+        for k in ("role", "control_type", "type", "automationId", "automation_id", "tag", "name", "title", "text", "value", "enabled", "focused", "cx", "cy", "width", "height", "x", "y"):
             if k in item and item[k] not in (None, ""):
                 val = item[k]
                 out[k] = str(val)[:80] if isinstance(val, str) else val
@@ -52,6 +52,8 @@ class ObservationDiffer:
                 "mode": "initial",
                 "count": len(cur_map),
                 "items": [{"key": k, **v} for k, v in list(cur_map.items())[:40]],
+                "changed": True,
+                "no_op": False,
             }
 
         added = [{"key": k, **v} for k, v in cur_map.items() if k not in prev_map]
@@ -69,6 +71,8 @@ class ObservationDiffer:
             "+added": added[:25],
             "-removed": removed[:25],
             "~changed": changed[:25],
+            "changed": bool(added or removed or changed),
+            "no_op": not (added or removed or changed),
         }
 
     def clear(self, task_id: str) -> None:

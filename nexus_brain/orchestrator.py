@@ -1113,6 +1113,11 @@ class AgentOrchestrator:
         """Local-first multi-step ReAct tool-calling loop using LLMRouter + ToolRegistry."""
         from nexus_brain.loop_guard import LoopGuard
         from nexus_brain.conversation_summarizer import get_conversation_summarizer
+        from nexus_memory.memory_store import get_memory_store
+        try:
+            get_memory_store().log_session_event("user", user_input)
+        except Exception:
+            pass
 
         await emit_ui_state(UIState.THINKING, "Reasoning with tools...", request_id)
         tracer.mark("llm_request_sent")
@@ -1136,8 +1141,8 @@ class AgentOrchestrator:
             f"{memory_block}\n\n"
             "Prefer fast programmatic tools (file_manager, run_system_command powershell, open_application) before clicking around in GUI windows.\n"
             "To see the user's screen, call screen_probe with action='see' or action='find_text'.\n"
-            "To automate desktop UI, use window_manager + desktop_automation (click, type, paste, hotkey, wait).\n"
-            "To fill web forms or automate web pages, use browser_ghost (open/navigate -> inspect -> fill_form/type -> click).\n\n"
+            "To automate desktop UI, use desktop_automation (click, type, paste, hotkey, wait, window actions).\n"
+            "To fill web forms or automate web pages, use web_tools with browser_ghost actions.\n\n"
             "Available tools:\n"
             f"{tools_prompt}\n\n"
             "To invoke a tool, respond ONLY with JSON:\n"
@@ -1275,6 +1280,10 @@ class AgentOrchestrator:
             ) or "Task completed."
 
         await emit_ui_text_final(request_id, final_answer, intent="general")
+        try:
+            get_memory_store().log_session_event("assistant", final_answer)
+        except Exception:
+            pass
         await self._speak_response(final_answer)
         await emit_ui_state(UIState.IDLE, "Ready", request_id)
         return {

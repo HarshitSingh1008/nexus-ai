@@ -33,7 +33,12 @@ class VoiceprintVerifier:
             model = APP_ROOT / "models" / "speaker" / "wespeaker_en_voxceleb_resnet34_LM.onnx"
             if not model.exists():
                 return None
-            self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(str(model))
+            config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                model=str(model),
+                num_threads=1,
+                provider="cpu",
+            )
+            self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(config)
             return self._extractor
         except Exception:
             return None

@@ -10,8 +10,12 @@ and splits multi-action utterances safely ('open Notepad and snap left').
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_ROUTINE_TRIGGER_CACHE: Optional[List[Dict[str, Any]]] = None
+_ROUTINE_TRIGGER_CACHE_AT: float = 0.0
 
 _VERB_PREFIX_RE = re.compile(
     r"^\s*(?:(?:hey|ok|okay|so|um+|uh+|please|pls|nexus|nus|can you|could you|would you|can u)[\s,]+)*"
@@ -407,8 +411,12 @@ class ReflexRouter:
         # Compiled 0-LLM routines with trigger phrases
         try:
             from nexus_memory.memory_store import get_memory_store
-
-            for row in get_memory_store().list_routines():
+            global _ROUTINE_TRIGGER_CACHE, _ROUTINE_TRIGGER_CACHE_AT
+            now = time.monotonic()
+            if _ROUTINE_TRIGGER_CACHE is None or now - _ROUTINE_TRIGGER_CACHE_AT > 5.0:
+                _ROUTINE_TRIGGER_CACHE = get_memory_store().list_routines()
+                _ROUTINE_TRIGGER_CACHE_AT = now
+            for row in _ROUTINE_TRIGGER_CACHE:
                 phrases = __import__("json").loads(row.get("trigger_phrases_json") or "[]")
                 for phrase in phrases:
                     p_low = str(phrase or "").strip().lower()

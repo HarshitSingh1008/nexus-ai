@@ -19,6 +19,8 @@ export const ScreenCanvas: React.FC = () => {
   const wsRef = useRef<WebSocket | null>(null);
   const [mode, setMode] = useState<'click_through' | 'interactive' | 'hidden'>('click_through');
   const [preset, setPreset] = useState<string | null>(null);
+  const modeRef = useRef(mode);
+  const presetRef = useRef(preset);
   const shapesRef = useRef<ShapeItem[]>([]);
   const drawingRef = useRef<Array<[number, number]> | null>(null);
 
@@ -29,9 +31,11 @@ export const ScreenCanvas: React.FC = () => {
     if (!ctx) return;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    if (mode === 'hidden') return;
+    const currentMode = modeRef.current;
+    const currentPreset = presetRef.current;
+    if (currentMode === 'hidden') return;
 
-    if (mode === 'interactive' && preset === 'tictactoe') {
+    if (currentMode === 'interactive' && currentPreset === 'tictactoe') {
       const cx = canvas.width / 2;
       const cy = canvas.height / 2;
       const size = Math.min(canvas.width, canvas.height) * 0.45;
@@ -71,6 +75,14 @@ export const ScreenCanvas: React.FC = () => {
         ctx.moveTo(s.x, s.y);
         ctx.lineTo(s.x2, s.y2);
         ctx.stroke();
+        const angle = Math.atan2(s.y2 - s.y, s.x2 - s.x);
+        const head = 14;
+        ctx.beginPath();
+        ctx.moveTo(s.x2, s.y2);
+        ctx.lineTo(s.x2 - head * Math.cos(angle - Math.PI / 6), s.y2 - head * Math.sin(angle - Math.PI / 6));
+        ctx.lineTo(s.x2 - head * Math.cos(angle + Math.PI / 6), s.y2 - head * Math.sin(angle + Math.PI / 6));
+        ctx.closePath();
+        ctx.fill();
       } else if (s.kind === 'text' && s.x != null && s.y != null && s.text) {
         ctx.font = 'bold 16px Segoe UI, sans-serif';
         ctx.fillText(s.text, s.x, s.y);
@@ -108,7 +120,11 @@ export const ScreenCanvas: React.FC = () => {
           shapesRef.current = [];
           redraw();
         } else if (msg.type === 'canvas_mode') {
-          if (msg.mode) setMode(msg.mode);
+          if (msg.mode) {
+            modeRef.current = msg.mode;
+            setMode(msg.mode);
+          }
+          presetRef.current = msg.preset || null;
           setPreset(msg.preset || null);
           setTimeout(redraw, 0);
         }
@@ -124,6 +140,8 @@ export const ScreenCanvas: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    modeRef.current = mode;
+    presetRef.current = preset;
     redraw();
   }, [mode, preset]);
 
@@ -139,28 +157,29 @@ export const ScreenCanvas: React.FC = () => {
   };
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (mode !== 'interactive') return;
-    if (preset === 'tictactoe') {
+    if (modeRef.current !== 'interactive') return;
+    if (presetRef.current === 'tictactoe') {
       emitInput({ preset: 'tictactoe', x: e.clientX, y: e.clientY });
       return;
     }
-    drawingRef.current = [[e.clientX, e.clientY]];
+    const stroke: ShapeItem = { kind: 'stroke', points: [[e.clientX, e.clientY]], color: '#00e5ff' };
+    drawingRef.current = stroke.points || null;
+    shapesRef.current = [...shapesRef.current, stroke];
+    redraw();
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (mode !== 'interactive' || !drawingRef.current) return;
+    if (modeRef.current !== 'interactive' || !drawingRef.current) return;
     drawingRef.current.push([e.clientX, e.clientY]);
-    shapesRef.current = [...shapesRef.current.slice(0, -1), { kind: 'stroke', points: drawingRef.current, color: '#00e5ff' }];
     redraw();
   };
 
   const onPointerUp = () => {
-    if (mode !== 'interactive' || !drawingRef.current) return;
+    if (modeRef.current !== 'interactive' || !drawingRef.current) return;
     const pts = drawingRef.current;
     drawingRef.current = null;
     if (pts.length > 1) {
-      shapesRef.current = [...shapesRef.current, { kind: 'stroke', points: pts, color: '#00e5ff' }];
-      emitInput({ preset: preset || 'whiteboard', points: pts });
+      emitInput({ preset: presetRef.current || 'whiteboard', points: pts });
       redraw();
     }
   };

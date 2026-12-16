@@ -14,6 +14,7 @@ import glob
 import json
 import logging
 import os
+import subprocess
 import threading
 import time
 from typing import Optional, List, Dict, Any
@@ -54,6 +55,10 @@ def _find_fallback_browser_exe(headless: bool) -> Optional[str]:
         if os.path.exists(candidate):
             return candidate
     return None
+
+
+def _find_browser_executable() -> Optional[str]:
+    return _find_fallback_browser_exe(headless=False)
 
 
 def _probe_cdp_endpoint(cdp_url: str) -> bool:
@@ -176,6 +181,8 @@ class _BrowserSession:
             if cdp_url and use_real_browser:
                 logger.info(f"Attempting CDP attach to {cdp_url}")
                 try:
+                    if not _probe_cdp_endpoint(cdp_url):
+                        raise RuntimeError("CDP endpoint unavailable")
                     self._browser = self._pw.chromium.connect_over_cdp(cdp_url)
                     self._cdp_attached = True
                     self._cdp_url = cdp_url
@@ -446,7 +453,6 @@ def browser_ghost(
         
         # Launch debug browser with dedicated profile
         if act == "launch_debug_browser":
-            from playwright.sync_api import sync_playwright
             from nexus_config.settings import APP_ROOT
             cdp_profile = APP_ROOT / "cdp_profile"
             cdp_profile.mkdir(parents=True, exist_ok=True)
@@ -454,20 +460,28 @@ def browser_ghost(
             # Get CDP URL from env or use default
             cdp_url = os.environ.get("NEXUS_CDP_URL", DEFAULT_CDP_URL)
             port = cdp_url.split(":")[-1] if ":" in cdp_url else "9222"
-            
+
+            browser_exe = _find_browser_executable()
+            if not browser_exe:
+                return json.dumps({
+                    "success": False,
+                    "result": None,
+                    "error": "Chrome or Edge executable not found",
+                    "verified": False,
+                })
             try:
-                pw = sync_playwright().start()
-                # Launch Chrome/Edge with remote debugging
-                # NEVER use --remote-debugging-address=0.0.0.0 (security)
-                pw.chromium.launch(
-                    headless=False,
-                    args=[
+                subprocess.Popen(
+                    [
+                        browser_exe,
                         f"--remote-debugging-port={port}",
                         f"--user-data-dir={str(cdp_profile)}",
                         "--no-first-run",
                         "--no-default-browser-check",
                         "--disable-blink-features=AutomationControlled",
                     ],
+                    cwd=str(cdp_profile),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    close_fds=True,
                 )
                 # Don't close - let user use it
                 return json.dumps({

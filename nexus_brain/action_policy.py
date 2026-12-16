@@ -14,6 +14,8 @@ import logging
 import sqlite3
 import threading
 import uuid
+import ctypes
+import ctypes.wintypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +58,8 @@ class ActionRiskClassifier:
             "delete": RiskLevel.REVERSIBLE_WRITE,  # Can undo via journal (recreate)
             "mkdir": RiskLevel.REVERSIBLE_WRITE,
             "apply_patch": RiskLevel.REVERSIBLE_WRITE,
+            "undo": RiskLevel.READ_ONLY,
+            "undo_history": RiskLevel.READ_ONLY,
         },
         "web_tools": {
             "search": RiskLevel.READ_ONLY,
@@ -63,6 +67,8 @@ class ActionRiskClassifier:
             "http_request": RiskLevel.DESTRUCTIVE_OR_EXTERNAL,  # Network side effects
             "weather": RiskLevel.READ_ONLY,
             "browser_ghost": RiskLevel.DESTRUCTIVE_OR_EXTERNAL,  # Browser automation = external
+            "cdp_status": RiskLevel.READ_ONLY,
+            "launch_debug_browser": RiskLevel.REVERSIBLE_WRITE,
         },
         "personal_ops": {
             "reminder": RiskLevel.REVERSIBLE_WRITE,
@@ -99,6 +105,10 @@ class ActionRiskClassifier:
             "profile_write": RiskLevel.REVERSIBLE_WRITE,
             "clipboard_read": RiskLevel.READ_ONLY,
             "clipboard_write": RiskLevel.REVERSIBLE_WRITE,
+            "session_recall": RiskLevel.READ_ONLY,
+            "permanent_recall": RiskLevel.READ_ONLY,
+            "task_recall": RiskLevel.READ_ONLY,
+            "vector_recall": RiskLevel.READ_ONLY,
         },
         "screen_probe": {
             "see": RiskLevel.READ_ONLY,
@@ -121,7 +131,7 @@ class ActionRiskClassifier:
             "paste": RiskLevel.REVERSIBLE_WRITE,
             "wait": RiskLevel.READ_ONLY,
             "hotkey": RiskLevel.REVERSIBLE_WRITE,
-            "move": RiskLevel.READ_ONLY,
+            "move": RiskLevel.REVERSIBLE_WRITE,
             "drag": RiskLevel.REVERSIBLE_WRITE,
             "scroll": RiskLevel.REVERSIBLE_WRITE,
             "screenshot": RiskLevel.READ_ONLY,
@@ -132,6 +142,21 @@ class ActionRiskClassifier:
             "release": RiskLevel.REVERSIBLE_WRITE,
             "click_mark": RiskLevel.REVERSIBLE_WRITE,
             "click_control": RiskLevel.REVERSIBLE_WRITE,
+            "list": RiskLevel.READ_ONLY,
+            "list_windows": RiskLevel.READ_ONLY,
+            "exists": RiskLevel.READ_ONLY,
+            "window_exists": RiskLevel.READ_ONLY,
+            "focus": RiskLevel.REVERSIBLE_WRITE,
+            "snap_left": RiskLevel.REVERSIBLE_WRITE,
+            "snap_right": RiskLevel.REVERSIBLE_WRITE,
+            "minimize": RiskLevel.REVERSIBLE_WRITE,
+            "maximize": RiskLevel.REVERSIBLE_WRITE,
+            "restore": RiskLevel.REVERSIBLE_WRITE,
+            "resize": RiskLevel.REVERSIBLE_WRITE,
+            "close": RiskLevel.REVERSIBLE_WRITE,
+            "canvas_annotate": RiskLevel.REVERSIBLE_WRITE,
+            "canvas_mode": RiskLevel.REVERSIBLE_WRITE,
+            "canvas_clear": RiskLevel.REVERSIBLE_WRITE,
         },
         "window_manager": {
             "list": RiskLevel.READ_ONLY,
@@ -152,6 +177,21 @@ class ActionRiskClassifier:
         },
         "run_system_command": {
             "run": RiskLevel.DESTRUCTIVE_OR_EXTERNAL,
+        },
+        "task_runner": {
+            "status": RiskLevel.READ_ONLY,
+            "recall": RiskLevel.READ_ONLY,
+            "list_routines": RiskLevel.READ_ONLY,
+            "spawn": RiskLevel.REVERSIBLE_WRITE,
+            "watch": RiskLevel.REVERSIBLE_WRITE,
+            "pause": RiskLevel.REVERSIBLE_WRITE,
+            "resume": RiskLevel.REVERSIBLE_WRITE,
+            "cancel": RiskLevel.REVERSIBLE_WRITE,
+            "compile_routine": RiskLevel.REVERSIBLE_WRITE,
+            "run_routine": RiskLevel.REVERSIBLE_WRITE,
+            "sandbox_start": RiskLevel.REVERSIBLE_WRITE,
+            "sandbox_stop": RiskLevel.REVERSIBLE_WRITE,
+            "delete_routine": RiskLevel.REVERSIBLE_WRITE,
         },
         "mcp_bridge": {
             "call": RiskLevel.DESTRUCTIVE_OR_EXTERNAL,
@@ -221,6 +261,17 @@ class UndoEntry:
     snapshot_path: Optional[str] = None  # Path to blob file
     metadata: Optional[Dict[str, Any]] = None
     created: bool = False  # True if this was a newly created file (undo = delete)
+
+
+class WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [
+        ("length", ctypes.c_uint),
+        ("flags", ctypes.c_uint),
+        ("showCmd", ctypes.c_uint),
+        ("ptMinPosition", ctypes.wintypes.POINT),
+        ("ptMaxPosition", ctypes.wintypes.POINT),
+        ("rcNormalPosition", ctypes.wintypes.RECT),
+    ]
 
 
 class UndoJournal:
@@ -402,7 +453,7 @@ class UndoJournal:
             user32.GetWindowRect(hwnd, ctypes.byref(rect))
             
             # Get window placement (for minimized/maximized state)
-            placement = w.WINDOWPLACEMENT()
+            placement = WINDOWPLACEMENT()
             placement.length = ctypes.sizeof(placement)
             user32.GetWindowPlacement(hwnd, ctypes.byref(placement))
             
@@ -546,6 +597,10 @@ class UndoJournal:
                         # Regular file restore
                         if file_path:
                             file_path.write_bytes(blob_data)
+                            if action == "move" and meta.get("destination"):
+                                destination = Path(meta["destination"])
+                                if destination != file_path:
+                                    destination.unlink(missing_ok=True)
                             results.append({"id": entry_id, "action": "file_restored", "path": str(file_path)})
                             undone += 1
                         else:
