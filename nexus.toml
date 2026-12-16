@@ -34,7 +34,7 @@ sandbox_enabled = true
 parallel_tool_workers = 3
 
 [tools_and_memory.memory]
-vector_store = "chromadb"
+vector_store = "sqlite"
 bm25_enabled = true
 hybrid_rrf_k = 60
 injection_results = 5
@@ -44,7 +44,7 @@ working_memory_turns = 20
 [tools_and_memory.audio]
 stt_backend = "faster_whisper"
 stt_model = "base.en"
-tts_backend = "edge_tts"
+tts_backend = "kokoro_onnx"
 tts_voice = "NEXUS_PRIME"
 tts_fallback = "sapi5"
 barge_in_enabled = true
@@ -53,6 +53,10 @@ keyless_wake_word_enabled = false
 wake_words = ["nexus", "jarvis"]
 hold_to_talk_enabled = true
 hold_to_talk_hotkey = "right_alt"
+hands_free_enabled = false
+wake_phrase = "HEY NEXUS"
+voiceprint_enabled = false
+voiceprint_threshold = 0.55
 
 [tools_and_memory.ui]
 mode = "web"
@@ -75,6 +79,8 @@ local_first = true
 scrub_secrets_before_cloud = true
 vision_privacy_gate = "block_cloud"
 audit_log_max_bytes = 10485760
+excluded_apps = ["1password", "bitwarden", "keepass", "keepassxc", "authy"]
+target_app_masking = true
 
 [live]
 enabled = true

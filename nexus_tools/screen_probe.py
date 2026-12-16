@@ -50,6 +50,69 @@ _MARK_CACHE = MarkCache()
 _ACTIVE_LIVE_SESSION = None
 
 
+def apply_privacy_masks(image, *, excluded_apps=None, target_hwnd=None, target_app_masking=True):
+    """Black out excluded applications and, optionally, pixels outside the target app."""
+    if image is None:
+        return image
+    try:
+        from PIL import Image, ImageDraw
+        import numpy as np
+
+        pil_image = image if isinstance(image, Image.Image) else Image.fromarray(np.asarray(image))
+        result = pil_image.copy().convert("RGB")
+        draw = ImageDraw.Draw(result)
+        excluded = {str(name).strip().lower() for name in (excluded_apps or [
+            "1password", "bitwarden", "keepass", "keepassxc", "authy"
+        ])}
+
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                import psutil
+                user32 = ctypes.windll.user32
+
+                def enum_handler(hwnd, _):
+                    try:
+                        if not user32.IsWindowVisible(hwnd):
+                            return True
+                        pid = ctypes.c_ulong()
+                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                        proc = psutil.Process(pid.value)
+                        name = (proc.name() or "").lower()
+                        rect = ctypes.wintypes.RECT()
+                        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                            left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
+                            if any(token in name for token in excluded):
+                                draw.rectangle((left, top, right, bottom), fill="black")
+                    except Exception:
+                        pass
+                    return True
+
+                enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(enum_handler)
+                user32.EnumWindows(enum_proc, None)
+            except Exception:
+                pass
+
+        if target_hwnd is not None and target_app_masking:
+            try:
+                import ctypes
+                rect = ctypes.wintypes.RECT()
+                if ctypes.windll.user32.GetWindowRect(int(target_hwnd), ctypes.byref(rect)):
+                    draw.rectangle((0, 0, result.width, result.height), fill="black")
+                    draw.rectangle((rect.left, rect.top, rect.right, rect.bottom), fill=None, outline=None)
+                    # Reconstruct the outside crop by filling the original inside target region.
+                    original = pil_image.copy().convert("RGB")
+                    x0, y0 = max(0, rect.left), max(0, rect.top)
+                    x1, y1 = min(result.width, rect.right), min(result.height, rect.bottom)
+                    result.paste(original.crop((x0, y0, x1, y1)), (x0, y0))
+            except Exception:
+                pass
+
+        return result if isinstance(image, Image.Image) else np.asarray(result)
+    except Exception:
+        return image
+
+
 def set_active_live_session(session) -> None:
     """Register active GeminiLiveSession for annotated frame push."""
     global _ACTIVE_LIVE_SESSION

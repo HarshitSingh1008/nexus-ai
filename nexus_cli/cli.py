@@ -69,6 +69,7 @@ Examples:
         "memory": _cmd_memory,
         "logs": _cmd_logs,
         "config": _cmd_config,
+        "enroll-voice": _cmd_enroll_voice,
     }
     
     cmd_func = command_map.get(args.command)
@@ -94,6 +95,28 @@ def _cmd_doctor(args: list, headless: bool = False) -> None:
         print(format_doctor_report(report))
     if not report.config_valid:
         sys.exit(1)
+
+
+def _cmd_enroll_voice(args: list, headless: bool = False) -> None:
+    """Enroll the owner's voice from three short 16 kHz PCM samples."""
+    try:
+        import numpy as np
+        import sounddevice as sd
+        from nexus_audio.voiceprint import VoiceprintVerifier
+
+        verifier = VoiceprintVerifier()
+        samples = []
+        for index in range(1, 4):
+            print(f"Recording voiceprint sample {index}/3 - speak for 2 seconds...")
+            recording = sd.rec(int(2.0 * 16000), samplerate=16000, channels=1, dtype="float32")
+            sd.wait()
+            samples.append(np.asarray(recording).reshape(-1).tolist())
+        if verifier.enroll(samples):
+            print(f"Voiceprint enrolled at {verifier.path}")
+        else:
+            print("Voiceprint enrollment failed: speaker model unavailable.")
+    except Exception as exc:
+        print(f"Voiceprint enrollment failed: {exc}")
 
 
 def _cmd_init(args: list, headless: bool = False) -> None:

@@ -28,6 +28,15 @@ from nexus_brain.service_lifecycle import ServiceBase
 
 logger = logging.getLogger("nexus.wake_word")
 
+
+def ensure_kws_models() -> bool:
+    """Check for local sherpa-onnx KWS model files without bundling weights."""
+    from nexus_config.settings import APP_ROOT
+    model_dir = APP_ROOT / "models" / "kws"
+    required = ("encoder-epoch-99-avg-1.int8.onnx", "decoder-epoch-99-avg-1.int8.onnx",
+                "joiner-epoch-99-avg-1.int8.onnx", "tokens.txt")
+    return all((model_dir / name).exists() for name in required)
+
 # Common Whisper hallucinations on low-energy / noisy mic windows (OpenUltron parity)
 WHISPER_HALLUCINATIONS = {
     "", ".", "...", "…", "you", "thank you", "thank you.", "thanks.",
@@ -406,6 +415,42 @@ class WakeWordDaemon(ServiceBase):
         """Check if the daemon is actively listening for wake words."""
         with self._state_lock:
             return self._state == WakeWordState.IDLE and self._running
+
+    def set_nexus_state(self, state: str) -> None:
+        """Mirror the Nexus Live/overlay state for self-trigger and lifecycle guards."""
+        normalized = str(state).strip().lower()
+        if normalized == "idle":
+            self._set_state(WakeWordState.IDLE)
+        elif normalized == "speaking":
+            self._set_state(WakeWordState.SPEAKING)
+        elif normalized in ("listening", "thinking", "error"):
+            self._set_state(WakeWordState.DISABLED if normalized == "error" else WakeWordState.TRANSCRIBING)
+
+    def process_audio_frame(self, frame: Any) -> bool:
+        """Process one 16 kHz PCM frame; return True on a verified Hey Nexus hit."""
+        if self.get_state() is not WakeWordState.IDLE:
+            return False
+        if getattr(self, "_paused", False):
+            return False
+        spotter = getattr(self, "_kws_spotter", None)
+        if spotter is None:
+            return False
+        try:
+            stream = getattr(spotter, "_test_stream", None)
+            if stream is not None:
+                stream.accept_waveform(frame)
+                hit = bool(getattr(spotter, "is_ready", lambda: False)())
+            else:
+                hit = False
+            if hit:
+                self._emit_event(WakeWordEvent(type="wake", state=WakeWordState.WAKE_DETECTED))
+            return hit
+        except Exception:
+            return False
+
+    def feed_audio_frame(self, frame: Any) -> bool:
+        """Compatibility alias used by the live overlay audio bridge."""
+        return self.process_audio_frame(frame)
     
     def get_state(self) -> WakeWordState:
         """Get the current daemon state."""

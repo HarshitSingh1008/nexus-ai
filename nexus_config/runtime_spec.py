@@ -89,7 +89,7 @@ class MemorySpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    vector_store: Literal["chromadb", "in_memory"] = "chromadb"
+    vector_store: Literal["sqlite", "chromadb", "in_memory"] = "sqlite"
     bm25_enabled: bool = True
     hybrid_rrf_k: int = Field(60, ge=1, le=200)
     injection_results: int = Field(5, ge=1, le=20)
@@ -104,7 +104,7 @@ class AudioSpec(BaseModel):
 
     stt_backend: Literal["faster_whisper", "whisper_cpp", "groq", "disabled"] = "faster_whisper"
     stt_model: str = Field("base.en", min_length=1)
-    tts_backend: Literal["edge_tts", "sapi5", "pyttsx3", "disabled"] = "edge_tts"
+    tts_backend: Literal["kokoro_onnx", "edge_tts", "sapi5", "pyttsx3", "disabled"] = "kokoro_onnx"
     tts_voice: str = Field("NEXUS_PRIME", min_length=1)
     tts_fallback: Literal["sapi5", "pyttsx3", "none"] = "sapi5"
     barge_in_enabled: bool = True
@@ -113,6 +113,10 @@ class AudioSpec(BaseModel):
     wake_words: List[str] = Field(default_factory=lambda: ["nexus", "jarvis"])
     hold_to_talk_enabled: bool = True
     hold_to_talk_hotkey: str = Field("right_alt", min_length=1)
+    hands_free_enabled: bool = False
+    wake_phrase: str = "HEY NEXUS"
+    voiceprint_enabled: bool = False
+    voiceprint_threshold: float = Field(0.55, ge=0.0, le=1.0)
 
 
 class LiveSpec(BaseModel):
@@ -181,6 +185,8 @@ class PrivacySpec(BaseModel):
     scrub_secrets_before_cloud: bool = True
     vision_privacy_gate: Literal["block_cloud", "warn", "allow_local_only"] = "block_cloud"
     audit_log_max_bytes: int = Field(10485760, ge=65536)
+    excluded_apps: List[str] = Field(default_factory=lambda: ["1password", "bitwarden", "keepass", "keepassxc", "authy"])
+    target_app_masking: bool = True
 
 
 class NexusRuntimeSpec(BaseModel):

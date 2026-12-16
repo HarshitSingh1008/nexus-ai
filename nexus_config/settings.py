@@ -280,34 +280,25 @@ def validate_on_boot(fast: bool = False):
             f"NEXUS AI requires Python 3.10+. Some features may not work."
         )
 
-    # Check 4: chromadb availability (fast spec check on normal boot)
-    if fast:
-        if importlib.util.find_spec("chromadb") is None:
-            degraded.append("vector_memory")
-            warnings.append("chromadb unavailable. Vector memory will use in-memory fallback.")
-    else:
-        try:
-            import chromadb
-            chromadb.Client()
-        except Exception as e:
-            degraded.append("vector_memory")
-            warnings.append(f"chromadb unavailable ({e}). Vector memory will use in-memory fallback (not persistent).")
+    # Check 4: SQLite memory
+    try:
+        import sqlite3
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE VIRTUAL TABLE test_fts USING fts5(body)")
+        conn.close()
+    except Exception as e:
+        degraded.append("vector_memory")
+        warnings.append(f"SQLite FTS5 unavailable ({e}).")
 
-    # Check 5: pygame audio (fast spec check on normal boot)
+    # Check 5: local audio
     if fast:
-        if importlib.util.find_spec("pygame") is None:
+        if importlib.util.find_spec("sounddevice") is None:
             degraded.append("audio")
-            warnings.append("pygame unavailable. TTS disabled, using text fallback.")
+            warnings.append("sounddevice unavailable. Kokoro/SAPI audio fallback may be limited.")
     else:
         try:
-            import pygame
-            pygame.mixer.pre_init(
-                frequency=settings.AUDIO_SAMPLE_RATE,
-                size=-16, channels=1,
-                buffer=settings.AUDIO_BUFFER_SIZE
-            )
-            pygame.mixer.init()
-            pygame.mixer.quit()
+            import sounddevice
+            sounddevice.query_devices()
         except Exception as e:
             degraded.append("audio")
             warnings.append(f"Audio initialization failed: {e}. TTS disabled, using text fallback.")

@@ -929,6 +929,11 @@ class GeminiLiveSession:
             if input_tx is not None:
                 self._user_text += text
             self._emit("on_user_transcript", text)
+            try:
+                from nexus_memory.memory_store import get_memory_store
+                get_memory_store().log_session_event("user", text)
+            except Exception:
+                pass
 
         output_tx = getattr(content, "output_transcription", None)
         text = str(getattr(output_tx, "text", "") or "")
@@ -938,6 +943,11 @@ class GeminiLiveSession:
             self._output_turn_started = True
             self._assistant_text += text
             self._emit("on_subtitle_delta", text, reset)
+            try:
+                from nexus_memory.memory_store import get_memory_store
+                get_memory_store().log_session_event("assistant", text)
+            except Exception:
+                pass
             self._set_state("speaking")
         return has_output_transcription
 
@@ -1039,6 +1049,14 @@ class GeminiLiveSession:
 
         duration_ms = (time.perf_counter() - started) * 1000.0
         self._emit("on_tool_event", name, status, duration_ms)
+        try:
+            from nexus_memory.memory_store import get_memory_store
+            get_memory_store().log_session_event(
+                "tool_raw",
+                json.dumps({"name": name, "args": args, "status": status, "result": str(result)[:1000]}, ensure_ascii=False),
+            )
+        except Exception:
+            pass
 
         session = self._session
         if session is None or types is None:
@@ -1608,6 +1626,11 @@ class GeminiLiveSession:
         from PIL import ImageGrab
 
         image = ImageGrab.grab().convert("RGB")
+        try:
+            from nexus_tools.screen_probe import apply_privacy_masks
+            image = apply_privacy_masks(image)
+        except Exception:
+            pass
         # Full JPEG for sending
         image_full = image.copy()
         image_full.thumbnail((1024, 1024))

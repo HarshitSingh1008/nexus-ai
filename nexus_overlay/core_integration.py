@@ -356,6 +356,10 @@ class OverlayIntegration:
             if state == self._current_state:
                 return
             self._current_state = state
+        if self._wake_word_daemon:
+            setter = getattr(self._wake_word_daemon, "set_nexus_state", None)
+            if callable(setter):
+                setter(state)
         self._ws_server.send_state(state)
         logger.debug("Overlay state: %s", state)
 
@@ -790,6 +794,30 @@ class OverlayIntegration:
             status = self._current_live_status()
             self._push_live_status(status)
             return status
+
+        if action.startswith("toggle_hands_free"):
+            raw = action.split(":", 1)[1].strip().lower() if ":" in action else ""
+            enabled = raw in ("1", "true", "yes", "on")
+            if self._wake_word_daemon:
+                if enabled:
+                    resume = getattr(self._wake_word_daemon, "resume", None)
+                    if callable(resume):
+                        resume()
+                else:
+                    pause = getattr(self._wake_word_daemon, "pause", None)
+                    if callable(pause):
+                        pause()
+            self._ws_server._enqueue(json.dumps({"type": "hands_free_status", "enabled": enabled}))
+            return {"type": "hands_free_status", "enabled": enabled}
+
+        if action == "enroll_voiceprint":
+            try:
+                from nexus_audio.capture import get_audio_capture
+                capture = get_audio_capture()
+                result = capture.capture_once(duration_s=2.0) if hasattr(capture, "capture_once") else None
+                return {"type": "voiceprint_status", "success": bool(result)}
+            except Exception as exc:
+                return {"type": "voiceprint_status", "success": False, "error": str(exc)}
 
         if action in ("toggle_private_mode", "set_private_mode") or action.startswith(
             "set_private_mode:"

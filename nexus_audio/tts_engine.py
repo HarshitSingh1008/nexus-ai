@@ -33,6 +33,12 @@ from nexus_brain.service_lifecycle import ServiceBase
 logger = logging.getLogger("nexus.tts")
 
 
+def ensure_kokoro_models() -> bool:
+    """Check that local Kokoro weights exist; weights are never bundled."""
+    model_dir = APP_ROOT / "models" / "tts"
+    return (model_dir / "kokoro-v1.0.int8.onnx").exists() and (model_dir / "voices-v1.0.bin").exists()
+
+
 # ─── Voice Profiles ──────────────────────────────────────────────────────────
 
 class VoiceProfile(str, Enum):
@@ -209,6 +215,8 @@ class TTSEngine(ServiceBase):
         self._pygame_initialized = False
         self._init_lock = threading.Lock()
         self._last_failure_warn: float = 0.0
+        self._pcm_ring = bytearray()
+        self._raw_output = None
         
         # Track temp files for cleanup
         self._temp_files: List[str] = []
@@ -258,6 +266,23 @@ class TTSEngine(ServiceBase):
             if not self._pygame_initialized:
                 self._init_pygame()
             return self._pygame_initialized
+
+    def _synthesize_kokoro(self, text: str, voice: str = "af_heart") -> Optional[bytes]:
+        """Synthesize raw 24 kHz PCM through kokoro-onnx, or return None for SAPI fallback."""
+        if not ensure_kokoro_models():
+            return None
+        try:
+            from kokoro_onnx import Kokoro
+            model_dir = APP_ROOT / "models" / "tts"
+            kokoro = Kokoro(str(model_dir / "kokoro-v1.0.int8.onnx"), str(model_dir / "voices-v1.0.bin"))
+            samples, sample_rate = kokoro.create(text, voice=voice, speed=1.0, lang="en-us")
+            import numpy as np
+            pcm = np.asarray(samples, dtype=np.float32)
+            pcm = np.clip(pcm, -1.0, 1.0)
+            return (pcm * 32767).astype("<i2").tobytes()
+        except Exception as exc:
+            logger.warning("Kokoro synthesis unavailable: %s", exc)
+            return None
 
     def _report_audio_failure(self, message: str, *, once_per: float = 30.0) -> None:
         """Log audio failures at WARNING and warn the HUD, never silently."""
@@ -901,6 +926,28 @@ class TTSEngine(ServiceBase):
         t0 = time.perf_counter()
         self._stop_current()
         return (time.perf_counter() - t0) * 1000.0
+
+    def flush_playback(self) -> float:
+        """Clear queued PCM immediately for sub-50 ms barge-in."""
+        t0 = time.perf_counter()
+        self._pcm_ring.clear()
+        if self._raw_output is not None:
+            try:
+                self._raw_output.stop()
+            except Exception:
+                pass
+        return (time.perf_counter() - t0) * 1000.0
+
+    def stream_kokoro_pcm(self, pcm_bytes: bytes) -> None:
+        """Push raw 24 kHz PCM to the callback ring and TTS audio tap."""
+        if not pcm_bytes:
+            return
+        self._pcm_ring.extend(pcm_bytes)
+        if _tts_audio_tap_callback:
+            try:
+                _tts_audio_tap_callback(pcm_bytes)
+            except Exception:
+                pass
 
     async def stop(self) -> None:
         """Stop current speech and clear queue."""

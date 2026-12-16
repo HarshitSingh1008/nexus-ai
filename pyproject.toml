@@ -23,6 +23,7 @@ exclude = [
     "frontend",
     "venv",
     "__pycache__",
+    "comtypes_gen",
 ]
 
 [tool.ruff.lint]
@@ -31,3 +32,6 @@ select = ["E4", "E7", "E9", "F", "B"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+filterwarnings = [
+    "ignore:pkg_resources is deprecated as an API.*:UserWarning",
+]

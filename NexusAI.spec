@@ -21,7 +21,6 @@ mcp_example_file = ROOT / 'mcp_servers.example.json'
 if mcp_example_file.exists():
     datas.append((str(mcp_example_file), '.'))
 
-datas += collect_data_files('chromadb')
 datas += collect_data_files('google.genai')
 
 hiddenimports = [
@@ -43,6 +42,9 @@ hiddenimports = [
     'nexus_brain.approval_store',
     'nexus_brain.action_policy',
     'nexus_memory.bm25_index',
+    'nexus_memory.memory_store',
+    'nexus_memory.vector_store',
+    'nexus_audio.voiceprint',
     'nexus_memory.knowledge_graph',
     'nexus_memory.fact_extractor',
     'nexus_memory.user_profile',
@@ -59,30 +61,14 @@ hiddenimports = [
     'websockets',
     'sounddevice',
     'screeninfo',
-    'edge_tts',
-    'pygame',
     'faster_whisper',
     'ctranslate2',
     'webrtcvad',
     'tiktoken_ext',
     'tiktoken_ext.openai_public',
-    'chromadb.api.segment',
-    'chromadb.db.impl.sqlite',
-    'chromadb.db.impl.sqlite_pool',
-    'chromadb.db.mixins.embeddings_queue',
-    'chromadb.db.mixins.sysdb',
-    'chromadb.ingest.impl',
-    'chromadb.ingest.impl.simple_policy',
-    'chromadb.ingest.impl.utils',
-    'chromadb.segment.impl.manager.local',
-    'chromadb.segment.impl.metadata.sqlite',
-    'chromadb.segment.impl.vector.batch',
-    'chromadb.segment.impl.vector.brute_force_index',
-    'chromadb.segment.impl.vector.hnsw_params',
-    'chromadb.segment.impl.vector.local_hnsw',
-    'chromadb.segment.impl.vector.local_persistent_hnsw',
+    'sherpa_onnx',
+    'kokoro_onnx',
 ]
-hiddenimports += collect_submodules('chromadb')
 hiddenimports += collect_submodules('google.genai')
 hiddenimports += collect_submodules('mcp')
 
@@ -96,6 +82,8 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
+        'chromadb', 'sentence_transformers', 'requests', 'pygame', 'pydub',
+        'edge_tts', 'pvporcupine', 'pvrecorder',
         'torch', 'tensorflow', 'scipy', 'sklearn', 'pandas', 'transformers',
         'psycopg2', 'psycopg2_binary', 'asyncpg', 'sqlalchemy', 'alembic',
         'fastapi', 'uvicorn', 'starlette', 'stripe',

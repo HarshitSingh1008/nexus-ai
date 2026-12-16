@@ -32,11 +32,12 @@ def knowledge_memory(
         action: Knowledge Graph: "add_entity", "add_relation", "neighbors", "query", "search", "delete"
                 Quick Facts: "remember", "recall", "forget"
                 User Profile (USER.md): "profile_read", "profile_add", "profile_update", "profile_remove"
-                Vector memory/clipboard: "vector_recall", "clipboard_read", "clipboard_write"
+                Vector memory/clipboard: "vector_recall", "session_recall", "permanent_recall",
+                        "task_recall", "clipboard_read", "clipboard_write"
     """
     try:
         act = (action or "").strip().lower()
-        if act in ("vector_recall", "clipboard_read", "clipboard_write"):
+        if act in ("vector_recall", "session_recall", "permanent_recall", "task_recall", "clipboard_read", "clipboard_write"):
             from nexus_tools.registry import get_tool_registry
 
             if act == "vector_recall":
@@ -49,6 +50,17 @@ def knowledge_memory(
                         "n_results": min(max(int(limit), 1), 20),
                     },
                 )
+            if act in ("session_recall", "permanent_recall", "task_recall"):
+                from nexus_memory.memory_store import get_memory_store
+                store = get_memory_store()
+                if act == "session_recall":
+                    result = store.search_current_session(query or fact or entry, limit=limit)
+                elif act == "permanent_recall":
+                    result = store.recall_permanent(query or fact or entry, limit=limit)
+                else:
+                    hours = float(properties.get("hours_back", 24 * 365)) if properties else 24 * 365
+                    result = store.recall_tasks(query or fact or entry, hours, limit)
+                return json.dumps({"success": True, "result": result, "error": None})
             if act == "clipboard_read":
                 return get_tool_registry().execute_sync(
                     "clipboard_manager", {"action": "read"}

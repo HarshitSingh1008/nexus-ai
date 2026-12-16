@@ -188,6 +188,14 @@ export class WsClient {
     return this.send({ type: 'live_toggle' })
   }
 
+  sendToggleHandsFree(enabled?: boolean): boolean {
+    return this.send({ type: 'toggle_hands_free', enabled })
+  }
+
+  sendEnrollVoiceprint(): boolean {
+    return this.send({ type: 'enroll_voiceprint' })
+  }
+
   sendGetLiveStatus(): boolean {
     return this.send({ type: 'get_live_status' })
   }

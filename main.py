@@ -275,9 +275,18 @@ def main():
     logger.info("Initializing memory subsystem (async warmup)...")
     try:
         from nexus_memory.vector_store import get_vector_store
+        from nexus_memory.memory_store import get_memory_store
 
         store = get_vector_store()
         store.warmup_async()
+        memory = get_memory_store()
+        import threading
+        threading.Thread(
+            target=lambda: asyncio.run(memory.recover_crashed_sessions()),
+            daemon=True,
+            name="nexus-crash-recovery",
+        ).start()
+        memory.prune_old_artifacts(48.0)
         logger.info("Memory subsystem scheduled for background warmup")
     except Exception as e:
         logger.warning("Memory subsystem initialized with in-memory fallback: %s", e)
@@ -398,6 +407,11 @@ def main():
     def _shutdown() -> None:
         """Clean up overlay and background services on exit."""
         try:
+            from nexus_memory.memory_store import get_memory_store
+            try:
+                asyncio.run(get_memory_store().distill_and_delete_session())
+            except Exception:
+                pass
             from nexus_brain.scheduler import get_task_scheduler
             from nexus_tools.mcp_client import get_mcp_manager
             from nexus_overlay.websocket_server import get_ws_server

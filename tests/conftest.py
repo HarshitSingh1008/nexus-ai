@@ -9,9 +9,16 @@ import pytest
 import asyncio
 import tempfile
 import shutil
+import warnings
 from pathlib import Path
 from typing import Generator
 from unittest.mock import MagicMock
+
+warnings.filterwarnings(
+    "ignore",
+    message=r"pkg_resources is deprecated as an API.*",
+    category=UserWarning,
+)
 
 
 # ─── Settings Fixture ──────────────────────────────────────────────────────

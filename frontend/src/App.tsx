@@ -47,6 +47,7 @@ export default function App() {
   const [liveConnected, setLiveConnected] = useState(false)
   const [privateMode, setPrivateMode] = useState(false)
   const [visionWatch, setVisionWatch] = useState(false)
+  const [handsFreeEnabled, setHandsFreeEnabled] = useState(false)
   const [constellationSources, setConstellationSources] = useState<ConstellationSource[]>([])
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([])
   const [editingApprovalId, setEditingApprovalId] = useState<string | null>(null)
@@ -215,6 +216,8 @@ export default function App() {
           setLiveAvailable(Boolean(data.enabled))
           setLiveConnected(Boolean(data.connected))
           setPrivateMode(Boolean(data.private_mode))
+        } else if (data.type === 'hands_free_status') {
+          setHandsFreeEnabled(Boolean(data.enabled))
           if (typeof data.vision_watch === 'boolean') setVisionWatch(data.vision_watch)
           if (data.private_mode) setVisionWatch(false)
         } else if (data.type === 'vision_status') {
@@ -1097,6 +1100,20 @@ export default function App() {
               </svg>
             )}
           </button>
+
+        <button
+          type="button"
+          className="voice-btn"
+          onClick={() => {
+            const next = !handsFreeEnabled
+            setHandsFreeEnabled(next)
+            wsRef.current?.sendToggleHandsFree(next)
+          }}
+          title="Toggle Hey Nexus hands-free wake word"
+          aria-label="Toggle hands-free mode"
+        >
+          HANDS-FREE {handsFreeEnabled ? 'ON' : 'OFF'}
+        </button>
 
         <button
           type="button"

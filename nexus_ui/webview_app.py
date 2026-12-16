@@ -345,6 +345,22 @@ def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = 
     storage_dir.mkdir(parents=True, exist_ok=True)
     _bust_stale_webview_cache(dist, storage_dir)
 
+    def _on_closing():
+        try:
+            from nexus_memory.memory_store import get_memory_store
+            import concurrent.futures
+            import asyncio
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(asyncio.run, get_memory_store().distill_and_delete_session())
+                future.result(timeout=4.0)
+        except Exception:
+            pass
+
+    try:
+        window.events.closing += _on_closing
+    except Exception:
+        pass
+
     webview.start(
         debug=debug,
         http_server=use_http_server,

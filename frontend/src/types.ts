@@ -135,6 +135,7 @@ export interface WsMessageCoreToUi {
     | 'approval_diff_card'
     | 'vision_status'
     | 'live_status'
+    | 'hands_free_status'
   [key: string]: any
 }
 
@@ -157,5 +158,8 @@ export interface WsMessageUiToCore {
     | 'get_knowledge_graph'
     | 'toggle_stealth'
     | 'stealth_result'
+    | 'toggle_hands_free'
+    | 'hands_free_status'
+    | 'enroll_voiceprint'
   [key: string]: any
 }

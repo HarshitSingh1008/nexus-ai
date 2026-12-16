@@ -795,6 +795,16 @@ class OverlayWebSocketServer:
                     f"screen_vision:{mode}",
                 )
 
+        elif msg_type in ("toggle_hands_free", "hands_free_status", "enroll_voiceprint"):
+            if self._control_callback:
+                if msg_type == "toggle_hands_free":
+                    action = f"toggle_hands_free:{bool(data.get('enabled', True))}"
+                else:
+                    action = msg_type
+                await self._schedule_callback(
+                    websocket, self._control_callback, "Hands-free voice", action
+                )
+
         elif msg_type == "live_toggle":
             if self._control_callback:
                 await self._schedule_callback(

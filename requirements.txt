@@ -8,15 +8,10 @@ pydantic>=2.5.0,<3.0.0
 pydantic-settings>=2.1.0,<3.0.0
 
 # ── Vector Store & Memory ──────────────────────────────────────────────────
-chromadb>=0.4.22,<0.5.0
-requests>=2.31.0,<3.0.0  # transitive dep for chromadb; removed in Upgrade #5
-sentence-transformers>=2.2.0,<3.0.0
+sherpa-onnx>=2.0.4
+kokoro-onnx>=0.6.1
 
 # ── Audio & Voice ──────────────────────────────────────────────────────────
-pygame>=2.5.0,<3.0.0
-edge-tts>=6.1.0,<7.0.0
-pvporcupine>=3.0.0,<4.0.0
-pvrecorder>=1.2.0,<2.0.0
 faster-whisper>=1.0.0,<2.0.0
 sounddevice>=0.4.6,<1.0.0
 webrtcvad-wheels>=2.0.10,<3.0.0
@@ -44,7 +39,8 @@ pywebview>=5.0,<6.0
 screeninfo>=0.8,<1.0
 
 # ── Audio Processing ────────────────────────────────────────────────────────
-pydub>=0.25.0,<1.0.0
+sherpa-onnx>=2.0.4
+kokoro-onnx>=0.6.1
 
 # ── Utilities ───────────────────────────────────────────────────────────────
 tiktoken>=0.5.0,<1.0.0

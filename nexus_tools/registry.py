@@ -68,7 +68,7 @@ _VALID_TOOL_ACTIONS: Dict[str, Tuple[str, ...]] = {
         "add_entity", "add_relation", "neighbors", "query", "search", "delete",
         "remember", "recall", "forget", "profile_read", "profile_add",
         "profile_update", "profile_remove", "vector_recall", "clipboard_read",
-        "clipboard_write",
+        "clipboard_write", "session_recall", "permanent_recall", "task_recall",
     ),
     "mcp_bridge": ("connect", "disconnect", "list", "call", "health"),
 }

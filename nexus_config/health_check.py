@@ -35,7 +35,7 @@ def run_health_check(fast: bool = False) -> HealthCheckResult:
     Validates:
     1. Configuration integrity
     2. Python version
-    3. Key dependencies (chromadb, pygame, psutil)
+    3. Key dependencies (SQLite FTS5, sounddevice, sherpa-onnx, Kokoro)
     4. Disk space
     5. Available RAM
     6. Ollama connectivity (optional)
@@ -76,8 +76,9 @@ def run_health_check(fast: bool = False) -> HealthCheckResult:
     # Check 3: Key dependencies
     import importlib.util
     deps = {
-        "chromadb": {"import": "chromadb", "required": True},
-        "pygame": {"import": "pygame", "required": False},
+        "sounddevice": {"import": "sounddevice", "required": False},
+        "sherpa_onnx": {"import": "sherpa_onnx", "required": False},
+        "kokoro_onnx": {"import": "kokoro_onnx", "required": False},
         "psutil": {"import": "psutil", "required": False},
         "httpx": {"import": "httpx", "required": False},
         "pydantic": {"import": "pydantic", "required": True},
