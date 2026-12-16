@@ -311,12 +311,9 @@ class UIAWorker:
             conditions.append(cond)
         
         # Combine with OR condition
-        if len(conditions) == 1:
-            final_cond = conditions[0]
-        else:
-            import ctypes
-            arr = (ctypes.c_void_p * len(conditions))(*[c for c in conditions])
-            final_cond = self._iu.CreateOrConditionFromArray(arr)
+        final_cond = conditions[0]
+        for cond in conditions[1:]:
+            final_cond = self._iu.CreateOrCondition(final_cond, cond)
         
         # Find all descendants
         elements = root.FindAll(self._mod.TreeScope_Descendants, final_cond)

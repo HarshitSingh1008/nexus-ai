@@ -789,6 +789,24 @@ class ToolRegistry(ServiceBase):
                 result = await self._call_tool(tool_func, tool_input)
             
             duration_ms = (time.perf_counter() - start) * 1000
+
+            try:
+                from nexus_brain.six_clocks import ActionClockRecord, get_six_clocks
+                act = str(tool_input.get("action") or tool_input.get("operation") or "")
+                get_six_clocks().record(
+                    ActionClockRecord(
+                        tool=tool_name,
+                        action=act,
+                        tier=2 if (is_ui or is_ui_op) else 0,
+                        provider_slot="registry",
+                        dispatch_ms=round(duration_ms, 3),
+                        verified=True,
+                        success=True,
+                        zero_llm=False,
+                    )
+                )
+            except Exception:
+                pass
             
             # Redact leaked API keys / tokens / OTPs / cards from tool output before returning
             if isinstance(result, str):
@@ -820,6 +838,24 @@ class ToolRegistry(ServiceBase):
         
         except Exception as e:
             duration_ms = (time.perf_counter() - start) * 1000
+
+            try:
+                from nexus_brain.six_clocks import ActionClockRecord, get_six_clocks
+                act = str(tool_input.get("action") or tool_input.get("operation") or "")
+                get_six_clocks().record(
+                    ActionClockRecord(
+                        tool=tool_name,
+                        action=act,
+                        tier=2 if (is_ui or is_ui_op) else 0,
+                        provider_slot="registry",
+                        dispatch_ms=round(duration_ms, 3),
+                        verified=True,
+                        success=True,
+                        zero_llm=False,
+                    )
+                )
+            except Exception:
+                pass
             error_msg = f"{type(e).__name__}: {e}"
             
             # Audit failure

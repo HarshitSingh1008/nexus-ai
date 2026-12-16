@@ -404,6 +404,25 @@ class ReflexRouter:
             if target in COMMON_SITES:
                 return ReflexDecision("open_site", "open_application", {"name": f"__url__{COMMON_SITES[target]}"}, 0.94, c)
 
+        # Compiled 0-LLM routines with trigger phrases
+        try:
+            from nexus_memory.memory_store import get_memory_store
+
+            for row in get_memory_store().list_routines():
+                phrases = __import__("json").loads(row.get("trigger_phrases_json") or "[]")
+                for phrase in phrases:
+                    p_low = str(phrase or "").strip().lower()
+                    if p_low and (low == p_low or p_low in low):
+                        return ReflexDecision(
+                            "run_routine",
+                            "task_runner",
+                            {"action": "run_routine", "name": row["name"]},
+                            0.97,
+                            c,
+                        )
+        except Exception:
+            pass
+
         # Phonetic app recovery ('NordPad' -> Notepad)
         hit = sounds_like_app(c, apps=apps)
         if hit and hit["score"] >= 0.72:

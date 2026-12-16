@@ -139,6 +139,8 @@ export interface WsMessageCoreToUi {
     | 'layer_update'
     | 'layers_snapshot'
     | 'hydra_status'
+    | 'routines_snapshot'
+    | 'clocks_snapshot'
   [key: string]: any
 }
 
@@ -158,6 +160,9 @@ export interface WsMessageUiToCore {
     | 'get_app_usage'
     | 'get_approvals'
     | 'approval_decision'
+    | 'get_routines'
+    | 'run_routine'
+    | 'get_clocks'
     | 'get_knowledge_graph'
     | 'toggle_stealth'
     | 'stealth_result'

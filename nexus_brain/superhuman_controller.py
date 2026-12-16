@@ -267,7 +267,9 @@ class SuperhumanController:
 
             tool_name = str(action_obj["tool"])
             tool_args = dict(action_obj.get("args") or {})
+            t_disp0 = __import__("time").perf_counter()
             raw_res = await registry.execute(tool_name, tool_args, is_ui=is_ui)
+            disp_ms = (__import__("time").perf_counter() - t_disp0) * 1000.0
             parsed_res: Dict[str, Any] = {}
             if isinstance(raw_res, dict):
                 parsed_res = raw_res
@@ -275,6 +277,24 @@ class SuperhumanController:
                 maybe = _extract_json_block(raw_res)
                 if isinstance(maybe, dict):
                     parsed_res = maybe
+
+            try:
+                from nexus_brain.six_clocks import ActionClockRecord, get_six_clocks
+                get_six_clocks().record(
+                    ActionClockRecord(
+                        tool=tool_name,
+                        action=str(tool_args.get("action") or tool_args.get("operation") or ""),
+                        tier=int(action_obj.get("tier", milestone.preferred_tier)),
+                        provider_slot="superhuman_stream",
+                        dispatch_ms=round(disp_ms, 3),
+                        verified=bool(parsed_res.get("verified", True)),
+                        success=bool(parsed_res.get("success", True)),
+                        zero_llm=False,
+                        task_id=task_id,
+                    )
+                )
+            except Exception:
+                pass
 
             dispatched.append({"tool": tool_name, "args": tool_args, "result": parsed_res or raw_res})
 

@@ -352,6 +352,12 @@ class OverlayWebSocketServer:
     def send_layers_snapshot(self, layers: list) -> None:
         self.send_json({"type": "layers_snapshot", "layers": layers})
 
+    def send_routines_snapshot(self, routines: list) -> None:
+        self.send_json({"type": "routines_snapshot", "routines": routines})
+
+    def send_clocks_snapshot(self, summary: Dict[str, Any], recent: list) -> None:
+        self.send_json({"type": "clocks_snapshot", "summary": summary, "recent": recent})
+
     def send_hydra_status(self, status: Dict[str, Any]) -> None:
         self.send_json({"type": "hydra_status", **status})
 

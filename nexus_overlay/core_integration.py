@@ -901,6 +901,39 @@ class OverlayIntegration:
                 "broadcast": broadcast,
             }
 
+        if action == "get_routines":
+            try:
+                from nexus_memory.memory_store import get_memory_store
+                rows = get_memory_store().list_routines()
+            except Exception:
+                rows = []
+            ws = getattr(self, "_ws_server", None)
+            if ws is not None and hasattr(ws, "send_routines_snapshot"):
+                ws.send_routines_snapshot(rows)
+            return {"type": "routines_snapshot", "routines": rows}
+
+        if action.startswith("run_routine:"):
+            rname = action[len("run_routine:") :].strip()
+            try:
+                from nexus_brain.routine_compiler import RoutineRunner
+                res = await RoutineRunner().run_routine(rname)
+            except Exception as exc:
+                res = {"success": False, "error": str(exc)}
+            return {"type": "routine_result", "name": rname, **res}
+
+        if action == "get_clocks":
+            try:
+                from nexus_brain.six_clocks import get_six_clocks
+                sc = get_six_clocks()
+                summary = sc.summarize(limit=100)
+                recent = sc.get_recent(limit=5)
+            except Exception:
+                summary, recent = {"count": 0, "zero_llm_ratio": 0.0, "verified_ratio": 0.0, "clocks": {}}, []
+            ws = getattr(self, "_ws_server", None)
+            if ws is not None and hasattr(ws, "send_clocks_snapshot"):
+                ws.send_clocks_snapshot(summary, recent)
+            return {"type": "clocks_snapshot", "summary": summary, "recent": recent}
+
         if action.startswith("canvas_user_input:"):
             raw_json = action[len("canvas_user_input:") :].strip()
             try:

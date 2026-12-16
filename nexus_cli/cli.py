@@ -61,6 +61,8 @@ Examples:
     command_map = {
         "run": _cmd_run,
         "mcp": _cmd_mcp,
+        "replay": _cmd_replay,
+        "bench": _cmd_bench,
         "doctor": _cmd_doctor,
         "init": _cmd_init,
         "serve": _cmd_serve,
@@ -86,6 +88,42 @@ def _cmd_mcp(args: list, headless: bool = False) -> None:
     """Launch the NEXUS stdio MCP server."""
     from nexus.mcp_server import main
     main()
+
+
+def _cmd_replay(args: list, headless: bool = False) -> None:
+    """Print recent actions with Six Clocks telemetry + p50/p95 summary."""
+    import argparse as _argparse
+    from nexus_brain.six_clocks import get_six_clocks
+
+    p = _argparse.ArgumentParser(prog="nexus replay", add_help=False)
+    p.add_argument("--limit", type=int, default=20)
+    parsed, _ = p.parse_known_args(args)
+    tracker = get_six_clocks()
+    rows = tracker.get_recent(limit=parsed.limit)
+    summary = tracker.summarize(limit=100)
+    print(f"{'TOOL':<20} {'TIER':<4} {'OBS':>7} {'INF':>7} {'DISP':>8} {'TOT':>8} {'0LLM':<5} {'OK'}")
+    print("-" * 70)
+    for r in rows:
+        print(
+            f"{str(r.get('tool',''))[:19]:<20} {int(r.get('tier',0)):<4} "
+            f"{float(r.get('observation_ms',0)):>7.1f} {float(r.get('inference_ms',0)):>7.1f} "
+            f"{float(r.get('dispatch_ms',0)):>8.1f} {float(r.get('total_ms',0)):>8.1f} "
+            f"{str(bool(r.get('zero_llm'))):<5} {bool(r.get('success',True))}"
+        )
+    tot = (summary.get("clocks") or {}).get("total_ms") or {}
+    print(
+        f"\nSummary (n={summary.get('count',0)}): p50={tot.get('p50',0)}ms p95={tot.get('p95',0)}ms "
+        f"zero_llm={summary.get('zero_llm_ratio',0)*100:.1f}% verified={summary.get('verified_ratio',0)*100:.1f}%"
+    )
+
+
+def _cmd_bench(args: list, headless: bool = False) -> None:
+    """Run unmocked live Windows benchmark suite."""
+    from nexus.bench_runner import run_all_benchmarks, print_bench_report
+
+    live_api = "--live-api" in args
+    report = run_all_benchmarks(live_api=live_api)
+    print_bench_report(report)
 
 
 def _cmd_doctor(args: list, headless: bool = False) -> None:

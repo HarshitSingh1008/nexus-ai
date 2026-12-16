@@ -60,6 +60,10 @@ def task_runner(
     query: Optional[str] = None,
     hours_back: Optional[float] = None,
     limit: int = 20,
+    name: Optional[str] = None,
+    steps: Optional[list] = None,
+    trigger_phrases: Optional[list] = None,
+    param_hints: Optional[dict] = None,
 ) -> str:
     """Spawn, watch, control, inspect, and recall persistent background task layers."""
     try:
@@ -170,6 +174,47 @@ def task_runner(
         if action == "sandbox_stop":
             from nexus_tools.live_sandbox import get_live_sandbox
             return json.dumps(get_live_sandbox().stop(), ensure_ascii=False)
+        if action == "compile_routine":
+            from nexus_brain.routine_compiler import RoutineCompiler
+
+            rname = str(name or params.get("name") or title or "").strip()
+            if not rname:
+                return json.dumps({"success": False, "error": "Routine name is required"})
+            comp = RoutineCompiler()
+            r_steps = steps if steps is not None else params.get("steps")
+            trigs = trigger_phrases if trigger_phrases is not None else params.get("trigger_phrases")
+            hints = param_hints if param_hints is not None else params.get("param_hints")
+            if r_steps:
+                spec = comp.compile_from_steps(rname, r_steps, trigger_phrases=trigs, param_hints=hints)
+            else:
+                tid = str(task_id or params.get("task_id") or "")
+                spec = comp.compile_from_task(tid, rname, trigger_phrases=trigs, param_hints=hints)
+            return json.dumps({"success": True, "routine": spec.name, "version": spec.version, "steps": len(spec.steps), "params": list(spec.params_schema.keys())}, ensure_ascii=False)
+        if action == "run_routine":
+            from nexus_brain.routine_compiler import RoutineRunner
+
+            rname = str(name or params.get("name") or "").strip()
+            if not rname:
+                return json.dumps({"success": False, "error": "Routine name is required"})
+            rparams = dict(params.get("params") or {k: v for k, v in params.items() if k not in ("name", "auto_heal")})
+            auto_heal = bool(params.get("auto_heal", True))
+            runner = RoutineRunner()
+            try:
+                asyncio.get_running_loop()
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    res = pool.submit(asyncio.run, runner.run_routine(rname, rparams, auto_heal=auto_heal)).result()
+            except RuntimeError:
+                res = asyncio.run(runner.run_routine(rname, rparams, auto_heal=auto_heal))
+            return json.dumps(res, ensure_ascii=False)
+        if action == "list_routines":
+            from nexus_memory.memory_store import get_memory_store
+            rows = get_memory_store().list_routines()
+            return json.dumps({"success": True, "routines": rows}, ensure_ascii=False)
+        if action == "delete_routine":
+            from nexus_memory.memory_store import get_memory_store
+            rname = str(name or params.get("name") or "").strip()
+            return json.dumps({"success": get_memory_store().delete_routine(rname), "name": rname})
         return json.dumps({"success": False, "error": f"Unknown action: {action}"})
     except Exception as exc:
         return json.dumps({"success": False, "error": f"{type(exc).__name__}: {exc}"})

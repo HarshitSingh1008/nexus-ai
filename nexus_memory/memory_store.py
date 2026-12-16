@@ -74,6 +74,20 @@ class MemoryStore:
                     category TEXT NOT NULL,
                     content TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS routines (
+                    routine_id TEXT PRIMARY KEY,
+                    name TEXT UNIQUE NOT NULL,
+                    description TEXT DEFAULT '',
+                    trigger_phrases_json TEXT DEFAULT '[]',
+                    params_schema_json TEXT DEFAULT '{}',
+                    steps_json TEXT NOT NULL,
+                    version INTEGER DEFAULT 1,
+                    run_count INTEGER DEFAULT 0,
+                    heal_count INTEGER DEFAULT 0,
+                    last_run_ms REAL DEFAULT 0.0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
                     ref_id UNINDEXED, source_type UNINDEXED, title, body
                 );
@@ -208,6 +222,94 @@ class MemoryStore:
         with closing(self._connect()) as conn:
             row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
         return dict(row) if row else None
+
+    def get_task_steps(self, task_id: str) -> List[Dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT * FROM task_steps WHERE task_id=? ORDER BY updated_at ASC, step_id ASC",
+                (task_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_task_step(
+        self,
+        task_id: str,
+        step_index: int,
+        tool_name: str,
+        status: str,
+        detail: str = "",
+        output_payload: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        now = time.time()
+        step_id = f"s{step_index}_{tool_name}"
+        payload = output_payload if output_payload is not None else {"tool": tool_name, "detail": detail}
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO task_steps(task_id, step_id, idempotency_key, status, output_json, updated_at) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(task_id, step_id) DO UPDATE SET "
+                "status=excluded.status, output_json=excluded.output_json, updated_at=excluded.updated_at",
+                (task_id, step_id, f"{task_id}:{step_id}", status, json.dumps(payload, ensure_ascii=False), now),
+            )
+
+    def save_routine(
+        self,
+        *,
+        routine_id: str,
+        name: str,
+        description: str = "",
+        trigger_phrases: Optional[List[str]] = None,
+        params_schema: Optional[Dict[str, Any]] = None,
+        steps: List[Dict[str, Any]],
+        version: Optional[int] = None,
+        heal_count: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        now = time.time()
+        trig_json = json.dumps(trigger_phrases or [], ensure_ascii=False)
+        schema_json = json.dumps(params_schema or {}, ensure_ascii=False)
+        steps_json = json.dumps(steps or [], ensure_ascii=False)
+        with closing(self._connect()) as conn:
+            existing = conn.execute("SELECT * FROM routines WHERE name=?", (name,)).fetchone()
+            if existing:
+                new_ver = int(version if version is not None else (existing["version"] + 1))
+                new_heal = int(heal_count if heal_count is not None else existing["heal_count"])
+                conn.execute(
+                    "UPDATE routines SET description=?, trigger_phrases_json=?, params_schema_json=?, "
+                    "steps_json=?, version=?, heal_count=?, updated_at=? WHERE name=?",
+                    (description, trig_json, schema_json, steps_json, new_ver, new_heal, now, name),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO routines(routine_id, name, description, trigger_phrases_json, params_schema_json, "
+                    "steps_json, version, run_count, heal_count, last_run_ms, created_at, updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,0,0,0.0,?,?)",
+                    (routine_id, name, description, trig_json, schema_json, steps_json, int(version or 1), now, now),
+                )
+            row = conn.execute("SELECT * FROM routines WHERE name=?", (name,)).fetchone()
+        return dict(row) if row else {}
+
+    def get_routine(self, name: str) -> Optional[Dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM routines WHERE name=?", (name,)).fetchone()
+        return dict(row) if row else None
+
+    def list_routines(self) -> List[Dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM routines ORDER BY updated_at DESC, name ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_routine(self, name: str) -> bool:
+        with closing(self._connect()) as conn:
+            cur = conn.execute("DELETE FROM routines WHERE name=?", (name,))
+            return cur.rowcount > 0
+
+    def record_routine_run(self, name: str, duration_ms: float, healed: bool = False) -> None:
+        now = time.time()
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "UPDATE routines SET run_count = run_count + 1, "
+                "heal_count = heal_count + ?, last_run_ms = ?, updated_at = ? WHERE name=?",
+                (1 if healed else 0, float(duration_ms), now, name),
+            )
 
     def get_active_tasks(self) -> List[Dict[str, Any]]:
         with closing(self._connect()) as conn:

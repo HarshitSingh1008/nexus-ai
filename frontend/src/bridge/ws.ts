@@ -208,6 +208,18 @@ export class WsClient {
     return this.send({ type: 'layer_control', task_id: taskId, action })
   }
 
+  sendGetRoutines(): boolean {
+    return this.send({ type: 'control', action: 'get_routines' } as any)
+  }
+
+  sendRunRoutine(name: string): boolean {
+    return this.send({ type: 'control', action: `run_routine:${name}` } as any)
+  }
+
+  sendGetClocks(): boolean {
+    return this.send({ type: 'control', action: 'get_clocks' } as any)
+  }
+
   close(): void {
     this.closedByUser = true
     if (this.reconnectTimer !== null) {

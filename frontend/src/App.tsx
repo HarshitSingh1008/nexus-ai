@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { RingHUD } from './components/RingHUD'
-import { MissionControl, type MissionLayer } from './components/MissionControl'
+import { MissionControl, type MissionLayer, type CompiledRoutine, type SixClocksData } from './components/MissionControl'
 import type { AudioDataStore } from './components/RingHUD'
 import { WsClient } from './bridge/ws'
 import { DEFAULT_STATES } from './config/hud.config'
@@ -60,6 +60,8 @@ export default function App() {
   const [dueItems, setDueItems] = useState<DueItem[]>([])
   const [uiPointer, setUiPointer] = useState<UiPointerTarget | null>(null)
   const [missionLayers, setMissionLayers] = useState<MissionLayer[]>([])
+  const [routines, setRoutines] = useState<CompiledRoutine[]>([])
+  const [clocksData, setClocksData] = useState<SixClocksData | null>(null)
   const [readyProviders, setReadyProviders] = useState(0)
 
   const wsRef = useRef<WsClient | null>(null)
@@ -228,6 +230,10 @@ export default function App() {
           })
         } else if (data.type === 'layers_snapshot' && Array.isArray(data.layers)) {
           setMissionLayers(data.layers as MissionLayer[])
+        } else if (data.type === 'routines_snapshot' && Array.isArray(data.routines)) {
+          setRoutines(data.routines as CompiledRoutine[])
+        } else if (data.type === 'clocks_snapshot') {
+          setClocksData({ summary: data.summary, recent: Array.isArray(data.recent) ? data.recent : [] })
         } else if (data.type === 'hydra_status') {
           setReadyProviders(typeof data.ready === 'number' ? data.ready : 0)
         } else if (data.type === 'hands_free_status') {
@@ -690,6 +696,11 @@ export default function App() {
           layers={missionLayers}
           readyProviders={readyProviders}
           onControl={(taskId, action) => wsRef.current?.sendLayerControl(taskId, action)}
+          routines={routines}
+          clocksData={clocksData}
+          onRefreshRoutines={() => wsRef.current?.sendGetRoutines()}
+          onRunRoutine={(name) => wsRef.current?.sendRunRoutine(name)}
+          onRefreshClocks={() => wsRef.current?.sendGetClocks()}
         />
         <RingHUD
           state={state}
