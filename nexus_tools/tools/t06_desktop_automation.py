@@ -180,7 +180,8 @@ def desktop_automation(
         "close_window": "close",
         "window_exists": "exists",
     }
-    if action in window_actions:
+    is_window_move = action == "move" and bool(window_title)
+    if (action in window_actions and action != "move") or is_window_move:
         try:
             from nexus_tools.tools.t10_window_manager import window_manager
             return window_manager(

@@ -29,13 +29,22 @@ from nexus_brain.service_lifecycle import ServiceBase
 logger = logging.getLogger("nexus.wake_word")
 
 
+def _resolve_kws_model_files(model_dir: Path) -> Optional[tuple[Path, Path, Path]]:
+    """Resolve encoder, decoder, and joiner ONNX files in model_dir."""
+    encoder = next(model_dir.glob("encoder*.onnx"), None)
+    decoder = next(model_dir.glob("decoder*.onnx"), None)
+    joiner = next(model_dir.glob("joiner*.onnx"), None)
+    if encoder and decoder and joiner:
+        return encoder, decoder, joiner
+    return None
+
+
 def ensure_kws_models() -> bool:
     """Check for local sherpa-onnx KWS model files without bundling weights."""
     from nexus_config.settings import APP_ROOT
     model_dir = APP_ROOT / "models" / "kws"
-    required = ("encoder-epoch-99-avg-1.int8.onnx", "decoder-epoch-99-avg-1.int8.onnx",
-                "joiner-epoch-99-avg-1.int8.onnx", "tokens.txt")
-    return all((model_dir / name).exists() for name in required)
+    files = _resolve_kws_model_files(model_dir)
+    return files is not None and (model_dir / "tokens.txt").exists()
 
 # Common Whisper hallucinations on low-energy / noisy mic windows (OpenUltron parity)
 WHISPER_HALLUCINATIONS = {
@@ -430,7 +439,7 @@ class WakeWordDaemon(ServiceBase):
         if spotter is None:
             return False
         try:
-            stream = getattr(spotter, "_test_stream", None)
+            stream = getattr(spotter, "_test_stream", None) or getattr(self, "_live_stream", None)
             if stream is not None:
                 stream.accept_waveform(frame)
                 hit = bool(getattr(spotter, "is_ready", lambda: False)())
@@ -480,12 +489,11 @@ class WakeWordDaemon(ServiceBase):
             model_root = APP_ROOT / "models" / "kws"
             if not model_root.exists():
                 return
-            encoder = model_root / "encoder.onnx"
-            decoder = model_root / "decoder.onnx"
-            joiner = model_root / "joiner.onnx"
+            files = _resolve_kws_model_files(model_root)
             tokens = model_root / "tokens.txt"
-            if not all(p.exists() for p in (encoder, decoder, joiner, tokens)):
+            if not files or not tokens.exists():
                 return
+            encoder, decoder, joiner = files
             keywords = model_root / "keywords.txt"
             if not keywords.exists():
                 phrase = getattr(self._settings, "WAKE_PHRASE", "hey nexus")
@@ -499,7 +507,8 @@ class WakeWordDaemon(ServiceBase):
             config = sherpa_onnx.KeywordSpotterConfig(
                 model_config=model_config, keywords_file=str(keywords)
             )
-            self._keyword_spotter = sherpa_onnx.KeywordSpotter(config)
+            self._kws_spotter = sherpa_onnx.KeywordSpotter(config)
+            self._live_stream = self._kws_spotter.create_stream()
             logger.debug("Sherpa-onnx keyword spotter initialized")
         except Exception as exc:
             logger.warning("Sherpa-onnx KWS unavailable: %s", exc)
@@ -511,7 +520,7 @@ class WakeWordDaemon(ServiceBase):
         Continuously reads audio frames and checks for wake words.
         On detection: records audio, queues for transcription.
         """
-        if not self._porcupine or not self._recorder:
+        if not (self._porcupine or getattr(self, "_kws_spotter", None)) or not self._recorder:
             return
         
         try:

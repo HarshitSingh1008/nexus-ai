@@ -194,7 +194,7 @@ def _cmd_init(args: list, headless: bool = False) -> None:
 def _cmd_serve(args: list, headless: bool = False) -> None:
     """Start local OpenAI-compatible HTTP endpoint on 127.0.0.1."""
     import argparse as _argparse
-    from nexus.server import serve
+    from nexus_overlay.websocket_server import run_server
     from nexus_config.runtime_spec import load_runtime_spec
 
     spec = load_runtime_spec()
@@ -202,7 +202,7 @@ def _cmd_serve(args: list, headless: bool = False) -> None:
     p.add_argument("--host", default=spec.tools_and_memory.ui.serve_host)
     p.add_argument("--port", type=int, default=spec.tools_and_memory.ui.serve_port)
     parsed, _ = p.parse_known_args(args)
-    serve(host=parsed.host, port=parsed.port)
+    run_server(host=parsed.host, port=parsed.port)
 
 
 def _cmd_run(args: list, headless: bool = False) -> None:
@@ -251,7 +251,7 @@ def _cmd_memory(args: list, headless: bool = False) -> None:
     try:
         from nexus_memory.vector_store import get_vector_store
         store = get_vector_store()
-        results = store.query_memories(query, n_results=5)
+        results = store.search_memory("memories", query, limit=5)
         if results:
             print(f"Memory results for: {query}")
             for i, r in enumerate(results[:5]):

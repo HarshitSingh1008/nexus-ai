@@ -280,7 +280,6 @@ def render_runtime_toml(
     _emit_section("tools_and_memory.memory", spec.tools_and_memory.memory.model_dump())
     _emit_section("tools_and_memory.audio", spec.tools_and_memory.audio.model_dump())
     _emit_section("tools_and_memory.ui", spec.tools_and_memory.ui.model_dump())
-    _emit_section("learning", spec.learning.model_dump())
     _emit_section("persona", spec.persona.model_dump())
     _emit_section("privacy", spec.privacy.model_dump())
     _emit_section("live", spec.live.model_dump())

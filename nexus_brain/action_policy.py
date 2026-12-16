@@ -198,8 +198,12 @@ class ActionRiskClassifier:
         },
     }
     
+    _DEFAULT_TOOL_ACTIONS: dict[str, str] = {
+        "run_system_command": "run",
+    }
+
     @classmethod
-    def classify(cls, tool_name: str, action: str) -> str:
+    def classify(cls, tool_name: str, action: str = "") -> str:
         """
         Classify a tool action by risk level.
         
@@ -211,11 +215,12 @@ class ActionRiskClassifier:
             One of: READ_ONLY, REVERSIBLE_WRITE, DESTRUCTIVE_OR_EXTERNAL
         """
         tool_rules = cls._RULES.get(tool_name, {})
-        if not action:
+        resolved_action = (action or cls._DEFAULT_TOOL_ACTIONS.get(tool_name, "")).strip().lower()
+        if not resolved_action:
             # No action specified - default to READ_ONLY for unknown tools
             # to avoid blocking legitimate tool calls
             return RiskLevel.READ_ONLY
-        return tool_rules.get(action, RiskLevel.DESTRUCTIVE_OR_EXTERNAL)  # Default to safest
+        return tool_rules.get(resolved_action, RiskLevel.DESTRUCTIVE_OR_EXTERNAL)  # Default to safest
     
     @classmethod
     def requires_approval(cls, tool_name: str, action: str, approval_mode: str = "balanced") -> bool:
@@ -355,8 +360,15 @@ class UndoJournal:
             logger.error(f"Failed to load undo blob: {e}")
             return None
     
-    def snapshot_file(self, file_path: Path, tool_name: str, action: str, description: str, 
-                      metadata: Optional[Dict[str, Any]] = None, created: bool = False) -> Optional[str]:
+    def snapshot_file(
+        self,
+        file_path: Path,
+        tool_name: str = "file_manager",
+        action: str = "snapshot",
+        description: str = "",
+        metadata: Optional[Dict[str, Any]] = None,
+        created: bool = False,
+    ) -> Optional[str]:
         """
         Snapshot a file before modification. Returns undo entry ID.
         
@@ -376,7 +388,8 @@ class UndoJournal:
         
         # Read file content (with size limit)
         content = b""
-        if file_path.exists():
+        is_dir = file_path.is_dir() if file_path.exists() else False
+        if file_path.exists() and file_path.is_file():
             try:
                 stat = file_path.stat()
                 if stat.st_size > MAX_FILE_SIZE:
@@ -387,8 +400,8 @@ class UndoJournal:
                 logger.error(f"Failed to read file for snapshot: {e}")
                 return None
         
-        blob_rel = self._save_blob(content)
-        if not blob_rel and not created:
+        blob_rel = self._save_blob(content) if content else ""
+        if not blob_rel and not created and not is_dir:
             return None
         
         entry_id = uuid.uuid4().hex[:12]
@@ -396,6 +409,7 @@ class UndoJournal:
         
         meta = metadata or {}
         meta["file_path"] = str(file_path)
+        meta["is_dir"] = is_dir
         if created:
             meta["created"] = True
         
@@ -550,7 +564,10 @@ class UndoJournal:
                     # This was a newly created file - undo = delete it
                     file_path = Path(meta.get("file_path", ""))
                     if file_path.exists():
-                        file_path.unlink()
+                        if file_path.is_dir():
+                            file_path.rmdir()
+                        else:
+                            file_path.unlink()
                         results.append({"id": entry_id, "action": "deleted_created_file", "path": str(file_path)})
                         undone += 1
                     else:

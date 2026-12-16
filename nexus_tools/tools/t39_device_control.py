@@ -163,11 +163,9 @@ def device_control(
     act = (action or "").strip().lower()
     try:
         if act == "system_monitor":
-            from nexus_tools.registry import get_tool_registry
+            from nexus_tools.tools.t13_system_monitor import system_monitor
 
-            return get_tool_registry().execute_sync(
-                "system_monitor", {"metric": metric}
-            )
+            return system_monitor(metric=metric)
 
         if act == "media":
             if sys.platform != "win32":

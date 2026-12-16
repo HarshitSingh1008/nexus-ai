@@ -38,17 +38,14 @@ def knowledge_memory(
     try:
         act = (action or "").strip().lower()
         if act in ("vector_recall", "session_recall", "permanent_recall", "task_recall", "clipboard_read", "clipboard_write"):
-            from nexus_tools.registry import get_tool_registry
-
             if act == "vector_recall":
-                return get_tool_registry().execute_sync(
-                    "local_vector_db",
-                    {
-                        "action": "search",
-                        "collection": collection,
-                        "query": query or fact or entry,
-                        "n_results": min(max(int(limit), 1), 20),
-                    },
+                from nexus_tools.tools.t12_local_vector_db import local_vector_db
+
+                return local_vector_db(
+                    action="search",
+                    collection=collection,
+                    query=query or fact or entry,
+                    n_results=min(max(int(limit), 1), 20),
                 )
             if act in ("session_recall", "permanent_recall", "task_recall"):
                 from nexus_memory.memory_store import get_memory_store
@@ -62,13 +59,12 @@ def knowledge_memory(
                     result = store.recall_tasks(query or fact or entry, hours, limit)
                 return json.dumps({"success": True, "result": result, "error": None})
             if act == "clipboard_read":
-                return get_tool_registry().execute_sync(
-                    "clipboard_manager", {"action": "read"}
-                )
-            return get_tool_registry().execute_sync(
-                "clipboard_manager",
-                {"action": "write", "text": clipboard_text or entry or fact},
-            )
+                from nexus_tools.tools.t11_clipboard_manager import clipboard_manager
+
+                return clipboard_manager(action="read")
+            from nexus_tools.tools.t11_clipboard_manager import clipboard_manager
+
+            return clipboard_manager(action="write", text=clipboard_text or entry or fact)
 
         from nexus_memory.knowledge_graph import Entity, Relation, get_knowledge_graph
         from nexus_memory.user_profile import get_user_profile

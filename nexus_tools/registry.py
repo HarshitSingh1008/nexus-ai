@@ -676,7 +676,9 @@ class ToolRegistry(ServiceBase):
         is_ui_op = metadata and metadata.is_ui_operation
         
         # ─── Risk Classification & Approval Gating ─────────────────────────────
-        action = tool_input.get("action", tool_input.get("operation", ""))
+        action = tool_input.get("action") or tool_input.get("operation") or (
+            "run" if tool_name == "run_system_command" else ""
+        )
         risk = ActionRiskClassifier.classify(tool_name, action)
         
         # Get approval mode from settings
@@ -829,24 +831,6 @@ class ToolRegistry(ServiceBase):
                         dispatch_ms=round(duration_ms, 3),
                         verified=False,
                         success=False,
-                        zero_llm=False,
-                    )
-                )
-            except Exception:
-                pass
-
-            try:
-                from nexus_brain.six_clocks import ActionClockRecord, get_six_clocks
-                act = str(tool_input.get("action") or tool_input.get("operation") or "")
-                get_six_clocks().record(
-                    ActionClockRecord(
-                        tool=tool_name,
-                        action=act,
-                        tier=2 if (is_ui or is_ui_op) else 0,
-                        provider_slot="registry",
-                        dispatch_ms=round(duration_ms, 3),
-                        verified=True,
-                        success=True,
                         zero_llm=False,
                     )
                 )

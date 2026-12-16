@@ -145,6 +145,8 @@ def file_manager(
                     "success": False, "result": None, "error": "patch_text is required for apply_patch",
                     "verified": False, "post_state": {}
                 })
+            if p.is_file():
+                undo_journal.snapshot_file(p, "file_manager", "apply_patch", f"Apply patch to {p.name}")
             # Use the dedicated apply_patch tool directly (not via registry to avoid circular call)
             from nexus_tools.tools.t29_apply_patch import apply_patch
             result = apply_patch(patch_text, file_path=str(p))

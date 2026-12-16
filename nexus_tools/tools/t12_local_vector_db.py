@@ -96,7 +96,7 @@ def local_vector_db(
             
             store.delete_memory(
                 collection=collection,
-                document_id=document_id,
+                doc_id=document_id,
             )
             return json.dumps({
                 "success": True,

@@ -832,10 +832,22 @@ class OverlayIntegration:
 
         if action == "enroll_voiceprint":
             try:
+                import threading
                 from nexus_audio.capture import get_audio_capture
                 capture = get_audio_capture()
-                result = capture.capture_once(duration_s=2.0) if hasattr(capture, "capture_once") else None
-                return {"type": "voiceprint_status", "success": bool(result)}
+                if not hasattr(capture, "capture_once"):
+                    return {"type": "voiceprint_status", "success": False, "error": "Audio capture unavailable"}
+                captured_chunks: list[bytes] = []
+                done = threading.Event()
+
+                def _on_audio(chunk: bytes) -> None:
+                    captured_chunks.append(chunk)
+                    done.set()
+
+                capture.capture_once(callback=_on_audio)
+                done.wait(timeout=2.5)
+                pcm = b"".join(captured_chunks)
+                return {"type": "voiceprint_status", "success": bool(pcm)}
             except Exception as exc:
                 return {"type": "voiceprint_status", "success": False, "error": str(exc)}
 
@@ -933,10 +945,17 @@ class OverlayIntegration:
             return {"type": "routines_snapshot", "routines": rows}
 
         if action.startswith("run_routine:"):
-            rname = action[len("run_routine:") :].strip()
+            raw_payload = action[len("run_routine:") :].strip()
+            routine_params: dict = {}
+            if raw_payload.startswith("{"):
+                parsed = json.loads(raw_payload)
+                rname = parsed.get("name", "")
+                routine_params = parsed.get("params") or {}
+            else:
+                rname = raw_payload
             try:
                 from nexus_brain.routine_compiler import RoutineRunner
-                res = await RoutineRunner().run_routine(rname)
+                res = await RoutineRunner().run_routine(rname, **routine_params)
             except Exception as exc:
                 res = {"success": False, "error": str(exc)}
             return {"type": "routine_result", "name": rname, **res}
