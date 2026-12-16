@@ -36,6 +36,33 @@ from nexus_brain.events import (
 logger = logging.getLogger("nexus.overlay.integration")
 
 
+class HudStateMachine:
+    """Monotonic turn_id state machine for HUD ring transitions."""
+
+    def __init__(self, broadcast_fn):
+        self._state = "idle"
+        self._turn_id = 0
+        self._broadcast = broadcast_fn
+        self._lock = asyncio.Lock()
+
+    async def start_turn(self) -> int:
+        async with self._lock:
+            self._turn_id += 1
+            self._state = "listening"
+            await self._broadcast({"type": "state", "state": "listening", "turn_id": self._turn_id})
+            return self._turn_id
+
+    async def transition(self, state: str, turn_id: int) -> bool:
+        async with self._lock:
+            if turn_id != self._turn_id:
+                return False
+            if self._state == state:
+                return True
+            self._state = state
+            await self._broadcast({"type": "state", "state": state, "turn_id": turn_id})
+            return True
+
+
 class OverlayIntegration:
     """
     Central integration point for the ring overlay.
@@ -78,6 +105,12 @@ class OverlayIntegration:
         self._live_session: Optional[Any] = None
         self._live_spec: Optional[Any] = None
         self._private_mode: bool = False
+        self._initialized: bool = False
+        self._started: bool = False
+        self._hud_sm = HudStateMachine(self._broadcast_hud_state)
+
+    async def _broadcast_hud_state(self, payload: dict) -> None:
+        self._ws_server._enqueue(json.dumps(payload))
 
     def initialize(
         self, orchestrator=None, wake_word_daemon=None, tts_engine=None
@@ -87,6 +120,9 @@ class OverlayIntegration:
 
         Called after components are created but before they are started.
         """
+        if self._initialized:
+            return True
+        self._initialized = True
         self._orchestrator = orchestrator
         self._wake_word_daemon = wake_word_daemon
         self._tts_engine = tts_engine
@@ -308,6 +344,9 @@ class OverlayIntegration:
 
     def start(self) -> bool:
         """Start all overlay services."""
+        if self._started:
+            return True
+        self._started = True
         success = True
 
         if not self._ws_server.start():

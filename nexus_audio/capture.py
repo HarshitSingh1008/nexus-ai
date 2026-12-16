@@ -132,6 +132,8 @@ class AudioCapture(ServiceBase):
         self._stream = None
         self._running = False
         self._stream_thread: Optional[threading.Thread] = None
+        self._cached_noise_floor: Optional[float] = None
+        self._last_calibrated_at: float = 0.0
         
         # Frame queue for consumers
         self._frame_queue: queue.Queue = queue.Queue(maxsize=100)
@@ -612,8 +614,14 @@ class _CaptureSession:
         # Adaptive noise-floor calibration (~120ms baseline before speech detection)
         self._calib_frames_target = max(3, int(0.12 * capture._config.sample_rate / max(1, capture._config.blocksize)))
         self._calib_rms: List[float] = []
-        self._noise_floor: float = 0.0008
-        self._calibrated: bool = False
+        cached_floor = getattr(capture, "_cached_noise_floor", None)
+        last_cal = getattr(capture, "_last_calibrated_at", 0.0)
+        if cached_floor is not None and (time.time() - last_cal) < 600.0:
+            self._noise_floor: float = cached_floor
+            self._calibrated: bool = True
+        else:
+            self._noise_floor = 0.0008
+            self._calibrated = False
         self._speech_started = False
         self._finalized = False
         self._speech_start_time = 0.0
@@ -680,6 +688,8 @@ class _CaptureSession:
                         # Cap the learned floor so a noisy room cannot desensitize VAD.
                         self._noise_floor = min(sorted_rms[len(sorted_rms) // 2], 0.0018)
                         self._calibrated = True
+                        self.capture._cached_noise_floor = self._noise_floor
+                        self.capture._last_calibrated_at = time.time()
                         logger.info(
                             "Mic noise floor calibrated: %.5f (start>=%.5f, stop>=%.5f)",
                             self._noise_floor,

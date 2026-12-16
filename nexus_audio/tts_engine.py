@@ -249,7 +249,7 @@ class TTSEngine(ServiceBase):
                         except Exception:
                             pass
 
-                self._raw_output = sd.RawOutputStream(
+                self._raw_output = sd.OutputStream(
                     samplerate=24000,
                     channels=1,
                     dtype="int16",
