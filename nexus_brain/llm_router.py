@@ -33,6 +33,17 @@ except ImportError:
 logger = logging.getLogger("nexus.llm_router")
 
 
+@dataclass
+class ModelSlot:
+    name: str
+    provider: str
+    model: str
+    env_var: str = ""
+    max_input_tokens: int = 100_000
+    supports_vision: bool = False
+    max_concurrent: int = 2
+
+
 # Type variable for structured output
 T = TypeVar('T', bound=BaseModel)
 
@@ -152,6 +163,25 @@ class LLMRouter:
     def __init__(self):
         self._settings = get_settings()
         self._audit_logger = get_audit_logger()
+        import httpx
+        self._hydra_client = httpx.AsyncClient(timeout=httpx.Timeout(90.0))
+        self._slot_semaphores: Dict[str, asyncio.Semaphore] = {}
+        self._slot_cooldowns: Dict[str, float] = {}
+        self._slot_health: Dict[str, str] = {}
+        self._model_slots: List[ModelSlot] = [
+            ModelSlot("google_ai_studio", "google", "gemini-3.8-flash", "GEMINI_API_KEY", 500_000, True, 3),
+            ModelSlot("nvidia_nim", "nvidia", "deepseek-ai/deepseek-v4.1-flash", "NVIDIA_API_KEY", 120_000, False, 3),
+            ModelSlot("groq", "groq", "openai/gpt-oss-120b", "GROQ_API_KEY", 5_000, False, 2),
+            ModelSlot("cloudflare", "cloudflare", "@cf/openai/gpt-oss-20b", "CLOUDFLARE_API_TOKEN", 32_000, False, 2),
+            ModelSlot("mistral", "mistral", "mistral-small-latest", "MISTRAL_API_KEY", 100_000, False, 1),
+            ModelSlot("sambanova", "sambanova", "gpt-oss-120b", "SAMBANOVA_API_KEY", 60_000, False, 2),
+            ModelSlot("openrouter", "openrouter", "openrouter/free", "OPENROUTER_API_KEY", 100_000, False, 2),
+            ModelSlot("kilo", "kilo", "kilo-auto/free", "", 100_000, False, 2),
+            ModelSlot("cohere", "cohere", "command-a-03-2025", "COHERE_API_KEY", 60_000, False, 1),
+            ModelSlot("ollama", "ollama", "ollama", "OLLAMA_BASE_URL", 200_000, True, 2),
+        ]
+        for slot in self._model_slots:
+            self._slot_semaphores[slot.name] = asyncio.Semaphore(slot.max_concurrent)
 
         # Circuit breakers per provider
         self._circuit_breakers: Dict[str, CircuitBreaker] = {}
@@ -389,6 +419,33 @@ class LLMRouter:
         }
         return model in groq_models or model.startswith(("qwen/", "openai/", "llama-", "mixtral-", "gemma2-"))
 
+    def get_pool_status(self) -> Dict[str, Any]:
+        """Return live Hydra slot health for HUD and diagnostics."""
+        keys = self._load_extra_cloud_keys()
+        now = time.monotonic()
+        slots: Dict[str, Dict[str, Any]] = {}
+        ready = 0
+        for slot in self._model_slots:
+            configured = not slot.env_var or bool(keys.get(slot.env_var))
+            cooldown = max(0.0, self._slot_cooldowns.get(slot.name, 0.0) - now)
+            if cooldown > 0:
+                state = "cooldown"
+            elif not configured and slot.name != "ollama":
+                state = "unconfigured"
+            else:
+                state = "ready"
+                ready += 1
+            slots[slot.name] = {
+                "status": state,
+                "remaining_cooldown_s": round(cooldown, 1),
+                "model": slot.model,
+                "max_input_tokens": slot.max_input_tokens,
+            }
+        return {"ready": ready, "slots": slots}
+
+    def _cooldown_slot(self, slot_name: str, seconds: float) -> None:
+        self._slot_cooldowns[slot_name] = time.monotonic() + max(0.0, seconds)
+
     # ── Public API ───────────────────────────────────────────────────────────
 
     def _load_extra_cloud_keys(self) -> Dict[str, str]:
@@ -416,6 +473,13 @@ class LLMRouter:
             "GOOGLE_API_KEY",
             "OPENROUTER_API_KEY",
             "NVIDIA_API_KEY",
+            "GROQ_API_KEY",
+            "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "MISTRAL_API_KEY",
+            "SAMBANOVA_API_KEY",
+            "COHERE_API_KEY",
+            "OLLAMA_BASE_URL",
             "MINIMAX_API_KEY",
             "OMNIROUTE_URL",
             "OMNIROUTE_MODELS",

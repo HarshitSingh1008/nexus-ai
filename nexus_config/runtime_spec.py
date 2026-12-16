@@ -34,7 +34,7 @@ class IntelligenceSpec(BaseModel):
     temperature: float = Field(0.1, ge=0.0, le=2.0)
     max_tokens: int = Field(8192, ge=256, le=32768)
     fallback_order: List[str] = Field(
-        default_factory=lambda: ["ollama", "llamacpp", "groq", "nvidia_nim", "openrouter"]
+        default_factory=lambda: ["google", "nvidia_nim", "groq", "cloudflare", "mistral", "sambanova", "openrouter", "kilo", "cohere", "ollama"]
     )
 
 

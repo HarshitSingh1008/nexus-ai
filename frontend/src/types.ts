@@ -136,6 +136,9 @@ export interface WsMessageCoreToUi {
     | 'vision_status'
     | 'live_status'
     | 'hands_free_status'
+    | 'layer_update'
+    | 'layers_snapshot'
+    | 'hydra_status'
   [key: string]: any
 }
 
@@ -161,5 +164,7 @@ export interface WsMessageUiToCore {
     | 'toggle_hands_free'
     | 'hands_free_status'
     | 'enroll_voiceprint'
+    | 'get_layers'
+    | 'layer_control'
   [key: string]: any
 }

@@ -1,0 +1,157 @@
+"""Tool 12: persistent parallel TaskKernel runner."""
+
+import asyncio
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Optional
+
+logger = logging.getLogger("nexus.tool.task_runner")
+
+
+def _disk_scan(params: dict) -> dict:
+    threshold_mb = float(params.get("threshold_mb", 100))
+    roots = params.get("roots")
+    if roots:
+        candidates = [Path(str(r)) for r in roots]
+    else:
+        candidates = [Path(os.environ.get("USERPROFILE", ""))] if os.environ.get("USERPROFILE") else []
+    protected = {"windows", "program files", "program files (x86)", "programdata", "$recycle.bin"}
+    heavy = []
+    for root in candidates:
+        if not root.exists():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d.lower() not in protected]
+            for name in filenames:
+                path = Path(dirpath) / name
+                try:
+                    size = path.stat().st_size
+                    if size >= threshold_mb * 1024 * 1024:
+                        heavy.append({"path": str(path), "size_mb": round(size / 1024 / 1024, 1)})
+                except Exception:
+                    pass
+    heavy.sort(key=lambda item: item["size_mb"], reverse=True)
+    return {"summary": f"Found {len(heavy)} large files totaling {round(sum(x['size_mb'] for x in heavy), 1)} MB.", "files": heavy[:200]}
+
+
+async def _summarize_once(payload: dict) -> str:
+    try:
+        from nexus_brain.llm_router import get_llm_router
+        response = await get_llm_router().generate(
+            [{"role": "user", "content": "Summarize in exactly two concise spoken sentences:\n" + json.dumps(payload, ensure_ascii=False)[:12000]}],
+            role="voice", max_tokens=220,
+        )
+        return getattr(response, "content", "") or payload.get("summary", "")
+    except Exception:
+        return payload.get("summary", "")
+
+
+def task_runner(
+    action: str,
+    job_type: Optional[str] = None,
+    title: Optional[str] = None,
+    resource_type: str = "headless",
+    params: Optional[dict] = None,
+    watch_type: Optional[str] = None,
+    on_complete_prompt: Optional[str] = None,
+    task_id: Optional[str] = None,
+    query: Optional[str] = None,
+    hours_back: Optional[float] = None,
+    limit: int = 20,
+) -> str:
+    """Spawn, watch, control, inspect, and recall persistent background task layers."""
+    try:
+        from nexus_brain.task_kernel import get_task_kernel
+        kernel = get_task_kernel()
+        action = (action or "").strip().lower()
+        params = params or {}
+
+        if action == "spawn":
+            kind = (job_type or "").strip().lower()
+
+            async def disk_worker(meta):
+                result = await asyncio.to_thread(_disk_scan, meta)
+                from nexus_memory.memory_store import get_memory_store
+                store = get_memory_store()
+                store.log_session_event("disk_scan", json.dumps(result, ensure_ascii=False))
+                result["summary"] = await _summarize_once(result)
+                return result
+
+            async def command_worker(meta):
+                command = meta.get("command")
+                if isinstance(command, list):
+                    proc = await asyncio.create_subprocess_exec(*[str(x) for x in command], stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                else:
+                    proc = await asyncio.create_subprocess_shell(str(command), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                stdout, stderr = await proc.communicate()
+                return {"success": proc.returncode == 0, "exit_code": proc.returncode, "stdout": stdout.decode(errors="replace")[-12000:], "stderr": stderr.decode(errors="replace")[-12000:]}
+
+            async def agent_worker(meta):
+                from nexus_brain.llm_router import get_llm_router
+                prompt = str(meta.get("prompt") or "")
+                res = await get_llm_router().generate([{"role": "user", "content": prompt}], role="planner", max_tokens=int(meta.get("max_tokens", 1200)))
+                return {"summary": getattr(res, "content", "")[:500], "output": getattr(res, "content", "")}
+
+            async def log_worker(meta):
+                from nexus_brain.watchers import watch_file_marker, watch_process_exit
+                tail = ""
+                if meta.get("marker") and meta.get("path"):
+                    tail = await watch_file_marker(meta["path"], meta["marker"], poll_s=float(meta.get("poll_s", 2)), timeout_s=meta.get("timeout_s"))
+                elif meta.get("pid") or meta.get("process_name"):
+                    await watch_process_exit(pid=meta.get("pid"), process_name=meta.get("process_name"), poll_s=float(meta.get("poll_s", 1)), timeout_s=meta.get("timeout_s"))
+                    tail = "Process exited"
+                summary = await _summarize_once({"summary": tail[-12000:]})
+                return {"summary": summary, "tail": tail[-12000:]}
+
+            workers = {"disk_scan": disk_worker, "log_watch": log_worker, "command": command_worker, "agent": agent_worker}
+            if kind not in workers:
+                return json.dumps({"success": False, "error": f"Unknown job_type: {kind}"})
+            tid = kernel.spawn_layer(title or kind, resource_type, workers[kind], metadata=params)
+            return json.dumps({"success": True, "task_id": tid, "status": "QUEUED"})
+
+        if action == "watch":
+            from nexus_brain import watchers
+            kind = (watch_type or "").strip().lower()
+            methods = {
+                "file_marker": watchers.watch_file_marker,
+                "file_stable": watchers.watch_file_stable,
+                "process_exit": watchers.watch_process_exit,
+                "port_ready": watchers.watch_port_ready,
+                "uia_condition": watchers.watch_uia_condition,
+                "dom_condition": watchers.watch_dom_condition,
+                "screen_region_settle": watchers.watch_screen_region_settle,
+            }
+            if kind not in methods:
+                return json.dumps({"success": False, "error": f"Unknown watch_type: {watch_type}"})
+
+            async def watcher(meta):
+                result = await methods[kind](**meta)
+                if on_complete_prompt:
+                    try:
+                        from nexus_brain.llm_router import get_llm_router
+                        res = await get_llm_router().generate([{"role": "user", "content": on_complete_prompt}], role="voice", max_tokens=300)
+                        return {"summary": getattr(res, "content", ""), "watch_result": result}
+                    except Exception:
+                        pass
+                return {"summary": f"{kind} condition satisfied", "watch_result": result}
+
+            tid = kernel.spawn_layer(title or kind, resource_type, watcher, metadata=params)
+            return json.dumps({"success": True, "task_id": tid, "status": "WATCHING"})
+
+        if action == "status":
+            return json.dumps({"success": True, "layers": kernel.list_layers(include_finished=True)}, ensure_ascii=False)
+        if action == "pause":
+            return json.dumps({"success": kernel.pause_layer(task_id or "")})
+        if action == "resume":
+            return json.dumps({"success": kernel.resume_layer(task_id or "")})
+        if action == "cancel":
+            return json.dumps({"success": kernel.cancel_layer(task_id or "")})
+        if action == "recall":
+            from nexus_memory.memory_store import get_memory_store
+            rows = get_memory_store().recall_tasks(query or "", hours_back=hours_back, limit=limit)
+            return json.dumps({"success": True, "tasks": rows}, ensure_ascii=False)
+        return json.dumps({"success": False, "error": f"Unknown action: {action}"})
+    except Exception as exc:
+        return json.dumps({"success": False, "error": f"{type(exc).__name__}: {exc}"})

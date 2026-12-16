@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { RingHUD } from './components/RingHUD'
+import { MissionControl, type MissionLayer } from './components/MissionControl'
 import type { AudioDataStore } from './components/RingHUD'
 import { WsClient } from './bridge/ws'
 import { DEFAULT_STATES } from './config/hud.config'
@@ -58,6 +59,8 @@ export default function App() {
   const [kgRelations, setKgRelations] = useState<KnowledgeRelation[]>([])
   const [dueItems, setDueItems] = useState<DueItem[]>([])
   const [uiPointer, setUiPointer] = useState<UiPointerTarget | null>(null)
+  const [missionLayers, setMissionLayers] = useState<MissionLayer[]>([])
+  const [readyProviders, setReadyProviders] = useState(0)
 
   const wsRef = useRef<WsClient | null>(null)
   const audioDataRef = useRef<AudioDataStore>({
@@ -97,6 +100,7 @@ export default function App() {
         client.sendGetModels()
         client.sendGetApprovals()
         client.sendGetLiveStatus()
+        client.sendGetLayers()
       },
       onClose: () => {
         setConnected(false)
@@ -216,6 +220,16 @@ export default function App() {
           setLiveAvailable(Boolean(data.enabled))
           setLiveConnected(Boolean(data.connected))
           setPrivateMode(Boolean(data.private_mode))
+        } else if (data.type === 'layer_update' && data.layer) {
+          const incoming = data.layer as MissionLayer
+          setMissionLayers((prev) => {
+            const exists = prev.some((layer) => layer.task_id === incoming.task_id)
+            return exists ? prev.map((layer) => (layer.task_id === incoming.task_id ? incoming : layer)) : [incoming, ...prev].slice(0, 30)
+          })
+        } else if (data.type === 'layers_snapshot' && Array.isArray(data.layers)) {
+          setMissionLayers(data.layers as MissionLayer[])
+        } else if (data.type === 'hydra_status') {
+          setReadyProviders(typeof data.ready === 'number' ? data.ready : 0)
         } else if (data.type === 'hands_free_status') {
           setHandsFreeEnabled(Boolean(data.enabled))
           if (typeof data.vision_watch === 'boolean') setVisionWatch(data.vision_watch)
@@ -672,6 +686,11 @@ export default function App() {
 
       {/* Interactive Ring HUD */}
       <div style={{ flex: 1, position: 'relative', minHeight: '170px', overflow: 'hidden' }}>
+        <MissionControl
+          layers={missionLayers}
+          readyProviders={readyProviders}
+          onControl={(taskId, action) => wsRef.current?.sendLayerControl(taskId, action)}
+        />
         <RingHUD
           state={state}
           audioDataRef={audioDataRef}

@@ -44,7 +44,6 @@ except ImportError:  # pragma: no cover - SDK is bundled, but keep imports soft
 NON_BLOCKING_TOOLS = frozenset(
     {
         "open_application",
-        "window_manager",
         "screen_probe",
         "file_manager",
         "web_tools",
@@ -52,6 +51,7 @@ NON_BLOCKING_TOOLS = frozenset(
         "knowledge_memory",
         "personal_ops",
         "mcp_bridge",
+        "task_runner",
     }
 )
 
@@ -65,7 +65,6 @@ BLOCKING_TOOLS = frozenset(
 
 LOCAL_FUNCTION_TOOLS = (
     "open_application",
-    "window_manager",
     "desktop_automation",
     "screen_probe",
     "file_manager",
@@ -76,6 +75,7 @@ LOCAL_FUNCTION_TOOLS = (
     "knowledge_memory",
     "personal_ops",
     "mcp_bridge",
+    "task_runner",
 )
 
 TOOL_DESCRIPTIONS = {
@@ -344,9 +344,6 @@ def build_live_connect_config(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=spec.voice)
             )
         ),
-        "context_window_compression": types.ContextWindowCompressionConfig(
-            sliding_window=types.SlidingWindow(target_tokens=8192)
-        ),
         "session_resumption": types.SessionResumptionConfig(handle=resumption_handle),
         "tools": build_tool_declarations(spec),
         # Explicit activity signals only: Right Alt / HUD click-to-talk own the
@@ -356,6 +353,10 @@ def build_live_connect_config(
         ),
         "system_instruction": build_system_instruction(),
     }
+    if hasattr(types, "ContextWindowCompressionConfig") and hasattr(types, "SlidingWindow"):
+        kwargs["context_window_compression"] = types.ContextWindowCompressionConfig(
+            sliding_window=types.SlidingWindow(target_tokens=8192)
+        )
 
     level = (spec.thinking_level or "MINIMAL").upper()
     if level != "MINIMAL":
@@ -460,6 +461,11 @@ class GeminiLiveSession:
         if state not in VALID_STATES:
             return
         self._state = state
+        try:
+            from nexus_brain.task_kernel import get_task_kernel
+            get_task_kernel().set_user_busy(state in ("listening", "speaking", "thinking"))
+        except Exception:
+            pass
         if state != "thinking":
             self._cancel_thinking_watchdog()
         self._emit("on_state", state)
@@ -799,10 +805,17 @@ class GeminiLiveSession:
                     if not self._running or self._session is not session:
                         return
                     if getattr(message, "go_away", None):
+                        go_away = getattr(message, "go_away", None)
+                        time_left = getattr(go_away, "time_left", None)
+                        logger.warning("Gemini Live go_away time_left=%s", time_left)
                         reason = RuntimeError(
                             "Gemini Live server sent go_away; session is closing"
                         )
                         self._emit_error(str(reason))
+                        try:
+                            await asyncio.sleep(min(5.0, 5.0))
+                        except asyncio.CancelledError:
+                            raise
                         await self._handle_disconnect(reason)
                         return
                     received += 1

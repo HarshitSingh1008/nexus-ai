@@ -288,6 +288,14 @@ def main():
         ).start()
         memory.prune_old_artifacts(48.0)
         logger.info("Memory subsystem scheduled for background warmup")
+        try:
+            from nexus_brain.task_kernel import get_task_kernel
+            task_kernel = get_task_kernel()
+            import asyncio as _asyncio
+            _asyncio.run(task_kernel.recover_crashed_layers())
+            task_kernel.start_audio_bus()
+        except Exception as exc:
+            logger.debug("TaskKernel startup recovery skipped: %s", exc)
     except Exception as e:
         logger.warning("Memory subsystem initialized with in-memory fallback: %s", e)
 
@@ -407,6 +415,11 @@ def main():
     def _shutdown() -> None:
         """Clean up overlay and background services on exit."""
         try:
+            try:
+                from nexus_brain.task_kernel import get_task_kernel
+                asyncio.run(get_task_kernel().shutdown())
+            except Exception:
+                pass
             from nexus_memory.memory_store import get_memory_store
             try:
                 asyncio.run(get_memory_store().distill_and_delete_session())

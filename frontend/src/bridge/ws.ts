@@ -200,6 +200,14 @@ export class WsClient {
     return this.send({ type: 'get_live_status' })
   }
 
+  sendGetLayers(): boolean {
+    return this.send({ type: 'get_layers' })
+  }
+
+  sendLayerControl(taskId: string, action: 'pause' | 'resume' | 'cancel'): boolean {
+    return this.send({ type: 'layer_control', task_id: taskId, action })
+  }
+
   close(): void {
     this.closedByUser = true
     if (this.reconnectTimer !== null) {

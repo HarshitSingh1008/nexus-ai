@@ -90,6 +90,9 @@ def desktop_automation(
     mode: Optional[str] = None,           # Override: "dry_run" | "background" | "drive"
     mark_id: Optional[int] = None,        # For click_mark action
     allow_ungrounded: bool = False,       # Allow ungrounded raw coord clicks
+    window_title: Optional[str] = None,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
 ) -> str:
     """
     Control mouse and keyboard for desktop GUI automation and Windows UIA controls.
@@ -152,6 +155,33 @@ def desktop_automation(
         >>> desktop_automation("click_control", target="Submit", app="Calculator")
     """
     start_time = time.perf_counter()
+
+    window_actions = {
+        "list_windows": "list",
+        "focus_window": "focus",
+        "snap_left": "snap_left",
+        "snap_right": "snap_right",
+        "minimize_window": "minimize",
+        "maximize_window": "maximize",
+        "restore_window": "restore",
+        "move_window": "move",
+        "resize_window": "resize",
+        "close_window": "close",
+        "window_exists": "exists",
+    }
+    if action in window_actions:
+        try:
+            from nexus_tools.tools.t10_window_manager import window_manager
+            return window_manager(
+                window_actions[action],
+                window_title=window_title,
+                x=x,
+                y=y,
+                width=width,
+                height=height,
+            )
+        except Exception as exc:
+            return json.dumps({"success": False, "result": None, "error": str(exc)})
     
     # Resolve control mode
     control_mode = (mode or _get_desktop_control_mode() or "background").lower()

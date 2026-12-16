@@ -345,6 +345,16 @@ class OverlayWebSocketServer:
             payload["duration_ms"] = round(float(duration_ms), 1)
         self._enqueue(json.dumps(payload))
 
+    def send_json(self, payload: Dict[str, Any]) -> None:
+        """Send an arbitrary Mission Control or diagnostics frame."""
+        self._enqueue(json.dumps(payload, ensure_ascii=False))
+
+    def send_layers_snapshot(self, layers: list) -> None:
+        self.send_json({"type": "layers_snapshot", "layers": layers})
+
+    def send_hydra_status(self, status: Dict[str, Any]) -> None:
+        self.send_json({"type": "hydra_status", **status})
+
     def send_status_alert(self, message: str, level: str = "warning") -> None:
         """Push a status alert to the HUD (non-blocking)."""
         self._enqueue(
@@ -814,6 +824,31 @@ class OverlayWebSocketServer:
         elif msg_type == "get_config":
             # Client requesting config - already sent on connect via injection
             pass
+
+        elif msg_type == "get_layers":
+            try:
+                from nexus_brain.task_kernel import get_task_kernel
+                kernel = get_task_kernel()
+                self.send_layers_snapshot(kernel.list_layers(include_finished=True))
+                from nexus_brain.llm_router import get_llm_router
+                self.send_hydra_status(get_llm_router().get_pool_status())
+            except Exception as exc:
+                logger.debug("get_layers failed: %s", exc)
+
+        elif msg_type == "layer_control":
+            try:
+                from nexus_brain.task_kernel import get_task_kernel
+                kernel = get_task_kernel()
+                task_id = str(data.get("task_id") or "")
+                action = str(data.get("action") or "").strip().lower()
+                if action == "pause":
+                    kernel.pause_layer(task_id)
+                elif action == "resume":
+                    kernel.resume_layer(task_id)
+                elif action == "cancel":
+                    kernel.cancel_layer(task_id)
+            except Exception as exc:
+                logger.debug("layer_control failed: %s", exc)
 
         elif msg_type == "ping":
             # Heartbeat - respond with pong

@@ -58,6 +58,15 @@ class MemoryStore:
                     artifact_path TEXT DEFAULT '',
                     error TEXT DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS task_steps (
+                    task_id TEXT NOT NULL,
+                    step_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    output_json TEXT DEFAULT '{}',
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (task_id, step_id)
+                );
                 CREATE TABLE IF NOT EXISTS permanent_notes (
                     note_id TEXT PRIMARY KEY,
                     session_id TEXT NOT NULL,
@@ -157,6 +166,43 @@ class MemoryStore:
                 (task_id, "task", title, summary),
             )
         return self.get_task(task_id)
+
+    async def run_step(self, task_id: str, step_id: str, idempotency_key: str, fn):
+        """Run a task step once, replaying successful JSON output from SQLite."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT idempotency_key,status,output_json FROM task_steps "
+                "WHERE task_id=? AND step_id=?",
+                (task_id, step_id),
+            ).fetchone()
+        if row and row["status"] == "succeeded" and row["idempotency_key"] == idempotency_key:
+            try:
+                return json.loads(row["output_json"] or "{}")
+            except Exception:
+                pass
+
+        try:
+            result = await fn() if hasattr(fn, "__await__") or __import__("inspect").iscoroutinefunction(fn) else await __import__("asyncio").to_thread(fn)
+            try:
+                encoded = json.dumps(result, ensure_ascii=False)
+            except Exception:
+                encoded = json.dumps(str(result), ensure_ascii=False)
+            status = "succeeded"
+        except Exception as exc:
+            encoded = json.dumps({"error": str(exc)}, ensure_ascii=False)
+            status = "failed"
+            result = {"error": str(exc)}
+        with closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT INTO task_steps(task_id,step_id,idempotency_key,status,output_json,updated_at) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(task_id,step_id) DO UPDATE SET "
+                "idempotency_key=excluded.idempotency_key,status=excluded.status,"
+                "output_json=excluded.output_json,updated_at=excluded.updated_at",
+                (task_id, step_id, idempotency_key, status, encoded, time.time()),
+            )
+        if status == "failed":
+            raise RuntimeError(result["error"])
+        return result
 
     def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
         with closing(self._connect()) as conn:

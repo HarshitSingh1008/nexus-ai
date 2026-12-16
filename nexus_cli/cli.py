@@ -60,6 +60,7 @@ Examples:
     
     command_map = {
         "run": _cmd_run,
+        "mcp": _cmd_mcp,
         "doctor": _cmd_doctor,
         "init": _cmd_init,
         "serve": _cmd_serve,
@@ -79,6 +80,12 @@ Examples:
         print(f"Unknown command: {args.command}")
         parser.print_help()
         sys.exit(1)
+
+
+def _cmd_mcp(args: list, headless: bool = False) -> None:
+    """Launch the NEXUS stdio MCP server."""
+    from nexus.mcp_server import main
+    main()
 
 
 def _cmd_doctor(args: list, headless: bool = False) -> None:

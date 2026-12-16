@@ -41,7 +41,6 @@ _UI_OPERATION_TOOLS: Set[str] = {"desktop_automation", "screen_probe", "window_m
 _CONFIRM_KEYWORDS: Tuple[str, ...] = ("delete", "remove", "send", "email")
 CANONICAL_LLM_TOOLS: Tuple[str, ...] = (
     "open_application",
-    "window_manager",
     "desktop_automation",
     "screen_probe",
     "file_manager",
@@ -52,8 +51,10 @@ CANONICAL_LLM_TOOLS: Tuple[str, ...] = (
     "knowledge_memory",
     "personal_ops",
     "mcp_bridge",
+    "task_runner",
 )
 _VALID_TOOL_ACTIONS: Dict[str, Tuple[str, ...]] = {
+    "task_runner": ("spawn", "watch", "status", "pause", "resume", "cancel", "recall"),
     "file_manager": (
         "read", "write", "copy", "move", "delete", "list", "search",
         "mkdir", "exists", "info", "apply_patch", "undo", "undo_history",
@@ -77,6 +78,7 @@ _VALID_TOOL_ACTIONS: Dict[str, Tuple[str, ...]] = {
 # duplicate top-level name or inflating list_tools().
 _LEGACY_TOOL_ALIASES: Dict[str, Tuple[str, Dict[str, Any]]] = {
     "system_monitor": ("device_control", {"action": "system_monitor"}),
+    "window_manager": ("desktop_automation", {}),
 }
 
 
@@ -1267,7 +1269,6 @@ class ToolRegistry(ServiceBase):
         """Register exactly the 12 canonical built-in tools, never helpers."""
         builtin_specs = (
             ("open_application", "nexus_tools.tools.t23_open_application", "open_application"),
-            ("window_manager", "nexus_tools.tools.t10_window_manager", "window_manager"),
             ("desktop_automation", "nexus_tools.tools.t06_desktop_automation", "desktop_automation"),
             ("screen_probe", "nexus_tools.tools.t32_screen_probe", "screen_probe"),
             ("file_manager", "nexus_tools.tools.t02_file_manager", "file_manager"),
@@ -1278,6 +1279,7 @@ class ToolRegistry(ServiceBase):
             ("knowledge_memory", "nexus_tools.tools.t38_knowledge_graph", "knowledge_memory"),
             ("personal_ops", "nexus_tools.tools.t41_core_spine", "personal_ops"),
             ("mcp_bridge", "nexus_tools.tools.t27_mcp_bridge", "mcp_bridge"),
+            ("task_runner", "nexus_tools.tools.t42_task_runner", "task_runner"),
         )
         count = 0
         validation_errors: List[str] = []
