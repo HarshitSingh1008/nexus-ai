@@ -61,6 +61,7 @@ class AgentsSpec(BaseModel):
     max_debug_retries: int = Field(3, ge=1, le=10)
     ui_serialization_lock: bool = True
     approval_mode: Literal["strict", "balanced", "auto"] = "balanced"
+    desktop_control_mode: Literal["dry_run", "background", "drive"] = "background"
 
 
 class ToolsSpec(BaseModel):

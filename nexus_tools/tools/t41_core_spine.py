@@ -7,7 +7,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 
-_WEB_ACTIONS = ("search", "fetch", "http_request", "weather", "browser_ghost")
+_WEB_ACTIONS = ("search", "fetch", "http_request", "weather", "browser_ghost", "cdp_status", "launch_debug_browser")
 _PERSONAL_ACTIONS = (
     "reminder",
     "chief_of_staff",
@@ -15,6 +15,8 @@ _PERSONAL_ACTIONS = (
     "email",
     "calendar",
     "approval",
+    "undo",
+    "undo_history",
 )
 
 
@@ -42,6 +44,7 @@ async def web_tools(
     persistent: Optional[bool] = None,
     files: Optional[List[str]] = None,
     max_depth: int = 10,
+    use_real_browser: bool = True,
 ) -> str:
     """Search, fetch safely, make HTTP requests, check weather, or control a browser."""
     operation = (action or "").strip().lower()
@@ -78,6 +81,13 @@ async def web_tools(
         from nexus_tools.tools.t03_web_search import get_weather
 
         return await asyncio.to_thread(get_weather, location=place)
+    if operation == "cdp_status":
+        from nexus_tools.tools.t05_browser_ghost import browser_ghost
+        return await asyncio.to_thread(browser_ghost, action="cdp_status")
+    if operation == "launch_debug_browser":
+        from nexus_tools.tools.t05_browser_ghost import browser_ghost
+        return await asyncio.to_thread(browser_ghost, action="launch_debug_browser")
+    
     from nexus_tools.tools.t05_browser_ghost import browser_ghost
 
     return await asyncio.to_thread(
@@ -94,6 +104,7 @@ async def web_tools(
         persistent=persistent,
         files=files,
         max_depth=max_depth,
+        use_real_browser=use_real_browser,
     )
 
 
@@ -138,8 +149,10 @@ async def personal_ops(
     remember: bool = False,
     response_text: str = "",
     payload: Optional[Dict[str, Any]] = None,
+    steps: int = 1,
+    limit: int = 20,
 ) -> str:
-    """Manage reminders, briefs, focus, email/calendar drafts, and approvals."""
+    """Manage reminders, briefs, focus, email/calendar drafts, approvals, and undo operations."""
     operation = (action or "").strip().lower()
     if operation not in _PERSONAL_ACTIONS:
         return _invalid_action(operation, _PERSONAL_ACTIONS)
@@ -202,6 +215,13 @@ async def personal_ops(
             ics_url=ics_url,
             open_browser=open_browser,
         )
+    if operation == "undo":
+        from nexus_brain.action_policy import journal_undo
+        return await asyncio.to_thread(journal_undo, steps=steps)
+    if operation == "undo_history":
+        from nexus_brain.action_policy import journal_history
+        return await asyncio.to_thread(journal_history, limit=limit)
+    
     from nexus_tools.tools.t40_approval_guard import approval_guard
 
     return await asyncio.to_thread(

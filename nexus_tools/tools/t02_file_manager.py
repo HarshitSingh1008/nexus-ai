@@ -5,6 +5,8 @@ Hardware: Intel i3 7th Gen · 12GB RAM · Ollama + Groq API
 Provides comprehensive file operations: read, write, copy, move, delete,
 list directory contents, and search files. All operations include path
 traversal protection and encoding safety.
+
+Upgrade #4: Undo integration, verified/post_state, apply_patch fix.
 """
 
 import json
@@ -12,7 +14,9 @@ import shutil
 import logging
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Dict, Any
+
+from nexus_brain.action_policy import get_undo_journal
 
 logger = logging.getLogger("nexus.tool.file_manager")
 
@@ -54,6 +58,31 @@ def _validate_path(path: str, must_exist: bool = False) -> Optional[str]:
         return f"Invalid path: {e}"
 
 
+def _verify_path(p: Path, expected_exists: bool = True) -> Dict[str, Any]:
+    """Verify path state after operation."""
+    if expected_exists:
+        if not p.exists():
+            return {"verified": False, "error": "Path does not exist after operation"}
+        stat = p.stat()
+        return {
+            "verified": True,
+            "post_state": {
+                "exists": True,
+                "is_file": p.is_file(),
+                "is_dir": p.is_dir(),
+                "size_bytes": stat.st_size,
+                "modified": stat.st_mtime,
+            }
+        }
+    else:
+        return {
+            "verified": not p.exists(),
+            "post_state": {
+                "exists": p.exists(),
+            }
+        }
+
+
 def file_manager(
     operation: str,
     path: str,
@@ -72,7 +101,8 @@ def file_manager(
     
     Args:
         operation: "read", "write", "copy", "move", "delete", "list",
-                   "search", "mkdir", "exists", "info", or "apply_patch".
+                   "search", "mkdir", "exists", "info", "apply_patch",
+                   "undo", "undo_history".
         path: Path to the target file or directory.
         content: Content to write (for "write" operation).
         destination: Destination path (for "copy" and "move" operations).
@@ -86,55 +116,72 @@ def file_manager(
           - success (bool): Whether the operation succeeded.
           - result (any): Operation-specific result data.
           - error (str or null): Error message if failed.
+          - verified (bool): Post-action verification (mutating ops).
+          - post_state (dict): Verified state after action (mutating ops).
     
     Examples:
         >>> file_manager("read", "/path/to/file.txt")
         >>> file_manager("write", "/path/to/file.txt", content="Hello, world!")
         >>> file_manager("list", "/path/to/dir")
         >>> file_manager("search", "/path/to/dir", pattern="*.py")
+        >>> file_manager("undo")
+        >>> file_manager("undo_history")
     """
     time.perf_counter()
     
     try:
+        undo_journal = get_undo_journal()
+        
         # Validate path
-        path_err = _validate_path(path, must_exist=(operation != "write" and operation != "mkdir"))
+        path_err = _validate_path(path, must_exist=(operation not in ("write", "mkdir", "undo", "undo_history")))
         if path_err:
-            return json.dumps({"success": False, "result": None, "error": path_err})
+            return json.dumps({"success": False, "result": None, "error": path_err, "verified": False, "post_state": {}})
         
         p = Path(path).resolve()
 
         if operation == "apply_patch":
             if not patch_text:
                 return json.dumps({
-                    "success": False,
-                    "result": None,
-                    "error": "patch_text is required for apply_patch",
+                    "success": False, "result": None, "error": "patch_text is required for apply_patch",
+                    "verified": False, "post_state": {}
                 })
-            from nexus_tools.registry import get_tool_registry
+            # Use the dedicated apply_patch tool directly (not via registry to avoid circular call)
+            from nexus_tools.tools.t29_apply_patch import apply_patch
+            result = apply_patch(patch_text, file_path=str(p))
+            # Parse result and add verified/post_state
+            try:
+                parsed = json.loads(result)
+                if parsed.get("success"):
+                    parsed["verified"] = True
+                    parsed["post_state"] = _verify_path(p, expected_exists=True)["post_state"]
+                else:
+                    parsed["verified"] = False
+                    parsed["post_state"] = {}
+                return json.dumps(parsed)
+            except Exception:
+                return result
 
-            return get_tool_registry().execute_sync(
-                "apply_patch", {"patch_text": patch_text, "file_path": str(p)}
-            )
-        
         # ── READ ─────────────────────────────────────────────────────────────
         if operation == "read":
             if not p.exists():
-                return json.dumps({"success": False, "result": None, "error": f"File not found: {path}"})
+                return json.dumps({"success": False, "result": None, "error": f"File not found: {path}", "verified": False, "post_state": {}})
             if not p.is_file():
-                return json.dumps({"success": False, "result": None, "error": f"Not a file: {path}"})
+                return json.dumps({"success": False, "result": None, "error": f"Not a file: {path}", "verified": False, "post_state": {}})
             
             file_size = p.stat().st_size
             if file_size > MAX_FILE_SIZE_BYTES:
                 return json.dumps({
                     "success": False, "result": None,
-                    "error": f"File too large: {file_size} bytes (max {MAX_FILE_SIZE_BYTES} bytes)"
+                    "error": f"File too large: {file_size} bytes (max {MAX_FILE_SIZE_BYTES} bytes)",
+                    "verified": False, "post_state": {}
                 })
             
             # Check if binary
             if p.suffix.lower() in BINARY_EXTENSIONS:
                 return json.dumps({
                     "success": False, "result": None,
-                    "error": f"Binary file type not supported for reading: {p.suffix}"
+                    "error": f"Binary file type not supported for reading: {p.suffix}",
+                    "verified": False, "post_state": {}
                 })
             
             try:
@@ -143,6 +190,8 @@ def file_manager(
                     "success": True,
                     "result": text,
                     "error": None,
+                    "verified": True,
+                    "post_state": _verify_path(p)["post_state"],
                     "metadata": {
                         "size_bytes": file_size,
                         "encoding": encoding,
@@ -157,6 +206,8 @@ def file_manager(
                         "success": True,
                         "result": text,
                         "error": None,
+                        "verified": True,
+                        "post_state": _verify_path(p)["post_state"],
                         "metadata": {
                             "size_bytes": file_size,
                             "encoding": "latin-1 (fallback)",
@@ -166,13 +217,18 @@ def file_manager(
                 except Exception as e2:
                     return json.dumps({
                         "success": False, "result": None,
-                        "error": f"Cannot decode file: {e2}"
+                        "error": f"Cannot decode file: {e2}",
+                        "verified": False, "post_state": {}
                     })
         
         # ── WRITE ────────────────────────────────────────────────────────────
         elif operation == "write":
             if content is None:
-                return json.dumps({"success": False, "result": None, "error": "No content provided for write operation"})
+                return json.dumps({"success": False, "result": None, "error": "No content provided for write operation", "verified": False, "post_state": {}})
+            
+            # Snapshot before write (for undo)
+            created = not p.exists()
+            snapshot_id = undo_journal.snapshot_file(p, "file_manager", "write", f"Write {p.name}", created=created)
             
             try:
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -181,23 +237,30 @@ def file_manager(
                     "success": True,
                     "result": f"Written {len(content)} bytes to {path}",
                     "error": None,
-                    "metadata": {"size_bytes": len(content), "encoding": encoding}
+                    "verified": True,
+                    "post_state": _verify_path(p)["post_state"],
+                    "metadata": {"size_bytes": len(content), "encoding": encoding, "snapshot_id": snapshot_id}
                 })
             except (OSError, PermissionError) as e:
-                return json.dumps({"success": False, "result": None, "error": f"Write failed: {e}"})
+                return json.dumps({"success": False, "result": None, "error": f"Write failed: {e}", "verified": False, "post_state": {}})
         
         # ── COPY ─────────────────────────────────────────────────────────────
         elif operation == "copy":
             if not destination:
-                return json.dumps({"success": False, "result": None, "error": "No destination path provided"})
+                return json.dumps({"success": False, "result": None, "error": "No destination path provided", "verified": False, "post_state": {}})
             if not p.exists():
-                return json.dumps({"success": False, "result": None, "error": f"Source not found: {path}"})
+                return json.dumps({"success": False, "result": None, "error": f"Source not found: {path}", "verified": False, "post_state": {}})
             
             dest_err = _validate_path(destination)
             if dest_err:
-                return json.dumps({"success": False, "result": None, "error": dest_err})
+                return json.dumps({"success": False, "result": None, "error": dest_err, "verified": False, "post_state": {}})
             
             dest = Path(destination).resolve()
+            
+            # Snapshot destination before copy (if exists)
+            if dest.exists():
+                undo_journal.snapshot_file(dest, "file_manager", "copy", f"Copy overwrite {dest.name}")
+            
             try:
                 if p.is_file():
                     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -207,38 +270,52 @@ def file_manager(
                 return json.dumps({
                     "success": True,
                     "result": f"Copied {path} → {destination}",
-                    "error": None
+                    "error": None,
+                    "verified": True,
+                    "post_state": _verify_path(dest)["post_state"],
                 })
             except (shutil.Error, OSError) as e:
-                return json.dumps({"success": False, "result": None, "error": f"Copy failed: {e}"})
+                return json.dumps({"success": False, "result": None, "error": f"Copy failed: {e}", "verified": False, "post_state": {}})
         
         # ── MOVE ─────────────────────────────────────────────────────────────
         elif operation == "move":
             if not destination:
-                return json.dumps({"success": False, "result": None, "error": "No destination path provided"})
+                return json.dumps({"success": False, "result": None, "error": "No destination path provided", "verified": False, "post_state": {}})
             if not p.exists():
-                return json.dumps({"success": False, "result": None, "error": f"Source not found: {path}"})
+                return json.dumps({"success": False, "result": None, "error": f"Source not found: {path}", "verified": False, "post_state": {}})
             
             dest_err = _validate_path(destination)
             if dest_err:
-                return json.dumps({"success": False, "result": None, "error": dest_err})
+                return json.dumps({"success": False, "result": None, "error": dest_err, "verified": False, "post_state": {}})
             
             dest = Path(destination).resolve()
+            
+            # Snapshot both source and destination
+            undo_journal.snapshot_file(p, "file_manager", "move", f"Move {p.name} -> {dest.name}", 
+                                      metadata={"source": str(p), "destination": str(dest)})
+            if dest.exists():
+                undo_journal.snapshot_file(dest, "file_manager", "move", f"Move overwrite {dest.name}")
+            
             try:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(p), str(dest))
                 return json.dumps({
                     "success": True,
                     "result": f"Moved {path} → {destination}",
-                    "error": None
+                    "error": None,
+                    "verified": True,
+                    "post_state": _verify_path(dest)["post_state"],
                 })
             except (shutil.Error, OSError) as e:
-                return json.dumps({"success": False, "result": None, "error": f"Move failed: {e}"})
+                return json.dumps({"success": False, "result": None, "error": f"Move failed: {e}", "verified": False, "post_state": {}})
         
         # ── DELETE ───────────────────────────────────────────────────────────
         elif operation == "delete":
             if not p.exists():
-                return json.dumps({"success": False, "result": None, "error": f"Path not found: {path}"})
+                return json.dumps({"success": False, "result": None, "error": f"Path not found: {path}", "verified": False, "post_state": {}})
+            
+            # Snapshot before delete
+            undo_journal.snapshot_file(p, "file_manager", "delete", f"Delete {p.name}")
             
             try:
                 if p.is_file():
@@ -248,17 +325,19 @@ def file_manager(
                 return json.dumps({
                     "success": True,
                     "result": f"Deleted: {path}",
-                    "error": None
+                    "error": None,
+                    "verified": True,
+                    "post_state": _verify_path(p, expected_exists=False)["post_state"],
                 })
             except (OSError, PermissionError) as e:
-                return json.dumps({"success": False, "result": None, "error": f"Delete failed: {e}"})
+                return json.dumps({"success": False, "result": None, "error": f"Delete failed: {e}", "verified": False, "post_state": {}})
         
         # ── LIST ─────────────────────────────────────────────────────────────
         elif operation == "list":
             if not p.exists():
-                return json.dumps({"success": False, "result": None, "error": f"Directory not found: {path}"})
+                return json.dumps({"success": False, "result": None, "error": f"Directory not found: {path}", "verified": False, "post_state": {}})
             if not p.is_dir():
-                return json.dumps({"success": False, "result": None, "error": f"Not a directory: {path}"})
+                return json.dumps({"success": False, "result": None, "error": f"Not a directory: {path}", "verified": False, "post_state": {}})
             
             try:
                 items = []
@@ -287,17 +366,19 @@ def file_manager(
                     "success": True,
                     "result": items,
                     "error": None,
+                    "verified": True,
+                    "post_state": {"count": len(items), "truncated": len(items) >= MAX_LIST_RESULTS},
                     "metadata": {"count": len(items), "truncated": len(items) >= MAX_LIST_RESULTS}
                 })
             except (OSError, PermissionError) as e:
-                return json.dumps({"success": False, "result": None, "error": f"List failed: {e}"})
+                return json.dumps({"success": False, "result": None, "error": f"List failed: {e}", "verified": False, "post_state": {}})
         
         # ── SEARCH ───────────────────────────────────────────────────────────
         elif operation == "search":
             if not p.exists():
-                return json.dumps({"success": False, "result": None, "error": f"Directory not found: {path}"})
+                return json.dumps({"success": False, "result": None, "error": f"Directory not found: {path}", "verified": False, "post_state": {}})
             if not p.is_dir():
-                return json.dumps({"success": False, "result": None, "error": f"Not a directory: {path}"})
+                return json.dumps({"success": False, "result": None, "error": f"Not a directory: {path}", "verified": False, "post_state": {}})
             
             pattern = pattern or "*"
             try:
@@ -316,22 +397,31 @@ def file_manager(
                     "success": True,
                     "result": results,
                     "error": None,
+                    "verified": True,
+                    "post_state": {"pattern": pattern, "count": len(results), "truncated": len(results) >= MAX_SEARCH_RESULTS},
                     "metadata": {"pattern": pattern, "count": len(results), "truncated": len(results) >= MAX_SEARCH_RESULTS}
                 })
             except (OSError, PermissionError) as e:
-                return json.dumps({"success": False, "result": None, "error": f"Search failed: {e}"})
+                return json.dumps({"success": False, "result": None, "error": f"Search failed: {e}", "verified": False, "post_state": {}})
         
         # ── MKDIR ────────────────────────────────────────────────────────────
         elif operation == "mkdir":
+            # Snapshot before mkdir (if exists - treat as created)
+            created = not p.exists()
+            snapshot_id = undo_journal.snapshot_file(p, "file_manager", "mkdir", f"Create directory {p.name}", created=created)
+            
             try:
                 p.mkdir(parents=True, exist_ok=True)
                 return json.dumps({
                     "success": True,
                     "result": f"Created directory: {path}",
-                    "error": None
+                    "error": None,
+                    "verified": True,
+                    "post_state": _verify_path(p)["post_state"],
+                    "snapshot_id": snapshot_id,
                 })
             except (OSError, PermissionError) as e:
-                return json.dumps({"success": False, "result": None, "error": f"mkdir failed: {e}"})
+                return json.dumps({"success": False, "result": None, "error": f"mkdir failed: {e}", "verified": False, "post_state": {}})
         
         # ── EXISTS ───────────────────────────────────────────────────────────
         elif operation == "exists":
@@ -343,13 +433,15 @@ def file_manager(
                     "is_dir": p.is_dir() if p.exists() else False,
                     "size_bytes": p.stat().st_size if p.exists() else 0,
                 },
-                "error": None
+                "error": None,
+                "verified": True,
+                "post_state": {"exists": p.exists()},
             })
         
         # ── INFO ─────────────────────────────────────────────────────────────
         elif operation == "info":
             if not p.exists():
-                return json.dumps({"success": False, "result": None, "error": f"Path not found: {path}"})
+                return json.dumps({"success": False, "result": None, "error": f"Path not found: {path}", "verified": False, "post_state": {}})
             
             stat = p.stat()
             return json.dumps({
@@ -366,18 +458,44 @@ def file_manager(
                     "extension": p.suffix,
                     "parent": str(p.parent),
                 },
-                "error": None
+                "error": None,
+                "verified": True,
+                "post_state": _verify_path(p)["post_state"],
+            })
+        
+        # ── UNDO ─────────────────────────────────────────────────────────────
+        elif operation == "undo":
+            result = undo_journal.undo_last(steps=1)
+            return json.dumps({
+                "success": result.get("success", False),
+                "result": result.get("results", []),
+                "error": result.get("error"),
+                "verified": result.get("success", False),
+                "post_state": {"undone_count": result.get("undone_count", 0)},
+            })
+        
+        # ── UNDO HISTORY ─────────────────────────────────────────────────────
+        elif operation == "undo_history":
+            history = undo_journal.list_history(limit=20)
+            return json.dumps({
+                "success": True,
+                "result": history,
+                "error": None,
+                "verified": True,
+                "post_state": {"count": len(history)},
             })
         
         else:
             return json.dumps({
                 "success": False, "result": None,
-                "error": f"Unknown operation: '{operation}'. Valid: read, write, copy, move, delete, list, search, mkdir, exists, info"
+                "error": f"Unknown operation: '{operation}'. Valid: read, write, copy, move, delete, list, search, mkdir, exists, info, apply_patch, undo, undo_history",
+                "verified": False, "post_state": {}
             })
     
     except Exception as e:
         logger.error(f"file_manager error: {e}", exc_info=True)
         return json.dumps({
             "success": False, "result": None,
-            "error": f"{type(e).__name__}: {e}"
+            "error": f"{type(e).__name__}: {e}",
+            "verified": False, "post_state": {}
         })

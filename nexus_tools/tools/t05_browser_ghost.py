@@ -5,6 +5,8 @@ Hardware: Intel i3 7th Gen · 12GB RAM · Ollama + Groq API
 Provides headless and headed browser automation via Playwright:
 navigate, click, type, extract, screenshot, and execute JavaScript.
 Supports Opera GX for user-visible automation.
+
+Upgrade #4: CDP attach to running Chromium/Chrome/Edge/Electron, debug browser launch.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +18,8 @@ import threading
 import time
 from typing import Optional, List, Dict, Any
 
+import httpx
+
 logger = logging.getLogger("nexus.tool.browser_ghost")
 
 # ─── Constants ────────────────────────────────────────────────────────────────
@@ -23,6 +27,10 @@ BROWSER_TIMEOUT: int = 30000  # milliseconds
 
 # Opera GX path (Windows)
 OPERA_GX_PATH = os.path.expanduser(r"~\AppData\Local\Programs\Opera GX\opera.exe")
+
+# CDP configuration
+DEFAULT_CDP_URL = "http://127.0.0.1:9222"
+CDP_PROBE_TIMEOUT = 0.3  # 300ms fast probe
 
 
 def _find_fallback_browser_exe(headless: bool) -> Optional[str]:
@@ -46,6 +54,16 @@ def _find_fallback_browser_exe(headless: bool) -> Optional[str]:
         if os.path.exists(candidate):
             return candidate
     return None
+
+
+def _probe_cdp_endpoint(cdp_url: str) -> bool:
+    """Fast 300ms probe of CDP endpoint /json/version."""
+    try:
+        with httpx.Client(timeout=CDP_PROBE_TIMEOUT) as client:
+            resp = client.get(f"{cdp_url.rstrip('/')}/json/version")
+            return resp.status_code == 200
+    except Exception:
+        return False
 
 
 def _format_axtree(node: Dict[str, Any], depth: int = 0, max_depth: int = 10) -> str:
@@ -122,13 +140,15 @@ class _BrowserSession:
         self._headless: Optional[bool] = None
         self._use_opera_gx: Optional[bool] = None
         self._persistent: Optional[bool] = None
+        self._cdp_attached: bool = False
+        self._cdp_url: Optional[str] = None
 
     def run(self, fn):
         """Execute fn on the dedicated Playwright thread."""
         with self._lock:
             return self._executor.submit(fn).result()
 
-    def ensure_page(self, headless: bool = True, use_opera_gx: bool = False, persistent: bool = False):
+    def ensure_page(self, headless: bool = True, use_opera_gx: bool = False, persistent: bool = False, use_real_browser: bool = True, cdp_url: Optional[str] = None):
         from playwright.sync_api import sync_playwright
         from nexus_config.settings import APP_ROOT
 
@@ -140,6 +160,8 @@ class _BrowserSession:
                     and self._headless == headless
                     and self._use_opera_gx == use_opera_gx
                     and self._persistent == persistent
+                    and self._cdp_attached == (cdp_url is not None)
+                    and self._cdp_url == cdp_url
                 ):
                     return self._page
             except Exception:
@@ -149,6 +171,41 @@ class _BrowserSession:
         try:
             self._pw = sync_playwright().start()
             executable_path = None
+            
+            # CDP attach mode
+            if cdp_url and use_real_browser:
+                logger.info(f"Attempting CDP attach to {cdp_url}")
+                try:
+                    self._browser = self._pw.chromium.connect_over_cdp(cdp_url)
+                    self._cdp_attached = True
+                    self._cdp_url = cdp_url
+                    
+                    # ALWAYS reuse contexts[0] - NEVER create new context
+                    if self._browser.contexts:
+                        self._context = self._browser.contexts[0]
+                    else:
+                        # This shouldn't happen with a running browser, but handle gracefully
+                        self._context = self._browser.new_context(
+                            viewport={"width": 1280, "height": 720},
+                        )
+                    
+                    # Get existing page or create new one in existing context
+                    if self._context.pages:
+                        self._page = self._context.pages[0]
+                    else:
+                        self._page = self._context.new_page()
+                    
+                    logger.info("Successfully attached to running browser via CDP")
+                    self._headless = headless
+                    self._use_opera_gx = use_opera_gx
+                    self._persistent = persistent
+                    return self._page
+                except Exception as e:
+                    logger.warning(f"CDP attach failed: {e}, falling back to launch")
+                    self.close()
+                    # Fall through to launch mode
+
+            # Launch mode (fallback or explicit)
             if use_opera_gx and not headless:
                 if os.path.exists(OPERA_GX_PATH):
                     executable_path = OPERA_GX_PATH
@@ -223,20 +280,32 @@ class _BrowserSession:
             self._headless = headless
             self._use_opera_gx = use_opera_gx
             self._persistent = persistent
+            self._cdp_attached = False
+            self._cdp_url = None
             return self._page
         except Exception:
             self.close()
             raise
 
     def close(self) -> None:
-        for obj_name in ("_context", "_browser"):
-            obj = getattr(self, obj_name, None)
-            if obj is not None:
-                try:
-                    obj.close()
-                except Exception:
-                    pass
-                setattr(self, obj_name, None)
+        # If CDP attached, detach cleanly WITHOUT closing user's browser
+        if self._cdp_attached and self._browser:
+            try:
+                # Just disconnect from CDP - don't close the browser
+                self._browser.close()
+                logger.info("Detached from CDP browser (user's browser left running)")
+            except Exception:
+                pass
+        else:
+            # Normal close for launched browsers
+            for obj_name in ("_context", "_browser"):
+                obj = getattr(self, obj_name, None)
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except Exception:
+                        pass
+                    setattr(self, obj_name, None)
         if self._pw is not None:
             try:
                 self._pw.stop()
@@ -247,6 +316,8 @@ class _BrowserSession:
         self._headless = None
         self._use_opera_gx = None
         self._persistent = None
+        self._cdp_attached = False
+        self._cdp_url = None
 
 
 _SESSION = _BrowserSession()
@@ -315,6 +386,7 @@ def browser_ghost(
     persistent: Optional[bool] = None,
     files: Optional[List[str]] = None,
     max_depth: int = 10,
+    use_real_browser: bool = True,
 ) -> str:
     """
     Control a persistent browser session to navigate, inspect forms/AXTree, upload files, fill forms, click, and extract web content.
@@ -325,7 +397,8 @@ def browser_ghost(
     Args:
         action: One of: "open", "navigate", "inspect", "axtree", "fill_form", "click",
                 "type", "select", "check", "press_key", "upload_files", "extract",
-                "screenshot", "execute_js", "get_html", "wait", "close"
+                "screenshot", "execute_js", "get_html", "wait", "close",
+                "cdp_status", "launch_debug_browser"
         url: Target URL (required for "open" / "navigate" actions).
         selector: CSS selector OR visible text/label fallback for element targeting.
         text: Text to type, option value for "select", key name for "press_key", or JSON dict for "fill_form".
@@ -337,6 +410,7 @@ def browser_ghost(
         persistent: Keep persistent browser profile across sessions (defaults True for "open").
         files: List of file paths for "upload_files".
         max_depth: Max depth for "axtree" snapshot (default 10).
+        use_real_browser: If True (default), try to attach to running browser via CDP before launching new.
     
     Returns:
         JSON string with keys:
@@ -355,6 +429,64 @@ def browser_ghost(
         from playwright.sync_api import TimeoutError as PwTimeout
 
         act = (action or "").strip().lower()
+        
+        # CDP status check
+        if act == "cdp_status":
+            cdp_url = os.environ.get("NEXUS_CDP_URL", DEFAULT_CDP_URL)
+            reachable = _probe_cdp_endpoint(cdp_url)
+            return json.dumps({
+                "success": True,
+                "result": {
+                    "cdp_url": cdp_url,
+                    "reachable": reachable,
+                    "message": "CDP endpoint reachable" if reachable else "CDP endpoint not reachable (browser not running with --remote-debugging-port=9222)"
+                },
+                "error": None
+            })
+        
+        # Launch debug browser with dedicated profile
+        if act == "launch_debug_browser":
+            from playwright.sync_api import sync_playwright
+            from nexus_config.settings import APP_ROOT
+            cdp_profile = APP_ROOT / "cdp_profile"
+            cdp_profile.mkdir(parents=True, exist_ok=True)
+            
+            # Get CDP URL from env or use default
+            cdp_url = os.environ.get("NEXUS_CDP_URL", DEFAULT_CDP_URL)
+            port = cdp_url.split(":")[-1] if ":" in cdp_url else "9222"
+            
+            try:
+                pw = sync_playwright().start()
+                # Launch Chrome/Edge with remote debugging
+                # NEVER use --remote-debugging-address=0.0.0.0 (security)
+                pw.chromium.launch(
+                    headless=False,
+                    args=[
+                        f"--remote-debugging-port={port}",
+                        f"--user-data-dir={str(cdp_profile)}",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--disable-blink-features=AutomationControlled",
+                    ],
+                )
+                # Don't close - let user use it
+                return json.dumps({
+                    "success": True,
+                    "result": {
+                        "message": f"Debug browser launched with CDP on port {port}",
+                        "cdp_url": f"http://127.0.0.1:{port}",
+                        "user_data_dir": str(cdp_profile),
+                        "note": "Browser will stay open. Use cdp_status to verify connection."
+                    },
+                    "error": None
+                })
+            except Exception as e:
+                return json.dumps({
+                    "success": False,
+                    "result": None,
+                    "error": f"Failed to launch debug browser: {e}"
+                })
+
         if act == "close":
             _SESSION.run(lambda: _SESSION.close())
             return json.dumps({"success": True, "result": "Browser closed", "error": None})
@@ -364,12 +496,17 @@ def browser_ghost(
         if use_opera_gx:
             effective_headless = False
         effective_persistent = (act == "open") if persistent is None else bool(persistent)
+        
+        # Get CDP URL from env
+        cdp_url = os.environ.get("NEXUS_CDP_URL", DEFAULT_CDP_URL) if use_real_browser else None
 
         def _exec_on_browser_thread():
             page = _SESSION.ensure_page(
                 headless=effective_headless,
                 use_opera_gx=use_opera_gx,
                 persistent=effective_persistent,
+                use_real_browser=use_real_browser,
+                cdp_url=cdp_url,
             )
             result: Any = None
 
@@ -568,7 +705,7 @@ def browser_ghost(
             else:
                 return json.dumps({
                     "success": False, "result": None,
-                    "error": f"Unknown action: '{action}'. Valid: open, navigate, inspect, axtree, fill_form, click, type, select, check, press_key, upload_files, extract, screenshot, execute_js, get_html, wait, close"
+                    "error": f"Unknown action: '{action}'. Valid: open, navigate, inspect, axtree, fill_form, click, type, select, check, press_key, upload_files, extract, screenshot, execute_js, get_html, wait, close, cdp_status, launch_debug_browser"
                 })
 
             return json.dumps({

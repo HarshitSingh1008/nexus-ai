@@ -1,6 +1,7 @@
 """
 NEXUS AI v4.0 — Tool 32: Screen Probe (Windows UI Automation)
 Inspects the active window and interactive controls without screenshots.
+Upgrade #4: Set-of-Mark, grounding, Live video push.
 """
 
 import json
@@ -14,6 +15,7 @@ def screen_probe(
     query: str = "",
     include_text: bool = False,
     target_provider: str = "ollama",
+    max_elements: int = 40,
 ) -> str:
     """
     See the screen: inspect active window, UI controls with click coordinates, or Windows OCR text.
@@ -24,13 +26,15 @@ def screen_probe(
                 "controls" (interactive UIA elements with cx/cy coordinates),
                 "ocr" (local Windows OCR text + optional word boxes),
                 "find_text" (locate visible text on screen and return cx/cy click coordinates),
-                or "privacy_check" (evaluate Vision Privacy Gate before cloud image egress).
+                "privacy_check" (evaluate Vision Privacy Gate before cloud image egress),
+                "set_of_mark" (build Set-of-Mark: numbered interactive elements for grounding).
         max_items: Maximum number of UI controls to return (default 60).
         image_path: Optional image path for "ocr" / "find_text" (captures desktop screen if omitted).
         with_words: Include per-word bounding boxes for "ocr" / "see".
         query: Text to search on screen for "find_text" action.
         include_text: Include readable UIA Text elements in "controls" action.
         target_provider: Destination inference engine ("ollama" local by default; enforces Vision Privacy Gate for cloud).
+        max_elements: Maximum elements for "set_of_mark" (default 40).
 
     Returns:
         JSON string with keys: success, result, error.
@@ -43,6 +47,8 @@ def screen_probe(
             list_foreground_controls,
             ocr_screen_image,
             see_screen,
+            build_set_of_mark,
+            push_som_to_live_session,
         )
 
         act = (action or "foreground").strip().lower()
@@ -75,6 +81,25 @@ def screen_probe(
             res = find_text_on_screen(query=query, image_path=image_path)
             ok = "error" not in res
             return json.dumps({"success": ok, "result": res if ok else None, "error": res.get("error")})
+        if act == "set_of_mark":
+            res = build_set_of_mark(max_elements=max_elements)
+            if "error" in res:
+                return json.dumps({"success": False, "result": None, "error": res["error"]})
+            
+            # Push annotated JPEG to active Live session if available
+            elements = res.get("elements", [])
+            push_som_to_live_session(elements)
+            
+            return json.dumps({
+                "success": True, 
+                "result": {
+                    "elements": elements,
+                    "count": res.get("count", 0),
+                    "timestamp": res.get("timestamp"),
+                    "foreground_hwnd": res.get("foreground_hwnd"),
+                }, 
+                "error": None
+            })
         return json.dumps({"success": False, "result": None, "error": f"Unknown action '{action}'"})
     except Exception as e:
         return json.dumps({"success": False, "result": None, "error": str(e)})

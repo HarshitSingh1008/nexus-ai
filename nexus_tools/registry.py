@@ -11,6 +11,7 @@ Key responsibilities:
   4. Provide tool listing for the LLM system prompt
   5. Route tool calls to the correct implementation
   6. Enforce tool-level security checks
+  7. Risk classification + UndoJournal + ApprovalStore integration (Upgrade #4)
 """
 
 import asyncio
@@ -31,6 +32,8 @@ from functools import lru_cache
 from nexus_config.settings import get_settings, APP_ROOT
 from nexus_config.audit_logger import get_audit_logger
 from nexus_brain.service_lifecycle import ServiceBase
+from nexus_brain.action_policy import ActionRiskClassifier, RiskLevel, get_undo_journal
+from nexus_brain.approval_store import get_approval_store, TIER_HIGH
 
 logger = logging.getLogger("nexus.registry")
 
@@ -53,10 +56,10 @@ CANONICAL_LLM_TOOLS: Tuple[str, ...] = (
 _VALID_TOOL_ACTIONS: Dict[str, Tuple[str, ...]] = {
     "file_manager": (
         "read", "write", "copy", "move", "delete", "list", "search",
-        "mkdir", "exists", "info", "apply_patch",
+        "mkdir", "exists", "info", "apply_patch", "undo", "undo_history",
     ),
-    "web_tools": ("search", "fetch", "http_request", "weather", "browser_ghost"),
-    "personal_ops": ("reminder", "chief_of_staff", "focus_guard", "email", "calendar", "approval"),
+    "web_tools": ("search", "fetch", "http_request", "weather", "browser_ghost", "cdp_status", "launch_debug_browser"),
+    "personal_ops": ("reminder", "chief_of_staff", "focus_guard", "email", "calendar", "approval", "undo", "undo_history"),
     "device_control": (
         "media", "brightness", "lock_pc", "app_usage", "startup_apps",
         "set_startup_app", "clean_temp_files", "find_user_files", "system_monitor",
@@ -601,9 +604,11 @@ class ToolRegistry(ServiceBase):
         
         Handles:
           1. Tool lookup
-          2. UI serialization (lock for UI operations)
-          3. Execution with timeout
-          4. Error handling and audit logging
+          2. Risk classification + approval gating
+          3. UndoJournal snapshots for reversible writes
+          4. UI serialization (lock for UI operations)
+          5. Execution with timeout
+          6. Error handling and audit logging
         
         Args:
             tool_name: Name of the tool to execute.
@@ -611,7 +616,7 @@ class ToolRegistry(ServiceBase):
             is_ui: If True, acquires the UI automation lock.
         
         Returns:
-            JSON string with "success", "result", "error" keys.
+            JSON string with "success", "result", "error" keys (and "requires_approval", "action_id", "risk" if pending approval).
         
         Raises:
             KeyError: If tool_name is not found.
@@ -659,10 +664,116 @@ class ToolRegistry(ServiceBase):
         requires_confirm = metadata and metadata.requires_confirmation
         is_ui_op = metadata and metadata.is_ui_operation
         
+        # ─── Risk Classification & Approval Gating ─────────────────────────────
+        action = tool_input.get("action", tool_input.get("operation", ""))
+        risk = ActionRiskClassifier.classify(tool_name, action)
+        
+        # Get approval mode from settings
+        approval_mode = "balanced"
+        try:
+            from nexus_config.runtime_spec import load_runtime_spec
+            spec = load_runtime_spec()
+            approval_mode = spec.agents.approval_mode
+        except Exception:
+            pass
+        
+        needs_approval = ActionRiskClassifier.requires_approval(tool_name, action, approval_mode)
+        
+        # Snapshot for reversible writes BEFORE execution
+        undo_journal = get_undo_journal()
+        if risk == RiskLevel.REVERSIBLE_WRITE:
+            if tool_name == "file_manager" and action in ("write", "copy", "move", "delete", "apply_patch"):
+                file_path = tool_input.get("path") or tool_input.get("file_path") or tool_input.get("destination")
+                if file_path:
+                    from pathlib import Path
+                    p = Path(file_path)
+                    if action == "delete":
+                        # Snapshot before delete (if exists)
+                        if p.exists():
+                            undo_journal.snapshot_file(p, tool_name, action, f"Delete {p.name}", created=False)
+                    elif action == "move":
+                        src = tool_input.get("path") or tool_input.get("source")
+                        dst = tool_input.get("destination") or tool_input.get("file_path")
+                        if src and dst:
+                            undo_journal.snapshot_file(Path(src), tool_name, action, f"Move {src} -> {dst}", 
+                                                                   metadata={"source": src, "destination": dst}, created=False)
+                    elif action == "write":
+                        # Snapshot before overwrite (if exists) or mark as created
+                        created = not p.exists()
+                        undo_journal.snapshot_file(p, tool_name, action, f"Write {p.name}", created=created)
+                    else:
+                        created = not p.exists()
+                        undo_journal.snapshot_file(p, tool_name, action, f"{action.capitalize()} {p.name}", created=created)
+            
+            elif tool_name == "knowledge_memory" and action == "clipboard_write":
+                text = tool_input.get("text", "")
+                if text:
+                    import pyperclip
+                    try:
+                        prior = pyperclip.paste()
+                        if prior:
+                            undo_journal.snapshot_clipboard(prior)
+                    except Exception:
+                        pass
+            
+            elif tool_name == "window_manager" and action in ("move", "resize", "minimize", "maximize", "restore", "close", "focus", "snap_left", "snap_right"):
+                hwnd = tool_input.get("hwnd") or tool_input.get("window_title")
+                if hwnd:
+                    # hwnd might be title, need to resolve
+                    pass  # Simplified - window snapshots would need hwnd resolution
+            
+            elif tool_name == "open_application" and action == "open":
+                # Snapshot will be handled by open_application tool itself
+                pass
+        
+        # Check if approval needed
+        if needs_approval and risk == RiskLevel.DESTRUCTIVE_OR_EXTERNAL:
+            # Queue for approval
+            approval_store = get_approval_store()
+            permission_key = f"{tool_name}:{action}"
+            tier = TIER_HIGH
+            
+            pending = approval_store.queue_action(
+                action_type=f"{tool_name}:{action}",
+                description=f"{tool_name}.{action}",
+                payload=tool_input,
+                permission_key=permission_key,
+                tier=tier,
+            )
+            
+            # Emit HUD Approval Diff Card via EventBus/WebSocket
+            try:
+                from nexus_overlay.core_integration import get_overlay_integration
+                integration = get_overlay_integration()
+                if hasattr(integration, "_ws_server") and integration._ws_server:
+                    integration._ws_server.send_approval_request({
+                        "id": pending.id,
+                        "action_type": pending.action_type,
+                        "description": pending.description,
+                        "payload": pending.payload,
+                        "permission_key": pending.permission_key,
+                        "tier": pending.tier,
+                        "created_at": pending.created_at,
+                        "expires_at": pending.expires_at,
+                    })
+            except Exception:
+                pass
+            
+            return json.dumps({
+                "success": False,
+                "result": None,
+                "error": "Awaiting user approval in HUD",
+                "requires_approval": True,
+                "action_id": pending.id,
+                "risk": risk,
+                "risk_level": risk,
+            })
+        
         audit_data = {
             "tool": tool_name,
             "input_keys": list(tool_input.keys()),
             "requires_confirmation": requires_confirm,
+            "risk": risk,
         }
         
         start = time.perf_counter()

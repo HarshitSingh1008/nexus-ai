@@ -433,7 +433,12 @@ class GeminiLiveSession:
         self._owns_output_stream = output_stream is None
         self._last_barge_ms = 0.0
 
+        # Vision watch flags (Upgrade #4: EYE frame diffing + rollover)
         self._vision_watch = False
+        self._vision_watch_enabled = False  # Persistent flag across rollover
+        self._video_session_started_at: Optional[float] = None  # monotonic time of first video frame
+        self._last_sent_thumbnail: Optional[Any] = None  # 64x36 grayscale for diffing
+        
         self._user_text = ""
         self._assistant_text = ""
         self._output_turn_started = False
@@ -723,6 +728,9 @@ class GeminiLiveSession:
 
         self._tool_tasks.clear()
         self._vision_watch = False
+        self._vision_watch_enabled = False
+        self._last_sent_thumbnail = None
+        self._video_session_started_at = None
 
         self._receive_task = None
         self._audio_task = None
@@ -1570,6 +1578,9 @@ class GeminiLiveSession:
         enabled = bool(enabled)
         self._private_mode = enabled
         self._vision_watch = False
+        self._vision_watch_enabled = False
+        self._last_sent_thumbnail = None
+        self._video_session_started_at = None
         if self._vision_task and not self._vision_task.done():
             self._vision_task.cancel()
             self._vision_task = None
@@ -1583,13 +1594,33 @@ class GeminiLiveSession:
 
     @staticmethod
     def _capture_screen_jpeg() -> bytes:
+        """Backward compatibility: capture screen as JPEG only (for existing tests)."""
+        jpeg_bytes, _ = GeminiLiveSession._capture_screen_jpeg_and_thumbnail()
+        return jpeg_bytes
+
+    @staticmethod
+    def _capture_screen_jpeg_and_thumbnail() -> Tuple[bytes, Any]:
+        """
+        Capture screen as JPEG and also return 64x36 grayscale NumPy thumbnail for diffing.
+        Returns: (jpeg_bytes, thumbnail_array)
+        """
+        import numpy as np
         from PIL import ImageGrab
 
         image = ImageGrab.grab().convert("RGB")
-        image.thumbnail((1024, 1024))
+        # Full JPEG for sending
+        image_full = image.copy()
+        image_full.thumbnail((1024, 1024))
         buffer = io.BytesIO()
-        image.save(buffer, format="JPEG", quality=72)
-        return buffer.getvalue()
+        image_full.save(buffer, format="JPEG", quality=72)
+        jpeg_bytes = buffer.getvalue()
+        
+        # Thumbnail for diffing (64x36 grayscale)
+        thumb = image.copy()
+        thumb.thumbnail((64, 36))
+        thumb_gray = thumb.convert("L")  # grayscale
+        thumb_array = np.array(thumb_gray, dtype=np.float32)  # 0-255
+        return jpeg_bytes, thumb_array
 
     async def send_screen_frame(self, *, watch: bool = False) -> bool:
         """Send one fresh JPEG, or start/stop a 1 FPS watch stream."""
@@ -1604,11 +1635,17 @@ class GeminiLiveSession:
             self._emit("on_vision_status", False)
             return False
         try:
-            jpeg = await asyncio.to_thread(self._capture_screen_jpeg)
+            jpeg, thumb = await asyncio.to_thread(self._capture_screen_jpeg_and_thumbnail)
+            
+            # Track video session start for rollover (Part 4)
+            if self._video_session_started_at is None:
+                self._video_session_started_at = time.monotonic()
+            
             await self._session.send_realtime_input(
                 video=types.Blob(data=jpeg, mime_type="image/jpeg")
             )
-            self._emit("on_vision_status", self._vision_watch)
+            self._last_sent_thumbnail = thumb
+            self._emit("on_vision_status", self._vision_watch_enabled)
             return True
         except Exception as exc:
             logger.debug("Live screen frame failed: %s", exc)
@@ -1618,11 +1655,15 @@ class GeminiLiveSession:
         enabled = (
             bool(enabled) and not self._private_mode and self._session is not None
         )
+        # Vision watch enabled flag persists across rollover reconnects
+        self._vision_watch_enabled = enabled
         self._vision_watch = enabled
         if not enabled:
             if self._vision_task and not self._vision_task.done():
                 self._vision_task.cancel()
             self._vision_task = None
+            self._last_sent_thumbnail = None
+            self._video_session_started_at = None
             self._emit("on_vision_status", False)
             return False
         await self._send_one_screen_frame()
@@ -1634,12 +1675,105 @@ class GeminiLiveSession:
         return True
 
     async def _vision_watch_loop(self) -> None:
+        """
+        EYE frame diffing + seamless rollover (Upgrade #4).
+        
+        - Compute 64x36 grayscale thumbnail of each frame
+        - Compare mean absolute diff against last sent thumbnail
+        - Skip unchanged frames (threshold >= 1.8 on 0-255 scale)
+        - 15.0s max quiet-screen heartbeat
+        - Rollover at 110.0s: wait up to 5s for active speech/turn, then reconnect
+        """
+        import numpy as np
+        
+        DIFF_THRESHOLD = 1.8  # mean absolute diff on 0-255 scale
+        QUIET_HEARTBEAT = 15.0  # seconds
+        ROLLOVER_AT = 110.0  # seconds
+        ROLLOVER_GRACE = 5.0  # seconds
+        
+        last_sent_time = time.monotonic()
+        
         try:
-            while self._vision_watch and self._session is not None and not self._private_mode:
+            while self._vision_watch_enabled and self._session is not None and not self._private_mode:
                 await asyncio.sleep(1.0)
-                await self._send_one_screen_frame()
+                
+                if self._session is None or self._private_mode:
+                    break
+                
+                # Check rollover
+                if self._video_session_started_at is not None:
+                    elapsed = time.monotonic() - self._video_session_started_at
+                    if elapsed >= ROLLOVER_AT:
+                        # Rollover: wait up to 5s for active turn to finish
+                        grace_deadline = time.monotonic() + ROLLOVER_GRACE
+                        while time.monotonic() < grace_deadline:
+                            # Check if model is currently speaking/thinking
+                            if self._state in ("speaking", "thinking"):
+                                await asyncio.sleep(0.2)
+                                continue
+                            break
+                        # Reconnect transparently
+                        logger.info("EYE rollover: reconnecting Live session at %.1fs", elapsed)
+                        self._vision_watch = False  # Stop current loop
+                        try:
+                            # Keep _vision_watch_enabled = True
+                            # Reset video session timer
+                            self._video_session_started_at = None
+                            self._last_sent_thumbnail = None
+                            # Trigger reconnect with resumption handle
+                            await self._handle_disconnect(RuntimeError("EYE rollover reconnect"))
+                            # Wait for reconnect
+                            for _ in range(50):  # 5s max
+                                if self._session is not None and self._setup_ready.is_set():
+                                    break
+                                await asyncio.sleep(0.1)
+                            if self._session is not None:
+                                # Restart vision watch
+                                self._vision_watch = True
+                                await self._send_one_screen_frame()
+                                last_sent_time = time.monotonic()
+                                continue
+                        except Exception as e:
+                            logger.error("EYE rollover reconnect failed: %s", e)
+                        break
+                
+                # Capture frame and thumbnail
+                try:
+                    jpeg, thumb = await asyncio.to_thread(self._capture_screen_jpeg_and_thumbnail)
+                except Exception as e:
+                    logger.debug("Screen capture failed in watch loop: %s", e)
+                    continue
+                
+                # Frame diffing: compare mean absolute diff
+                send_frame = True
+                if self._last_sent_thumbnail is not None:
+                    # Ensure same shape
+                    if thumb.shape == self._last_sent_thumbnail.shape:
+                        diff = np.mean(np.abs(thumb.astype(np.float32) - self._last_sent_thumbnail.astype(np.float32)))
+                        if diff < DIFF_THRESHOLD:
+                            send_frame = False
+                
+                # Quiet heartbeat: force send every 15s even if unchanged
+                if not send_frame:
+                    if time.monotonic() - last_sent_time >= QUIET_HEARTBEAT:
+                        send_frame = True
+                
+                if send_frame:
+                    try:
+                        await self._session.send_realtime_input(
+                            video=types.Blob(data=jpeg, mime_type="image/jpeg")
+                        )
+                        self._last_sent_thumbnail = thumb
+                        last_sent_time = time.monotonic()
+                    except Exception as e:
+                        logger.debug("Live vision send failed: %s", e)
+                        # Session might be dead; loop will exit
+                        break
+                        
         except asyncio.CancelledError:
             raise
+        except Exception as e:
+            logger.error("Vision watch loop error: %s", e)
 
     # ── Diagnostics (used by selftest / tests) ─────────────────────────────────
 

@@ -4,15 +4,26 @@ Inspired by potlakai/nus-desktop (companion/src/win/probe.ps1 & guide/sensitive.
 
 Inspects the active foreground window and its interactive UI controls without
 screenshots, while locally refusing password/PIN/CVV/OTP/card fields.
+
+Upgrade #4: Persistent COM STA UIA worker, Set-of-Mark, grounding lock, cursor-free automation.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+from nexus_tools.uia_worker import (
+    uia_get_foreground_window,
+    uia_list_controls,
+)
 
 _SENSITIVE_RE = re.compile(
     r"\b(password|passcode|passwd|pwd|pin|cvv|cvc|ssn|passport|otp)\b"
@@ -20,6 +31,29 @@ _SENSITIVE_RE = re.compile(
     r"|\b(?:security|verification|one time)\s*code\b",
     re.I,
 )
+
+# ─── Set-of-Mark caches (thread-safe) ────────────────────────────────────────
+
+@dataclass
+class MarkCache:
+    """Thread-safe cache for Set-of-Mark data."""
+    mark_map: Dict[int, Dict[str, Any]] = field(default_factory=dict)
+    timestamp: float = 0.0
+    foreground_hwnd: int = 0
+    uia_controls: List[Dict[str, Any]] = field(default_factory=list)
+    ocr_boxes: List[Dict[str, Any]] = field(default_factory=list)
+    _lock: threading.RLock = field(default_factory=threading.RLock)
+
+_MARK_CACHE = MarkCache()
+
+# Active GeminiLiveSession reference for video push
+_ACTIVE_LIVE_SESSION = None
+
+
+def set_active_live_session(session) -> None:
+    """Register active GeminiLiveSession for annotated frame push."""
+    global _ACTIVE_LIVE_SESSION
+    _ACTIVE_LIVE_SESSION = session
 
 
 def is_sensitive_element(element: Dict[str, Any]) -> bool:
@@ -60,27 +94,39 @@ $proc = (Get-Process -Id $pidVal -ErrorAction SilentlyContinue).ProcessName
 
 
 def get_foreground_window() -> Dict[str, Any]:
+    """Get foreground window via UIA worker (with PowerShell fallback)."""
     if sys.platform != "win32":
         return {"error": "UI Automation probe is Windows-only"}
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    res = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", _PS_FOREGROUND],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        creationflags=creationflags,
-    )
-    if res.returncode != 0 or not res.stdout.strip():
-        return {"error": res.stderr.strip() or "Failed to query foreground window"}
-    return json.loads(res.stdout.strip())
+    try:
+        return uia_get_foreground_window()
+    except Exception as e:
+        logger = logging.getLogger("nexus.screen_probe")
+        logger.warning(f"UIAWorker get_foreground_window failed, falling back to PowerShell: {e}")
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", _PS_FOREGROUND],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=creationflags,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return {"error": res.stderr.strip() or "Failed to query foreground window"}
+        return json.loads(res.stdout.strip())
 
 
 def list_foreground_controls(max_items: int = 60, include_text: bool = False) -> Dict[str, Any]:
+    """List interactive UIA controls via UIA worker (with PowerShell fallback)."""
     if sys.platform != "win32":
         return {"error": "UI Automation probe is Windows-only", "controls": []}
     max_items = max(1, min(int(max_items), 150))
-    include_text_flag = 1 if include_text else 0
-    ps = rf"""
+    try:
+        return uia_list_controls(hwnd=None, max_items=max_items, include_text=include_text)
+    except Exception as e:
+        logger = logging.getLogger("nexus.screen_probe")
+        logger.warning(f"UIAWorker list_controls failed, falling back to PowerShell: {e}")
+        include_text_flag = 1 if include_text else 0
+        ps = rf"""
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -139,32 +185,32 @@ while ($q.Count -gt 0 -and $out.Count -lt {max_items}) {{
 }}
 $out | ConvertTo-Json -Compress
 """
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    res = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", ps],
-        capture_output=True,
-        text=True,
-        timeout=8,
-        creationflags=creationflags,
-    )
-    if res.returncode != 0:
-        return {"error": res.stderr.strip() or "UIA query failed", "controls": []}
-    raw = res.stdout.strip()
-    items: List[Dict[str, Any]] = []
-    if raw:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            parsed = [parsed]
-        for el in parsed:
-            if is_sensitive_element(el):
-                redacted = {"type": el.get("type"), "name": "[REDACTED:sensitive]", "sensitive": True}
-                if "cx" in el and "cy" in el:
-                    redacted["cx"] = el["cx"]
-                    redacted["cy"] = el["cy"]
-                items.append(redacted)
-            else:
-                items.append(el)
-    return {"controls": items, "count": len(items)}
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            creationflags=creationflags,
+        )
+        if res.returncode != 0:
+            return {"error": res.stderr.strip() or "UIA query failed", "controls": []}
+        raw = res.stdout.strip()
+        items: List[Dict[str, Any]] = []
+        if raw:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                parsed = [parsed]
+            for el in parsed:
+                if is_sensitive_element(el):
+                    redacted = {"type": el.get("type"), "name": "[REDACTED:sensitive]", "sensitive": True}
+                    if "cx" in el and "cy" in el:
+                        redacted["cx"] = el["cx"]
+                        redacted["cy"] = el["cy"]
+                    items.append(redacted)
+                else:
+                    items.append(el)
+        return {"controls": items, "count": len(items)}
 
 
 _PS_OCR = r"""
@@ -539,23 +585,6 @@ def find_control_by_name(name: str, app: str = "", max_items: int = 120) -> Opti
     return exact or partial
 
 
-def win32_click_at(x: int, y: int, *, double: bool = False, right: bool = False) -> None:
-    """Move cursor to (x, y) and synthesize real mouse click(s) via Win32."""
-    if sys.platform != "win32":
-        raise RuntimeError("win32_click_at is Windows-only")
-    import ctypes
-    import time
-
-    user32 = ctypes.windll.user32
-    down, up = (0x0008, 0x0010) if right else (0x0002, 0x0004)
-    user32.SetCursorPos(int(x), int(y))
-    time.sleep(0.05)
-    for _ in range(2 if double else 1):
-        user32.mouse_event(down, 0, 0, 0, 0)
-        user32.mouse_event(up, 0, 0, 0, 0)
-        time.sleep(0.05)
-
-
 def win32_type_unicode(text: str) -> None:
     """Type Unicode text using Win32 SendInput KEYEVENTF_UNICODE (never touches clipboard)."""
     if sys.platform != "win32":
@@ -589,3 +618,416 @@ def win32_type_unicode(text: str) -> None:
             inp = INPUT(type=1, u=_U(ki=KEYBDINPUT(0, ord(ch), flags, 0, None)))
             user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
         time.sleep(0.004)
+
+
+# ─── win32_click_at with cursor restore ────────────────────────────────────
+
+def win32_click_at(x: int, y: int, *, double: bool = False, right: bool = False, restore_cursor: bool = True) -> None:
+    """
+    Move cursor to (x, y), synthesize click(s), and optionally restore original cursor position.
+    
+    Args:
+        x, y: Target coordinates
+        double: Perform double-click
+        right: Right-click instead of left
+        restore_cursor: If True, capture original cursor pos and restore after click (default True)
+    """
+    if sys.platform != "win32":
+        raise RuntimeError("win32_click_at is Windows-only")
+    import ctypes
+    import ctypes.wintypes as w
+    import time
+    
+    user32 = ctypes.windll.user32
+    
+    # Capture original cursor position if restore requested
+    orig_pos = None
+    if restore_cursor:
+        pt = w.POINT()
+        if user32.GetCursorPos(ctypes.byref(pt)):
+            orig_pos = (pt.x, pt.y)
+    
+    down, up = (0x0008, 0x0010) if right else (0x0002, 0x0004)
+    user32.SetCursorPos(int(x), int(y))
+    time.sleep(0.01)  # Minimal settle time
+    for _ in range(2 if double else 1):
+        user32.mouse_event(down, 0, 0, 0, 0)
+        user32.mouse_event(up, 0, 0, 0, 0)
+        time.sleep(0.01)
+    
+    # Restore cursor immediately
+    if restore_cursor and orig_pos:
+        user32.SetCursorPos(orig_pos[0], orig_pos[1])
+
+
+# ─── Set-of-Mark (SoM) ──────────────────────────────────────────────────────
+
+def _compute_iou(box1: Tuple[int, int, int, int], box2: Tuple[int, int, int, int]) -> float:
+    """Compute Intersection over Union for two rectangles (x, y, w, h)."""
+    x1, y1, w1, h1 = box1
+    x2, y2, w2, h2 = box2
+    
+    xi1 = max(x1, x2)
+    yi1 = max(y1, y2)
+    xi2 = min(x1 + w1, x2 + w2)
+    yi2 = min(y1 + h1, y2 + h2)
+    
+    if xi2 <= xi1 or yi2 <= yi1:
+        return 0.0
+    
+    inter = (xi2 - xi1) * (yi2 - yi1)
+    area1 = w1 * h1
+    area2 = w2 * h2
+    union = area1 + area2 - inter
+    return inter / union if union > 0 else 0.0
+
+
+def build_set_of_mark(max_elements: int = 40) -> Dict[str, Any]:
+    """
+    Build a Set-of-Mark (SoM) for the current foreground window.
+    
+    Combines UIA interactive controls (primary) with Windows OCR word boxes (supplementary).
+    Drops OCR boxes with >10% IoU overlap with existing UIA boxes.
+    Returns numbered elements [1..N] with metadata for grounding.
+    
+    Returns:
+        Dict with keys: elements (List[Dict]), count, timestamp, foreground_hwnd
+    """
+    global _MARK_CACHE
+    
+    if sys.platform != "win32":
+        return {"error": "Set-of-Mark is Windows-only", "elements": [], "count": 0}
+    
+    max_elements = max(1, min(int(max_elements), 60))
+    
+    with _MARK_CACHE._lock:
+        # Get UIA controls
+        uia_result = uia_list_controls(hwnd=None, max_items=max_elements, include_text=False)
+        uia_controls = uia_result.get("controls", [])
+        
+        # Filter to interactive controls with valid rects
+        interactive_controls = []
+        for ctrl in uia_controls:
+            if all(k in ctrl for k in ("cx", "cy", "width", "height")):
+                if ctrl.get("width", 0) > 0 and ctrl.get("height", 0) > 0:
+                    # Check if interactive type
+                    ctype = str(ctrl.get("type", "")).lower()
+                    if ctype in ("button", "menuitem", "tabitem", "hyperlink", "edit", "combobox", 
+                                "checkbox", "radiobutton", "listitem", "document", "text"):
+                        interactive_controls.append(ctrl)
+        
+        # Get foreground window info
+        fg = uia_get_foreground_window()
+        hwnd = fg.get("hwnd", 0)
+        
+        # If fewer than 5 interactive controls, supplement with OCR word boxes
+        ocr_boxes = []
+        if len(interactive_controls) < 5:
+            try:
+                ocr = ocr_screen_image(with_words=True)
+                if "error" not in ocr:
+                    words = ocr.get("words", [])
+                    # Convert words to box format
+                    for w in words[:max_elements * 2]:  # Get extra for filtering
+                        if all(k in w for k in ("x", "y", "w", "h")):
+                            ocr_boxes.append({
+                                "x": w["x"], "y": w["y"], "w": w["w"], "h": w["h"],
+                                "cx": w["x"] + w["w"] // 2,
+                                "cy": w["y"] + w["h"] // 2,
+                                "text": w.get("text", ""),
+                                "source": "ocr"
+                            })
+            except Exception:
+                pass
+        
+        # Filter OCR boxes: drop if >10% overlap with any UIA box
+        uia_boxes = [(c["x"], c["y"], c["width"], c["height"]) for c in interactive_controls 
+                     if all(k in c for k in ("x", "y", "width", "height"))]
+        
+        filtered_ocr = []
+        for ocr_box in ocr_boxes:
+            box = (ocr_box["x"], ocr_box["y"], ocr_box["w"], ocr_box["h"])
+            max_iou = max((_compute_iou(box, uia_box) for uia_box in uia_boxes), default=0.0)
+            if max_iou <= 0.10:  # Keep only if <=10% overlap
+                filtered_ocr.append(ocr_box)
+        
+        # Build combined element list with IDs [1..N]
+        elements = []
+        mark_id = 1
+        
+        # Add UIA controls first
+        for ctrl in interactive_controls[:max_elements]:
+            elem = {
+                "id": mark_id,
+                "name": ctrl.get("name", ""),
+                "control_type": ctrl.get("type", ""),
+                "automation_id": ctrl.get("automationId", ""),
+                "cx": ctrl.get("cx"),
+                "cy": ctrl.get("cy"),
+                "rect": {
+                    "x": ctrl.get("x"),
+                    "y": ctrl.get("y"),
+                    "width": ctrl.get("width"),
+                    "height": ctrl.get("height"),
+                },
+                "source": "uia",
+            }
+            elements.append(elem)
+            mark_id += 1
+        
+        # Add OCR boxes
+        for ocr_box in filtered_ocr:
+            if mark_id > max_elements:
+                break
+            elem = {
+                "id": mark_id,
+                "name": ocr_box.get("text", "")[:80],
+                "control_type": "text",
+                "automation_id": "",
+                "cx": ocr_box.get("cx"),
+                "cy": ocr_box.get("cy"),
+                "rect": {
+                    "x": ocr_box.get("x"),
+                    "y": ocr_box.get("y"),
+                    "width": ocr_box.get("w"),
+                    "height": ocr_box.get("h"),
+                },
+                "source": "ocr",
+            }
+            elements.append(elem)
+            mark_id += 1
+        
+        # Update cache
+        _MARK_CACHE.mark_map = {e["id"]: e for e in elements}
+        _MARK_CACHE.timestamp = time.time()
+        _MARK_CACHE.foreground_hwnd = hwnd
+        _MARK_CACHE.uia_controls = interactive_controls
+        _MARK_CACHE.ocr_boxes = filtered_ocr
+        
+        return {
+            "elements": elements,
+            "count": len(elements),
+            "timestamp": _MARK_CACHE.timestamp,
+            "foreground_hwnd": hwnd,
+        }
+
+
+def get_mark_cache() -> Dict[str, Any]:
+    """Get the latest Set-of-Mark cache (thread-safe)."""
+    with _MARK_CACHE._lock:
+        return {
+            "mark_map": dict(_MARK_CACHE.mark_map),
+            "timestamp": _MARK_CACHE.timestamp,
+            "foreground_hwnd": _MARK_CACHE.foreground_hwnd,
+            "uia_controls": list(_MARK_CACHE.uia_controls),
+            "ocr_boxes": list(_MARK_CACHE.ocr_boxes),
+        }
+
+
+def find_mark_by_id(mark_id: int) -> Optional[Dict[str, Any]]:
+    """Find a Set-of-Mark element by ID."""
+    with _MARK_CACHE._lock:
+        return _MARK_CACHE.mark_map.get(mark_id)
+
+
+def is_mark_fresh(max_age_seconds: float = 30.0) -> bool:
+    """Check if the cached mark map is fresh (foreground window unchanged, within max_age)."""
+    with _MARK_CACHE._lock:
+        if not _MARK_CACHE.mark_map:
+            return False
+        if time.time() - _MARK_CACHE.timestamp > max_age_seconds:
+            return False
+        # Verify foreground window hasn't changed
+        fg = uia_get_foreground_window()
+        if fg.get("hwnd") != _MARK_CACHE.foreground_hwnd:
+            return False
+        return True
+
+
+# ─── Annotated JPEG for Live video push ─────────────────────────────────────
+
+def draw_set_of_mark_badges(elements: List[Dict[str, Any]], max_width: int = 1280) -> Optional[bytes]:
+    """
+    Draw high-contrast numbered badges on a screenshot for Set-of-Mark visualization.
+    
+    Returns JPEG bytes (max 1280px width) or None on failure.
+    """
+    try:
+        from PIL import ImageGrab, ImageDraw, ImageFont, Image
+        
+        # Capture screen
+        img = ImageGrab.grab()
+        
+        # Resize if needed
+        if img.width > max_width:
+            ratio = max_width / img.width
+            new_height = int(img.height * ratio)
+            img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
+            scale_x = ratio
+            scale_y = ratio
+        else:
+            scale_x = scale_y = 1.0
+        
+        draw = ImageDraw.Draw(img)
+        
+        # Try to load a font, fall back to default
+        try:
+            font = ImageFont.truetype("arial.ttf", 16)
+        except Exception:
+            font = ImageFont.load_default()
+        
+        # Draw badges for each element
+        for elem in elements:
+            cx = elem.get("cx")
+            cy = elem.get("cy")
+            if cx is None or cy is None:
+                continue
+            
+            # Scale coordinates
+            sx = int(cx * scale_x)
+            sy = int(cy * scale_y)
+            
+            # Badge properties
+            mark_id = elem.get("id", 0)
+            badge_text = str(mark_id)
+            
+            # High-contrast: white text on dark background with outline
+            text_bbox = draw.textbbox((0, 0), badge_text, font=font)
+            text_w = text_bbox[2] - text_bbox[0]
+            text_h = text_bbox[3] - text_bbox[1]
+            
+            # Badge background (dark circle)
+            radius = max(text_w, text_h) // 2 + 6
+            cx_badge = sx
+            cy_badge = sy - 30  # Above the element
+            
+            # Draw dark circle with white outline
+            draw.ellipse(
+                [cx_badge - radius, cy_badge - radius, cx_badge + radius, cy_badge + radius],
+                fill=(0, 0, 0, 200),
+                outline=(255, 255, 255),
+                width=2
+            )
+            
+            # Draw number
+            text_x = cx_badge - text_w // 2
+            text_y = cy_badge - text_h // 2
+            draw.text((text_x, text_y), badge_text, fill=(255, 255, 255), font=font)
+        
+        # Convert to JPEG bytes
+        import io
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=72)
+        return buf.getvalue()
+        
+    except Exception as e:
+        logger = logging.getLogger("nexus.screen_probe")
+        logger.error(f"Failed to draw Set-of-Mark badges: {e}")
+        return None
+
+
+def push_som_to_live_session(elements: List[Dict[str, Any]]) -> bool:
+    """
+    Push annotated Set-of-Mark JPEG to active GeminiLiveSession if available.
+    
+    Called by screen_probe action "set_of_mark" when live session is active and not in private mode.
+    """
+    global _ACTIVE_LIVE_SESSION
+    
+    if _ACTIVE_LIVE_SESSION is None:
+        return False
+    
+    # Check if session is active and vision enabled
+    try:
+        if not _ACTIVE_LIVE_SESSION._vision_watch_enabled:
+            return False
+        if getattr(_ACTIVE_LIVE_SESSION, "_private_mode", False):
+            return False
+        if not _ACTIVE_LIVE_SESSION._session:
+            return False
+    except Exception:
+        return False
+    
+    # Draw badges
+    jpeg_data = draw_set_of_mark_badges(elements)
+    if not jpeg_data:
+        return False
+    
+    # Send via Live API
+    try:
+        from google.genai import types
+        _ACTIVE_LIVE_SESSION._session.send_realtime_input(
+            video=types.Blob(data=jpeg_data, mime_type="image/jpeg")
+        )
+        return True
+    except Exception as e:
+        logger = logging.getLogger("nexus.screen_probe")
+        logger.error(f"Failed to push SoM to Live session: {e}")
+        return False
+
+
+# ─── Grounding helpers ──────────────────────────────────────────────────────
+
+def find_grounded_target(x: int, y: int, max_distance: int = 32, max_age_seconds: float = 30.0) -> Optional[Dict[str, Any]]:
+    """
+    Find a grounded target near (x, y) from recent UIA/OCR caches.
+    
+    Searches:
+    1. Current Set-of-Mark cache (if fresh)
+    2. UIA controls cache
+    3. OCR word boxes cache
+    
+    Returns the matched element dict or None if no grounded target within max_distance.
+    """
+    if not is_mark_fresh(max_age_seconds):
+        return None
+    
+    cache = get_mark_cache()
+    
+    # Check mark map
+    for elem in cache["mark_map"].values():
+        cx = elem.get("cx")
+        cy = elem.get("cy")
+        if cx is not None and cy is not None:
+            dx = cx - x
+            dy = cy - y
+            if dx * dx + dy * dy <= max_distance * max_distance:
+                return elem
+    
+    # Check UIA controls
+    for ctrl in cache["uia_controls"]:
+        cx = ctrl.get("cx")
+        cy = ctrl.get("cy")
+        if cx is not None and cy is not None:
+            dx = cx - x
+            dy = cy - y
+            if dx * dx + dy * dy <= max_distance * max_distance:
+                return {
+                    "id": 0,
+                    "name": ctrl.get("name", ""),
+                    "control_type": ctrl.get("type", ""),
+                    "automation_id": ctrl.get("automationId", ""),
+                    "cx": cx,
+                    "cy": cy,
+                    "source": "uia_cached",
+                }
+    
+    # Check OCR boxes
+    for ocr in cache["ocr_boxes"]:
+        cx = ocr.get("cx")
+        cy = ocr.get("cy")
+        if cx is not None and cy is not None:
+            dx = cx - x
+            dy = cy - y
+            if dx * dx + dy * dy <= max_distance * max_distance:
+                return {
+                    "id": 0,
+                    "name": ocr.get("text", "")[:80],
+                    "control_type": "text",
+                    "automation_id": "",
+                    "cx": cx,
+                    "cy": cy,
+                    "source": "ocr_cached",
+                }
+    
+    return None

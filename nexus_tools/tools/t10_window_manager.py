@@ -43,6 +43,8 @@ def window_manager(
           - success (bool): Whether the operation succeeded.
           - result (any): Action-specific result (list of windows for "list").
           - error (str or null): Error message if failed.
+          - verified (bool): Post-action verification (mutating ops).
+          - post_state (dict): Verified state after action (mutating ops).
     
     Examples:
         >>> window_manager("list")
@@ -63,7 +65,8 @@ def window_manager(
         logger.error(f"window_manager error: {e}", exc_info=True)
         return json.dumps({
             "success": False, "result": None,
-            "error": f"{type(e).__name__}: {e}"
+            "error": f"{type(e).__name__}: {e}",
+            "verified": False, "post_state": {}
         })
 
 
@@ -115,6 +118,46 @@ def _find_window(window_title: str):
         return None
 
 
+def _verify_window_state(window_title: str, expected_action: str) -> Dict[str, Any]:
+    """Verify window state after action by re-querying."""
+    try:
+        import pygetwindow as gw
+        time.sleep(0.1)  # Wait ~100ms for state to settle
+        
+        windows = gw.getWindowsWithTitle(window_title)
+        if not windows:
+            # Try case-insensitive search
+            for w in gw.getWindowsWithTitle(""):
+                try:
+                    if window_title.lower() in w.title.lower():
+                        windows = [w]
+                        break
+                except Exception:
+                    continue
+        
+        if windows:
+            w = windows[0]
+            return {
+                "verified": True,
+                "post_state": {
+                    "title": w.title,
+                    "x": w.left,
+                    "y": w.top,
+                    "width": w.width,
+                    "height": w.height,
+                    "is_minimized": w.isMinimized,
+                    "is_maximized": w.isMaximized,
+                    "is_active": w.isActive,
+                }
+            }
+        else:
+            if expected_action == "close":
+                return {"verified": True, "post_state": {"closed": True}}
+            return {"verified": False, "post_state": {}, "error": "Window not found after action"}
+    except Exception as e:
+        return {"verified": False, "post_state": {}, "error": str(e)}
+
+
 def _windows_window_manager(action, window_title, x, y, width, height):
     """Window management on Windows."""
     try:
@@ -129,6 +172,8 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                 "success": True,
                 "result": windows[:100],
                 "error": None,
+                "verified": True,
+                "post_state": {"count": len(windows)},
                 "metadata": {"count": len(windows), "platform": "Windows"}
             })
         
@@ -138,14 +183,14 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                 vk_dir = 0x25 if action == "snap_left" else 0x27
                 fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
                 if not fg_hwnd:
-                    return json.dumps({"success": False, "verified": False, "result": None, "error": "No active foreground window to snap"})
+                    return json.dumps({"success": False, "verified": False, "result": None, "error": "No active foreground window to snap", "post_state": {}})
                 ctypes.windll.user32.keybd_event(0x5B, 0, 0, 0)
                 ctypes.windll.user32.keybd_event(vk_dir, 0, 0, 0)
                 ctypes.windll.user32.keybd_event(vk_dir, 0, 2, 0)
                 ctypes.windll.user32.keybd_event(0x5B, 0, 2, 0)
-                return json.dumps({"success": True, "verified": True, "result": f"Snapped active window ({action})", "error": None})
+                return json.dumps({"success": True, "verified": True, "result": f"Snapped active window ({action})", "error": None, "post_state": {"action": action}})
             if not window_title:
-                return json.dumps({"success": False, "result": None, "error": "window_title required for this action"})
+                return json.dumps({"success": False, "result": None, "error": "window_title required for this action", "verified": False, "post_state": {}})
             
             win = _find_window(window_title)
             hwnd_direct = None
@@ -156,10 +201,10 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                 except Exception:
                     hwnd_direct = None
             if not win and not hwnd_direct:
-                return json.dumps({"success": False, "result": None, "error": f"No window found matching: '{window_title}'"})
+                return json.dumps({"success": False, "result": None, "error": f"No window found matching: '{window_title}'", "verified": False, "post_state": {}})
             
             if action == "exists":
-                return json.dumps({"success": True, "result": True, "error": None})
+                return json.dumps({"success": True, "result": True, "error": None, "verified": True, "post_state": {"exists": True}})
             
             elif action == "focus":
                 hwnd = getattr(win, "_hWnd", None) or hwnd_direct
@@ -173,8 +218,15 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                 if not focused and win is not None:
                     win.activate()
                 title = getattr(win, "title", None) or window_title
-                return json.dumps({"success": True, "result": f"Focused: {title}", "error": None})
-
+                verified_state = _verify_window_state(title, "focus")
+                return json.dumps({
+                    "success": True, 
+                    "result": f"Focused: {title}", 
+                    "error": None,
+                    "verified": verified_state["verified"],
+                    "post_state": verified_state["post_state"],
+                })
+            
             elif action in ("snap_left", "snap_right"):
                 hwnd = getattr(win, "_hWnd", None) or hwnd_direct
                 if hwnd:
@@ -190,46 +242,104 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                 user32.keybd_event(vk_dir, 0, 0, 0)
                 user32.keybd_event(vk_dir, 0, 2, 0)
                 user32.keybd_event(0x5B, 0, 2, 0)
-                return json.dumps({"success": True, "verified": True, "result": f"Snapped {getattr(win, 'title', window_title)} ({action})", "error": None})
+                title = getattr(win, "title", None) or window_title
+                verified_state = _verify_window_state(title, action)
+                return json.dumps({
+                    "success": True, 
+                    "verified": verified_state["verified"], 
+                    "result": f"Snapped {title} ({action})", 
+                    "error": None,
+                    "post_state": verified_state["post_state"],
+                })
             
             elif action == "move":
                 if x is None or y is None:
-                    return json.dumps({"success": False, "result": None, "error": "x and y required for move action"})
+                    return json.dumps({"success": False, "result": None, "error": "x and y required for move action", "verified": False, "post_state": {}})
                 win.moveTo(x, y)
-                return json.dumps({"success": True, "result": f"Moved to ({x}, {y})", "error": None})
+                title = getattr(win, "title", None) or window_title
+                verified_state = _verify_window_state(title, "move")
+                return json.dumps({
+                    "success": True, 
+                    "result": f"Moved to ({x}, {y})", 
+                    "error": None,
+                    "verified": verified_state["verified"],
+                    "post_state": verified_state["post_state"],
+                })
             
             elif action == "resize":
                 if width is None or height is None:
-                    return json.dumps({"success": False, "result": None, "error": "width and height required for resize action"})
+                    return json.dumps({"success": False, "result": None, "error": "width and height required for resize action", "verified": False, "post_state": {}})
                 win.resizeTo(width, height)
-                return json.dumps({"success": True, "result": f"Resized to {width}x{height}", "error": None})
+                title = getattr(win, "title", None) or window_title
+                verified_state = _verify_window_state(title, "resize")
+                return json.dumps({
+                    "success": True, 
+                    "result": f"Resized to {width}x{height}", 
+                    "error": None,
+                    "verified": verified_state["verified"],
+                    "post_state": verified_state["post_state"],
+                })
             
             elif action == "minimize":
                 win.minimize()
-                return json.dumps({"success": True, "verified": True, "result": "Window minimized", "error": None})
+                title = getattr(win, "title", None) or window_title
+                verified_state = _verify_window_state(title, "minimize")
+                return json.dumps({
+                    "success": True, 
+                    "verified": verified_state["verified"], 
+                    "result": "Window minimized", 
+                    "error": None,
+                    "post_state": verified_state["post_state"],
+                })
             
             elif action == "restore":
                 win.restore()
-                return json.dumps({"success": True, "result": "Window restored", "error": None})
+                title = getattr(win, "title", None) or window_title
+                verified_state = _verify_window_state(title, "restore")
+                return json.dumps({
+                    "success": True, 
+                    "result": "Window restored", 
+                    "error": None,
+                    "verified": verified_state["verified"],
+                    "post_state": verified_state["post_state"],
+                })
             
             elif action == "maximize":
                 win.maximize()
-                return json.dumps({"success": True, "verified": True, "result": "Window maximized", "error": None})
+                title = getattr(win, "title", None) or window_title
+                verified_state = _verify_window_state(title, "maximize")
+                return json.dumps({
+                    "success": True, 
+                    "verified": verified_state["verified"], 
+                    "result": "Window maximized", 
+                    "error": None,
+                    "post_state": verified_state["post_state"],
+                })
             
             elif action == "close":
                 win.close()
-                return json.dumps({"success": True, "result": "Window closed", "error": None})
+                # Verify closure
+                verified_state = _verify_window_state(window_title, "close")
+                return json.dumps({
+                    "success": True, 
+                    "result": "Window closed", 
+                    "error": None,
+                    "verified": verified_state["verified"],
+                    "post_state": verified_state["post_state"],
+                })
         
         else:
             return json.dumps({
                 "success": False, "result": None,
-                "error": f"Unknown action: '{action}'"
+                "error": f"Unknown action: '{action}'",
+                "verified": False, "post_state": {}
             })
     
     except ImportError:
         return json.dumps({
             "success": False, "result": None,
-            "error": "pygetwindow not installed. Install with: pip install pygetwindow pyrect"
+            "error": "pygetwindow not installed. Install with: pip install pygetwindow pyrect",
+            "verified": False, "post_state": {}
         })
 
 

@@ -1479,6 +1479,30 @@ class OverlayIntegration:
             except Exception:
                 pass
 
+            # Emit Approval Diff Card for DESTRUCTIVE_OR_EXTERNAL actions requiring approval
+            try:
+                preview = str(getattr(event, "result_preview", "") or "")
+                if preview and preview.strip().startswith("{"):
+                    parsed = json.loads(preview)
+                    if isinstance(parsed, dict):
+                        requires_approval = parsed.get("requires_approval")
+                        action_id = parsed.get("action_id")
+                        risk = parsed.get("risk")
+                        if requires_approval and action_id and risk == "DESTRUCTIVE_OR_EXTERNAL":
+                            # Emit approval diff card with full payload for HUD
+                            self._ws_server._enqueue(
+                                json.dumps({
+                                    "type": "approval_diff_card",
+                                    "action_id": action_id,
+                                    "risk": risk,
+                                    "description": f"Pending approval: {tool_name}",
+                                    "payload": getattr(event, "tool_args", {}),
+                                    "timestamp": time.time(),
+                                })
+                            )
+            except Exception:
+                pass
+
             try:
                 preview = str(getattr(event, "result_preview", "") or "")
                 if tool_name in ("screen_probe", "desktop_automation") and preview:
@@ -1494,6 +1518,32 @@ class OverlayIntegration:
                             )
             except Exception:
                 pass
+
+    def on_user_turn_start(self) -> None:
+        """
+        Called when an explicit user voice/text turn begins.
+        Resets AutomationGuard abort event so double-Escape can be used again.
+        """
+        try:
+            from nexus_tools.automation_guard import get_automation_guard
+            get_automation_guard().reset_abort()
+            logger.debug("AutomationGuard abort reset at user turn start")
+        except Exception:
+            pass
+
+    def on_guard_alert(self, message: str, level: str = "warning") -> None:
+        """Emit AutomationGuard status alert to HUD."""
+        if hasattr(self._ws_server, "send_status_alert"):
+            self._ws_server.send_status_alert(message, level)
+        else:
+            self._ws_server._enqueue(
+                json.dumps({
+                    "type": "status_alert",
+                    "message": message,
+                    "level": level,
+                    "timestamp": time.time(),
+                })
+            )
 
     def _sanitize_for_chat(self, text: str) -> str:
         return sanitize_for_chat(text)

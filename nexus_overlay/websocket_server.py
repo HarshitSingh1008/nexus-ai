@@ -345,6 +345,19 @@ class OverlayWebSocketServer:
             payload["duration_ms"] = round(float(duration_ms), 1)
         self._enqueue(json.dumps(payload))
 
+    def send_status_alert(self, message: str, level: str = "warning") -> None:
+        """Push a status alert to the HUD (non-blocking)."""
+        self._enqueue(
+            json.dumps(
+                {
+                    "type": "status_alert",
+                    "message": str(message),
+                    "level": str(level),  # "info", "warning", "error", "success"
+                    "timestamp": time.time(),
+                }
+            )
+        )
+
     def send_audio(self, source: str, level: float, bins: list) -> None:
         """
         Push an audio frame to the overlay (non-blocking, rate-limited to 30 FPS).

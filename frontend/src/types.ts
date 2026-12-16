@@ -131,6 +131,10 @@ export interface WsMessageCoreToUi {
     | 'ui_pointer'
     | 'set_stealth'
     | 'stealth_status'
+    | 'status_alert'
+    | 'approval_diff_card'
+    | 'vision_status'
+    | 'live_status'
   [key: string]: any
 }
 

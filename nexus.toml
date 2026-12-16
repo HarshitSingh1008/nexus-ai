@@ -25,6 +25,7 @@ max_dag_nodes = 20
 max_debug_retries = 3
 ui_serialization_lock = true
 approval_mode = "balanced"
+desktop_control_mode = "background"
 
 [tools_and_memory.tools]
 retrieval_top_k = 6

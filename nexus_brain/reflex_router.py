@@ -260,6 +260,10 @@ class ReflexRouter:
         # Normalize polite filler for clean single-intent commands (without stripping meaningful nouns)
         stripped = _COURTESY_SUFFIX_RE.sub("", _COURTESY_PREFIX_RE.sub("", low)).strip(" ?!.,")
 
+        # 0. Deterministic undo reflex (0.1s instant)
+        if re.fullmatch(r"(?:please\s+)?(?:undo\s+(?:that|last\s+(?:action|change)?|it)|revert\s+(?:last\s+(?:action|change)?|it)|ctrl\s*z|control\s*z)", stripped):
+            return ReflexDecision("undo", "personal_ops", {"action": "undo"}, 0.99, c)
+
         # 0. Local time / date (0.1ms instant desktop clock; avoid timezones/scheduled events)
         if not re.search(r"\b(?:in|at|for|for the|meeting|event|due|timezone|alarm|timer|flight)\b", stripped):
             if re.fullmatch(r"(?:what(?:'s| is)?\s+(?:the\s+|current\s+)?)?(?:time\s+and\s+date|date\s+and\s+time)(?:\s+(?:is\s+it|now|today))?", stripped):

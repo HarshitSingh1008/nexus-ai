@@ -588,6 +588,7 @@ def open_application(name: str) -> str:
             "launch_method": launch_method,
             "pid": launched_pid,
             "duration_ms": round(duration_ms, 1),
+            "post_state": {"verified": False, "pid": launched_pid, "launch_method": launch_method},
         })
     
     return json.dumps({
@@ -599,6 +600,11 @@ def open_application(name: str) -> str:
         "launch_method": launch_method,
         "pid": launched_pid,
         "duration_ms": round(duration_ms, 1),
+        "post_state": {
+            "pid": launched_pid,
+            "window_title": verification_detail,
+            "launch_method": launch_method,
+        },
     })
 
 
