@@ -925,6 +925,7 @@ def _transcribe_groq_bytes(audio_data: bytes, *, audio_format: str = "wav", is_p
             file=buf,
             model="whisper-large-v3-turbo",
             language="en",
+            prompt="Nexus, Chrome, YouTube, VS Code, PowerShell",
             response_format="text",
             temperature=0.0,
         )

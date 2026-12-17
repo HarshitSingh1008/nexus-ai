@@ -407,25 +407,63 @@ def open_application(name: str) -> str:
     start_time = time.perf_counter()
     raw_name = (name or "").strip()
     # Direct URL open in user's real default browser (zero Playwright, preserves logins)
-    if raw_name.lower().startswith("__url__"):
-        url = raw_name[len("__url__"):].strip()
-        if not url:
-            return json.dumps({"success": False, "result": None, "error": "Empty URL.", "verified": False, "verification_detail": "", "launch_method": "none", "pid": None, "duration_ms": 0.0})
-        try:
-            import webbrowser
-            opened = webbrowser.open(url, new=2)
-            duration_ms = (time.perf_counter() - start_time) * 1000
-            if opened:
-                return json.dumps({"success": True, "result": f"Opened {url} in default browser", "error": None, "verified": True, "verification_detail": "webbrowser.open returned True", "launch_method": "webbrowser", "pid": None, "duration_ms": round(duration_ms, 1)})
-            # fallback to os.startfile
-            if sys.platform.startswith("win"):
-                os.startfile(url)
+    from urllib.parse import urlparse
+
+    is_prefixed_url = raw_name.lower().startswith("__url__")
+    candidate_url = raw_name[len("__url__"):].strip() if is_prefixed_url else raw_name
+    parsed_url = urlparse(candidate_url) if (is_prefixed_url or (":" in candidate_url and not (len(candidate_url) >= 2 and candidate_url[1] == ":"))) else None
+    if parsed_url is not None and parsed_url.scheme:
+        scheme_low = parsed_url.scheme.lower()
+        if scheme_low in ("http", "https") and bool(parsed_url.netloc):
+            url = candidate_url
+            try:
+                import webbrowser
+                opened = webbrowser.open(url, new=2)
                 duration_ms = (time.perf_counter() - start_time) * 1000
-                return json.dumps({"success": True, "result": f"Opened {url} in default browser", "error": None, "verified": True, "verification_detail": "os.startfile invoked", "launch_method": "startfile:url", "pid": None, "duration_ms": round(duration_ms, 1)})
-            return json.dumps({"success": False, "result": None, "error": "webbrowser.open returned False", "verified": False, "verification_detail": "", "launch_method": "webbrowser", "pid": None, "duration_ms": round(duration_ms, 1)})
-        except Exception as e:
+                if opened:
+                    return json.dumps({
+                        "success": True,
+                        "result": f"Opened {url} in default browser",
+                        "error": None,
+                        "verified": True,
+                        "verification_detail": "webbrowser.open returned True",
+                        "launch_method": "webbrowser",
+                        "launch_mode": "url_fast_return",
+                        "window_focus_verified": False,
+                        "pid": None,
+                        "duration_ms": round(duration_ms, 1),
+                    })
+                if sys.platform.startswith("win"):
+                    os.startfile(url)
+                    duration_ms = (time.perf_counter() - start_time) * 1000
+                    return json.dumps({
+                        "success": True,
+                        "result": f"Opened {url} in default browser",
+                        "error": None,
+                        "verified": True,
+                        "verification_detail": "os.startfile invoked",
+                        "launch_method": "startfile:url",
+                        "launch_mode": "url_fast_return",
+                        "window_focus_verified": False,
+                        "pid": None,
+                        "duration_ms": round(duration_ms, 1),
+                    })
+                return json.dumps({"success": False, "result": None, "error": "webbrowser.open returned False", "verified": False, "verification_detail": "", "launch_method": "webbrowser", "pid": None, "duration_ms": round(duration_ms, 1)})
+            except Exception as e:
+                duration_ms = (time.perf_counter() - start_time) * 1000
+                return json.dumps({"success": False, "result": None, "error": f"{type(e).__name__}: {e}", "verified": False, "verification_detail": "", "launch_method": "webbrowser", "pid": None, "duration_ms": round(duration_ms, 1)})
+        if is_prefixed_url or scheme_low in ("file", "javascript", "data", "ms-msdt", "search-ms", "vbscript"):
             duration_ms = (time.perf_counter() - start_time) * 1000
-            return json.dumps({"success": False, "result": None, "error": f"{type(e).__name__}: {e}", "verified": False, "verification_detail": "", "launch_method": "webbrowser", "pid": None, "duration_ms": round(duration_ms, 1)})
+            return json.dumps({
+                "success": False,
+                "result": None,
+                "error": f"Rejected unsafe or unsupported URL scheme: '{scheme_low}'",
+                "verified": False,
+                "verification_detail": "URL scheme rejected by security policy",
+                "launch_method": "none",
+                "pid": None,
+                "duration_ms": round(duration_ms, 1),
+            })
 
     name_lower = raw_name.lower()
     if not name_lower:

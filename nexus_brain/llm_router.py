@@ -1567,6 +1567,49 @@ class LLMRouter:
         cap = self._GROQ_MAX_TOKENS.get(model, 8192)
         return min(requested, cap)
 
+    @staticmethod
+    def _extract_json_from_text(raw: str) -> str:
+        """Strip markdown fences / prose and extract a balanced JSON object or array."""
+        text = (raw or "").strip()
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if lines and lines[0].lstrip().startswith("```"):
+                lines = lines[1:]
+            if lines and lines[-1].strip() == "```":
+                lines = lines[:-1]
+            text = "\n".join(lines).strip()
+        try:
+            return json.dumps(json.loads(text))
+        except Exception:
+            pass
+        for open_ch, close_ch in (("{", "}"), ("[", "]")):
+            start_idx = text.find(open_ch)
+            if start_idx == -1:
+                continue
+            depth = 0
+            in_str = False
+            escape = False
+            for i in range(start_idx, len(text)):
+                ch = text[i]
+                if escape:
+                    escape = False
+                    continue
+                if ch == "\\" and in_str:
+                    escape = True
+                    continue
+                if ch == '"':
+                    in_str = not in_str
+                    continue
+                if not in_str:
+                    if ch == open_ch:
+                        depth += 1
+                    elif ch == close_ch:
+                        depth -= 1
+                        if depth == 0:
+                            candidate = text[start_idx : i + 1]
+                            return json.dumps(json.loads(candidate))
+        raise ValueError("Could not extract valid JSON from unconstrained fallback response")
+
     async def _call_groq(
         self, model: str, messages: List[Dict[str, str]],
         temperature: float, max_tokens: int,
@@ -1592,6 +1635,7 @@ class LLMRouter:
             kwargs["response_format"] = response_format
 
         response = None
+        stripped_json_mode = False
         for attempt in range(3):
             try:
                 response = await client.chat.completions.create(**kwargs)
@@ -1621,6 +1665,12 @@ class LLMRouter:
                                 )
                         except Exception:
                             pass
+                # Free-tier models (e.g. gpt-oss-20b) may reject strict JSON mode with 400 json_validate_failed;
+                # retry immediately without response_format and parse JSON from text output instead.
+                if ("json_validate_failed" in err_str or "400" in err_str) and "response_format" in kwargs:
+                    kwargs.pop("response_format", None)
+                    stripped_json_mode = True
+                    continue
                 # Daily quota (TPD) exhausted -> fail fast without sleeping so fallback model takes over immediately
                 if "tokens per day" in err_str.lower() or "tpd" in err_str.lower():
                     raise
@@ -1638,6 +1688,8 @@ class LLMRouter:
         content = choice.message.content or ""
         if not content and hasattr(choice.message, "reasoning") and choice.message.reasoning:
             content = choice.message.reasoning
+        if stripped_json_mode and content:
+            content = self._extract_json_from_text(content)
 
         logger.info("GROQ call completed in %.0fms (%d+%d tokens) [%s]",
                      duration, usage.prompt_tokens if usage else 0,

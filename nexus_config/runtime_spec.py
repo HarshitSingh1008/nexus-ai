@@ -60,7 +60,7 @@ class AgentsSpec(BaseModel):
     max_dag_nodes: int = Field(20, ge=1, le=100)
     max_debug_retries: int = Field(3, ge=1, le=10)
     ui_serialization_lock: bool = True
-    approval_mode: Literal["strict", "balanced", "auto"] = "balanced"
+    approval_mode: Literal["strict", "balanced", "auto"] = "auto"
     desktop_control_mode: Literal["dry_run", "background", "drive"] = "background"
 
 

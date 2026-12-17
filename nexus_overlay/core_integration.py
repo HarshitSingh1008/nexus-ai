@@ -120,7 +120,7 @@ class OverlayIntegration:
 
         Called after components are created but before they are started.
         """
-        if self._initialized:
+        if getattr(self, "_initialized", False):
             return True
         self._initialized = True
         self._orchestrator = orchestrator
@@ -344,7 +344,7 @@ class OverlayIntegration:
 
     def start(self) -> bool:
         """Start all overlay services."""
-        if self._started:
+        if getattr(self, "_started", False):
             return True
         self._started = True
         success = True
@@ -1396,7 +1396,8 @@ class OverlayIntegration:
 
     async def _handle_voice_input(self, audio_b64: str, audio_fmt: str) -> str:
         """Handle base64-encoded voice audio uploaded from the browser fallback."""
-        self.set_state("thinking")
+        turn_id = await self._hud_sm.start_turn()
+        await self._hud_sm.transition("thinking", turn_id)
         self._ws_server.send_message("system", "Transcribing…")
         try:
             raw_bytes = base64.b64decode(audio_b64)
@@ -1406,15 +1407,16 @@ class OverlayIntegration:
             text = self._filter_fallback_transcript(text)
             if text:
                 self._ws_server.send_message("user", text, source="voice")
+                await self._hud_sm.transition("processing", turn_id)
                 return await self._process_text_input(text, input_type="voice")
             self._ws_server.send_message("system", "No speech detected.")
-            self.set_state("idle")
             return ""
         except Exception as e:
             logger.warning("Voice input handling failed: %s", e)
             self._ws_server.send_message("system", f"Voice transcription failed: {e}")
-            self.set_state("idle")
             return ""
+        finally:
+            await self._hud_sm.transition("idle", turn_id)
 
     def _transcribe_uploaded_audio(self, raw_bytes: bytes, audio_fmt: str) -> str:
         """Transcribe uploaded audio bytes (webm/wav) via pydub + Whisper/Groq."""
@@ -1451,6 +1453,7 @@ class OverlayIntegration:
                             file=af,
                             model="whisper-large-v3-turbo",
                             language="en",
+                            prompt="Nexus, Chrome, YouTube, VS Code, PowerShell",
                             response_format="text",
                             temperature=0.0,
                         )
@@ -1497,6 +1500,7 @@ class OverlayIntegration:
             return ""
         if not isinstance(text, str) or not text.strip():
             logger.warning("Handoff[ws->orchestrator] rejected empty text")
+            self.set_state("idle")
             return ""
         logger.debug("Handoff[bridge->orchestrator] forwarding %d chars", len(text.strip()))
         # Barge-in: talking or typing while NEXUS is speaking interrupts TTS immediately

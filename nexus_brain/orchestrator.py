@@ -282,6 +282,25 @@ def route_request(
     except Exception as exc:
         logger.warning("ReflexRouter failed for '%s': %s", stripped[:60], exc, exc_info=True)
 
+    # Tier 3 vs Tier 1 fast conversational fallback:
+    # Plain conversation / Q&A without desktop, system, file, code, or web tool intents
+    # goes directly to 1-call CHAT_ONLY instead of multi-step PLANNER.
+    _ACTION_INTENT_RE = re.compile(
+        r"\b(?:"
+        r"open|launch|start|close|quit|exit|kill|minimize|maximize|focus|switch|"
+        r"search|find|look\s+up|google|youtube|github|spotify|amazon|browse|navigate|go\s+to|url|http|"
+        r"click|type|write|paste|press|hotkey|scroll|drag|move|screenshot|screen|window|tab|"
+        r"file|files|folder|folders|directory|read|edit|patch|delete|remove|rename|copy|create|mkdir|"
+        r"run|execute|command|cmd|powershell|terminal|shell|python|script|code|install|"
+        r"check|cpu|ram|battery|disk|gpu|process|network|wifi|bluetooth|volume|mute|brightness|"
+        r"schedule|remind|reminder|timer|routine|meeting|calendar|appointment|agenda|event|email|mail|inbox|todo|task|note|saved|"
+        r"clipboard|weather|news|price|stock|score|memory|remember|recall|forget|save|download|upload"
+        r")\b",
+        re.IGNORECASE,
+    )
+    if not _ACTION_INTENT_RE.search(text):
+        return RouteTier.CHAT_ONLY, None, None
+
     # Tier 3: Planner (everything else)
     return RouteTier.PLANNER, None, None
 

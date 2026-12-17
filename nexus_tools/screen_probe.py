@@ -665,6 +665,10 @@ def find_control_by_name(name: str, app: str = "", max_items: int = 120) -> Opti
     return exact or partial
 
 
+class UIPIBlockedError(RuntimeError):
+    """Raised when Windows UIPI drops synthetic SendInput events."""
+
+
 def win32_type_unicode(text: str) -> None:
     """Type Unicode text using Win32 SendInput KEYEVENTF_UNICODE (never touches clipboard)."""
     if sys.platform != "win32":
@@ -693,11 +697,18 @@ def win32_type_unicode(text: str) -> None:
         if ch == "\n":
             user32.keybd_event(0x0D, 0, 0, 0)
             user32.keybd_event(0x0D, 0, 2, 0)
+            time.sleep(0.012)
             continue
-        for flags in (0x0004, 0x0004 | 0x0002):
-            inp = INPUT(type=1, u=_U(ki=KEYBDINPUT(0, ord(ch), flags, 0, None)))
-            user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
-        time.sleep(0.004)
+        pair = (INPUT * 2)(
+            INPUT(type=1, u=_U(ki=KEYBDINPUT(0, ord(ch), 0x0004, 0, None))),
+            INPUT(type=1, u=_U(ki=KEYBDINPUT(0, ord(ch), 0x0004 | 0x0002, 0, None))),
+        )
+        sent = user32.SendInput(2, pair, ctypes.sizeof(INPUT))
+        if sent < 2:
+            raise UIPIBlockedError(
+                "uipi_blocked: SendInput dropped synthetic input (target window may be elevated or UIPI-protected)"
+            )
+        time.sleep(0.012)
 
 
 # ─── win32_click_at with cursor restore ────────────────────────────────────

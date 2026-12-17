@@ -365,26 +365,39 @@ class ReflexRouter:
             if txt and len(txt) <= 220 and not re.search(r"\b(?:script|program|code|function|essay|email\s+to|about|that|which|explain|summarize)\b", txt.lower()):
                 return ReflexDecision("quick_type", "desktop_automation", {"action": "paste", "text": txt}, 0.94, c)
 
+        def _is_meta_browser_query(query_text: str) -> bool:
+            q_low = (query_text or "").strip().lower()
+            if not q_low:
+                return True
+            if re.match(r"^(?:for\s+)?me\b", q_low):
+                return True
+            return bool(
+                re.search(
+                    r"\b(?:on\s+this|in\s+this|this\s+window|this\s+tab|chrome|browser|just\s+opened)\b",
+                    q_low,
+                )
+            )
+
         # Direct real-browser search reflexes (zero-LLM, opens in user's default browser)
         m_yt = re.search(r"\b(?:search\s+(?:in|on)\s+youtube(?:\s+for)?|youtube\s+search(?:\s+for)?|search\s+youtube(?:\s+for)?)\s+(?P<q>.+)$", c, re.I)
         if m_yt:
             q = m_yt.group("q").strip().strip('"\'')
-            if q:
+            if q and not _is_meta_browser_query(q):
                 return ReflexDecision("youtube_search", "open_application", {"name": f"__url__https://www.youtube.com/results?search_query={__import__('urllib.parse').parse.quote_plus(q)}"}, 0.96, c)
         m_github = re.search(r"\bsearch\s+(?:in|on)\s+github(?:\s+for)?\s+(?P<q>.+)$", c, re.I)
         if m_github:
             q = m_github.group("q").strip().strip('"\'')
-            if q:
+            if q and not _is_meta_browser_query(q):
                 return ReflexDecision("github_search", "open_application", {"name": f"__url__https://github.com/search?q={__import__('urllib.parse').parse.quote_plus(q)}&type=repositories"}, 0.96, c)
         m_spotify = re.search(r"\bsearch\s+(?:in|on)\s+spotify(?:\s+for)?\s+(?P<q>.+)$", c, re.I)
         if m_spotify:
             q = m_spotify.group("q").strip().strip('"\'')
-            if q:
+            if q and not _is_meta_browser_query(q):
                 return ReflexDecision("spotify_search", "open_application", {"name": f"__url__https://open.spotify.com/search/{__import__('urllib.parse').parse.quote(q)}"}, 0.96, c)
         m_amazon = re.search(r"\bsearch\s+(?:in|on)\s+amazon(?:\s+for)?\s+(?P<q>.+)$", c, re.I)
         if m_amazon:
             q = m_amazon.group("q").strip().strip('"\'')
-            if q:
+            if q and not _is_meta_browser_query(q):
                 return ReflexDecision("amazon_search", "open_application", {"name": f"__url__https://www.amazon.com/s?k={__import__('urllib.parse').parse.quote_plus(q)}"}, 0.96, c)
         m_google = re.search(r"\b(?:google|search\s+(?:for|on\s+google|google\s+for)?|look\s+up)\s+(?P<q>.+)$", c, re.I)
         if m_google:
@@ -432,6 +445,13 @@ class ReflexRouter:
             pass
 
         # Phonetic app recovery ('NordPad' -> Notepad)
+        # Bypass when compound action intents are present or no imperative launch verb is used
+        compound_intents = (
+            "search", "find", "play", "watch", "type", "click",
+            "scroll", "navigate", "go to", "look up", "on this", "in this",
+        )
+        if any(intent in low for intent in compound_intents) or not re.search(r"\b(open|launch|start)\b", low):
+            return None
         hit = sounds_like_app(c, apps=apps)
         if hit and hit["score"] >= 0.72:
             return ReflexDecision("open_app", "open_application", {"app_name": hit["app"]["name"]}, hit["score"], c)

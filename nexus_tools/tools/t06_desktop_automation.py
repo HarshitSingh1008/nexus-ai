@@ -554,12 +554,22 @@ def desktop_automation(
                 needs_paste = any(c in text for c in ("\n", "\r", "\t")) or any(ord(c) > 127 for c in text) or len(text) > 60
                 if needs_paste:
                     try:
+                        import ctypes
+                        import sys
                         import pyperclip
+
                         prev_clip = None
+                        has_text_clip = False
                         try:
-                            prev_clip = pyperclip.paste()
+                            if sys.platform == "win32":
+                                has_text_clip = bool(ctypes.windll.user32.IsClipboardFormatAvailable(13))
+                            else:
+                                has_text_clip = True
+                            if has_text_clip:
+                                prev_clip = pyperclip.paste()
                         except Exception:
-                            pass
+                            prev_clip = None
+                            has_text_clip = False
                         # Snapshot clipboard for undo
                         from nexus_brain.action_policy import journal_snapshot_clipboard
                         if prev_clip:
@@ -567,8 +577,8 @@ def desktop_automation(
                         pyperclip.copy(text)
                         time.sleep(0.05)
                         pyautogui.hotkey("ctrl", "v")
-                        time.sleep(0.05)
-                        if prev_clip is not None:
+                        time.sleep(0.18)
+                        if has_text_clip and prev_clip is not None:
                             try:
                                 pyperclip.copy(prev_clip)
                             except Exception:
@@ -578,7 +588,21 @@ def desktop_automation(
                         pyautogui.write(text, interval=min(interval, 0.02))
                         result = f"Typed: {text[:60]}{'...' if len(text) > 60 else ''}"
                 else:
-                    pyautogui.write(text, interval=min(interval, 0.02))
+                    from nexus_tools.screen_probe import UIPIBlockedError, win32_type_unicode
+                    try:
+                        win32_type_unicode(str(text))
+                    except UIPIBlockedError as uipi_err:
+                        return json.dumps({
+                            "success": False,
+                            "result": None,
+                            "error": str(uipi_err),
+                            "uipi_blocked": True,
+                            "input_dropped": True,
+                            "verified": False,
+                            "post_state": {},
+                        })
+                    except Exception:
+                        pyautogui.write(text, interval=min(interval, 0.02))
                     result = f"Typed: {text[:60]}{'...' if len(text) > 60 else ''}"
                 verified = True
                 post_state = {"chars_typed": len(text)}

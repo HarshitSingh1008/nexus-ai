@@ -58,11 +58,40 @@ ALLOWED_COMMANDS: Dict[str, Dict[str, Any]] = {
 # PowerShell/cmd one-liner, but not for destructive or chainable shell payloads.
 _SHELL_INJECTION_CHARS = (";", "&", "|", ">", "<", "`", "\n", "\r")
 _DANGEROUS_SHELL_RE = re.compile(
-    r"(?<!-)\b(?:remove-item|ri|rm|del|erase|stop-process|taskkill|format|"
-    r"start-process|invoke-expression|iex|set-executionpolicy|shutdown|"
+    r"(?<!-)\b(?:remove-item|ri|rm|del|erase|rd|rmdir|stop-process|taskkill|format|"
+    r"invoke-expression|iex|set-executionpolicy|shutdown|"
     r"restart-computer)\b",
     re.IGNORECASE,
 )
+
+_BLOCKED_START_TARGETS = {
+    "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+    "mshta", "mshta.exe", "wscript", "wscript.exe", "cscript", "cscript.exe",
+    "rundll32", "rundll32.exe", "regsvr32", "regsvr32.exe", "certutil", "certutil.exe",
+}
+_BLOCKED_PS_FLAGS_RE = re.compile(
+    r"(?:^|\s)(?:-encodedcommand|-enc|-ec)\b|\b(?:invoke-expression|iex)\b",
+    re.IGNORECASE,
+)
+
+
+def _validate_start_process(body: str) -> Optional[str]:
+    """Validate Start-Process / saps / start arguments against nested shells, LOLBins, and obfuscation."""
+    import os
+    if _BLOCKED_PS_FLAGS_RE.search(body):
+        return f"Disallowed execution/obfuscation flag in Start-Process: {body}"
+    low = body.lower()
+    if "-windowstyle" in low and "hidden" in low:
+        return f"Disallowed hidden-window Start-Process invocation: {body}"
+    try:
+        tokens = [_unquote_token(t) for t in shlex.split(body, posix=False)]
+    except ValueError:
+        tokens = body.split()
+    for tok in tokens:
+        base = os.path.basename(tok.strip().lower().strip("'\""))
+        if base in _BLOCKED_START_TARGETS:
+            return f"Disallowed nested shell or LOLBin target '{base}' in Start-Process"
+    return None
 
 
 def _unquote_token(token: str) -> str:
@@ -107,11 +136,35 @@ def run_system_command(
         '{"success": false, "result": null, "error": "Command 'rm' is not in the whitelist", "returncode": -1}'
     """
     start = time.perf_counter()
+    raw_cmd_str = str(command or "").strip()
+
+    # Pre-parse obfuscation & smuggling guards
+    if "^" in raw_cmd_str:
+        return json.dumps({
+            "success": False,
+            "result": None,
+            "error": f"Disallowed caret obfuscation in command: {raw_cmd_str}",
+            "returncode": -1,
+        })
+    if re.search(r"%[A-Za-z_][A-Za-z0-9_]*%", raw_cmd_str):
+        return json.dumps({
+            "success": False,
+            "result": None,
+            "error": f"Disallowed environment-variable command smuggling: {raw_cmd_str}",
+            "returncode": -1,
+        })
+    if any(ch in raw_cmd_str for ch in _SHELL_INJECTION_CHARS):
+        return json.dumps({
+            "success": False,
+            "result": None,
+            "error": f"Disallowed shell metacharacter in command: {raw_cmd_str}",
+            "returncode": -1,
+        })
 
     # Models often emit `powershell -Command "..."` as one command string.
     # Parse it with Windows-style quoting before any whitelist/security check.
     try:
-        parsed = shlex.split(str(command or ""), posix=False)
+        parsed = shlex.split(raw_cmd_str, posix=False)
     except ValueError as exc:
         return json.dumps({
             "success": False,
@@ -127,8 +180,44 @@ def run_system_command(
         command = _unquote_token(parsed[0])
         args = parsed_args
     else:
-        command = str(command or "").strip()
+        command = raw_cmd_str
         args = [str(a) for a in (args or [])]
+
+    # Check raw args for caret obfuscation or env smuggling as well
+    for a in args:
+        a_s = str(a)
+        if "^" in a_s:
+            return json.dumps({
+                "success": False,
+                "result": None,
+                "error": f"Disallowed caret obfuscation in argument: {a_s}",
+                "returncode": -1,
+            })
+        if re.search(r"%[A-Za-z_][A-Za-z0-9_]*%", a_s):
+            return json.dumps({
+                "success": False,
+                "result": None,
+                "error": f"Disallowed environment-variable smuggling in argument: {a_s}",
+                "returncode": -1,
+            })
+
+    _CMD_BUILTINS = {
+        "dir", "echo", "type", "set", "cls", "copy", "move",
+        "mkdir", "md", "ren", "rename", "ver", "time", "date",
+    }
+    if command.lower() in _CMD_BUILTINS:
+        args = ["/c", command] + args
+        command = "cmd"
+
+    if command.lower() in ("start-process", "saps", "start"):
+        sp_err = _validate_start_process(" ".join(args))
+        if sp_err:
+            return json.dumps({
+                "success": False,
+                "result": None,
+                "error": sp_err,
+                "returncode": -1,
+            })
 
     # Shell wrappers can run arbitrary code; reject chained/destructive bodies
     # before the existing whitelist and flag validation runs.
@@ -149,6 +238,15 @@ def run_system_command(
                     "error": f"Disallowed command in shell body: {arg_str}",
                     "returncode": -1,
                 })
+            if re.search(r"\b(?:start-process|saps|start)\b", arg_str, re.IGNORECASE):
+                sp_err = _validate_start_process(arg_str)
+                if sp_err:
+                    return json.dumps({
+                        "success": False,
+                        "result": None,
+                        "error": sp_err,
+                        "returncode": -1,
+                    })
 
     # Validate command is whitelisted
     if command not in ALLOWED_COMMANDS:

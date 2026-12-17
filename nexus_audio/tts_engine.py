@@ -236,18 +236,25 @@ class TTSEngine(ServiceBase):
                 import sounddevice as sd
 
                 def callback(outdata, frames, time_info, status):
-                    with self._lock:
-                        available = min(len(self._pcm_ring), frames * 2)
-                        chunk = bytes(self._pcm_ring[:available])
-                        del self._pcm_ring[:available]
-                    outdata[:available // 2, 0] = memoryview(bytearray(chunk)).cast("h")
-                    if available < frames * 2:
-                        outdata[available // 2:, 0] = 0
-                    if chunk and _tts_audio_tap_callback:
-                        try:
-                            _tts_audio_tap_callback(chunk)
-                        except Exception:
-                            pass
+                    try:
+                        with self._lock:
+                            available = min(len(self._pcm_ring), frames * 2)
+                            chunk = bytes(self._pcm_ring[:available])
+                            del self._pcm_ring[:available]
+                        if available:
+                            outdata[:available // 2, 0] = memoryview(bytearray(chunk)).cast("h")
+                        if available < frames * 2:
+                            outdata[available // 2:, 0] = 0
+                        if chunk and _tts_audio_tap_callback:
+                            try:
+                                _tts_audio_tap_callback(chunk)
+                            except Exception:
+                                pass
+                    except sd.CallbackStop:
+                        raise
+                    except Exception:
+                        outdata.fill(0)
+                        raise sd.CallbackAbort from None
 
                 self._raw_output = sd.OutputStream(
                     samplerate=24000,
@@ -668,6 +675,30 @@ class TTSEngine(ServiceBase):
             pythoncom.CoInitialize()
         except Exception:
             pass
+
+        if sys.platform == "win32":
+            com_init = False
+            try:
+                import pythoncom  # type: ignore
+
+                pythoncom.CoInitialize()
+                com_init = True
+            except Exception:
+                pass
+            try:
+                import win32com.client  # type: ignore
+
+                self._last_backend = "sapi5_com"
+                win32com.client.Dispatch("SAPI.SpVoice").Speak(text)
+                return
+            except Exception as e:
+                logger.debug("win32com SAPI.SpVoice unavailable: %s", e)
+            finally:
+                if com_init:
+                    try:
+                        pythoncom.CoUninitialize()
+                    except Exception:
+                        pass
 
         try:
             import pyttsx3

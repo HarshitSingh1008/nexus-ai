@@ -604,6 +604,9 @@ class GeminiLiveSession:
         if self._private_mode or not self.config.enabled:
             self._emit_status()
             return False
+        if getattr(self, "_live_disabled_reason", None):
+            self._emit_status()
+            return False
         if self.quota_cooldown_active:
             self._emit_status()
             return False
@@ -640,7 +643,12 @@ class GeminiLiveSession:
             error_text = str(exc)
             if self._is_invalid_resumption_error(exc):
                 self._resumption_handle = None
-            if "1011" in error_text or "quota" in error_text.lower():
+            if "1008" in error_text or "api key not valid" in error_text.lower():
+                self._live_disabled_reason = error_text
+                self._emit_error(
+                    "Gemini Live disabled (invalid API key) — using local/Groq fallback"
+                )
+            elif "1011" in error_text or "quota" in error_text.lower():
                 self._quota_cooldown_until = time.monotonic() + 60.0
                 self._emit_error(
                     "Gemini Live quota exceeded — using local/Groq fallback"
@@ -1442,13 +1450,13 @@ class GeminiLiveSession:
                         channels=1,
                         dtype="int16",
                         blocksize=max(1, int(round(sample_rate * 0.04))),
-                        latency=0.1,
+                        latency=0.15,
                         callback=self._audio_output_callback,
                     )
                     stream.start()
                     self._output_stream = stream
                     self._output_sample_rate = sample_rate
-                    self._prebuffer_bytes = int(sample_rate * 0.08) * 2
+                    self._prebuffer_bytes = int(sample_rate * 0.12) * 2
                     logger.info(
                         "Live PCM output started at %s Hz", sample_rate
                     )
@@ -1513,20 +1521,30 @@ class GeminiLiveSession:
         with self._buf_lock:
             if generation != self._playback_generation:
                 return
-            if self._turn_audio_done:
+            if self._turn_audio_done or self._prebuffer_bytes == 0:
                 self._priming = True
                 self._turn_audio_done = False
+                if self._prebuffer_bytes == 0 and output_rate:
+                    self._prebuffer_bytes = int(output_rate * 0.12) * 2
             self._pcm_buf.extend(data)
 
     def flush_playback(self) -> float:
-        """Clear pending PCM under the buffer lock without touching the device stream."""
+        """Clear pending PCM and abort active audio output buffer immediately."""
         started = time.perf_counter()
         with self._buf_lock:
             self._playback_generation += 1
             self._pcm_buf.clear()
+            self._prebuffer_bytes = 0
             self._priming = True
             self._turn_audio_done = False
             self._callback_active_audio = False
+        stream = self._output_stream
+        if stream is not None and self._owns_output_stream:
+            try:
+                stream.abort()
+                stream.start()
+            except Exception:
+                pass
         self._last_barge_ms = (time.perf_counter() - started) * 1000.0
         return self._last_barge_ms
 

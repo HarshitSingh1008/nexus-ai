@@ -11,19 +11,30 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import queue
+import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional
-
-from nexus_config.settings import APP_ROOT
 
 logger = logging.getLogger("nexus.uia_worker")
 
+
+def _resolve_comtypes_gen_dir() -> Path:
+    """Resolve and create a user-writable comtypes_gen cache directory (safe in frozen .exe)."""
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    gen_dir = Path(base) / "NexusAI" / "comtypes_gen"
+    os.makedirs(gen_dir, exist_ok=True)
+    os.environ["COMTYPES_GEN_DIR"] = str(gen_dir)
+    return gen_dir
+
+
 # Global constants
-COMTYPES_GEN_DIR = APP_ROOT / "comtypes_gen"
-COMTYPES_GEN_DIR.mkdir(parents=True, exist_ok=True)
+COMTYPES_GEN_DIR = _resolve_comtypes_gen_dir()
 
 # Request/Response types
 @dataclass
@@ -126,19 +137,37 @@ class UIAWorker:
     
     def _run(self) -> None:
         """Main worker thread loop - runs in COM STA."""
+        gen_dir = _resolve_comtypes_gen_dir()
         import comtypes
         import comtypes.client
-        
+
         try:
             # Initialize COM in STA mode
             comtypes.CoInitialize()
             self._coinitialized = True
-            
+
             # Set gen_dir BEFORE loading UIAutomationCore
-            comtypes.client.gen_dir = str(COMTYPES_GEN_DIR)
-            
-            # Load UIAutomationCore type library
-            self._mod = comtypes.client.GetModule("UIAutomationCore.dll")
+            comtypes.client.gen_dir = str(gen_dir)
+
+            # Load UIAutomationCore type library (self-heal stale comtypes cache)
+            try:
+                self._mod = comtypes.client.GetModule("UIAutomationCore.dll")
+            except ImportError as imp_err:
+                if "typelib different than module" in str(imp_err).lower():
+                    for mod_name in [
+                        k for k in list(sys.modules)
+                        if k.startswith("comtypes.gen")
+                    ]:
+                        sys.modules.pop(mod_name, None)
+                    for stale in gen_dir.glob("*"):
+                        if stale.is_file():
+                            try:
+                                stale.unlink(missing_ok=True)
+                            except (PermissionError, OSError):
+                                pass
+                    self._mod = comtypes.client.GetModule("UIAutomationCore.dll")
+                else:
+                    raise
             
             # Create CUIAutomation via CoCreateInstance (direct mod.CUIAutomation() lacks interface methods)
             self._iu = comtypes.CoCreateInstance(

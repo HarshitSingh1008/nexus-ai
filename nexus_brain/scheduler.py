@@ -127,6 +127,7 @@ class TaskScheduler:
         self._lock = threading.Lock()
         self._tasks: Dict[str, ScheduledTask] = {}
         self._callback: Optional[Callable[[ScheduledTask], None]] = None
+        self._pause_check: Optional[Callable[[], bool]] = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._load()
@@ -175,7 +176,16 @@ class TaskScheduler:
             self._save()
         return True
 
+    def set_pause_check(self, pause_check: Optional[Callable[[], bool]]) -> None:
+        self._pause_check = pause_check
+
     def run_due_tasks(self, now: Optional[datetime] = None) -> List[ScheduledTask]:
+        if self._pause_check is not None:
+            try:
+                if self._pause_check():
+                    return []
+            except Exception:
+                pass
         now = now or datetime.now()
         due: List[ScheduledTask] = []
         with self._lock:

@@ -391,6 +391,8 @@ def main():
 
         def _on_scheduled_task(task) -> None:
             if overlay_integration is not None:
+                if getattr(overlay_integration, "_current_state", "idle") != "idle":
+                    return
                 overlay_integration._ws_server.send_message(
                     "system", f"Scheduled task running: {task.prompt}"
                 )
@@ -398,8 +400,13 @@ def main():
                     overlay_integration._process_text_input(task.prompt, input_type="scheduled")
                 )
 
+        task_scheduler.set_pause_check(
+            lambda: overlay_integration is not None
+            and getattr(overlay_integration, "_current_state", "idle") != "idle"
+        )
         task_scheduler.set_callback(_on_scheduled_task)
-        task_scheduler.start()
+        if os.environ.get("NEXUS_ENABLE_SCHEDULER", "0") == "1":
+            task_scheduler.start()
     except Exception as e:
         logger.warning("Task scheduler initialization failed: %s", e)
 
@@ -472,10 +479,39 @@ def main():
 
     # ─── Handle selftest ─────────────────────────────────────────────────────
     if args.selftest:
-        from nexus_audio.capture import selftest
+        import importlib
+        import json as _json
 
-        ok = selftest()
-        sys.exit(0 if ok else 1)
+        selftest_ok = True
+        required_mods = (
+            "pyautogui", "pyscreeze", "pytweening", "pygetwindow", "pyperclip",
+            "PIL", "win32com.client", "pythoncom", "pywintypes", "dotenv", "comtypes",
+        )
+        print("=== NEXUS AI --selftest ===")
+        for mod_name in required_mods:
+            try:
+                importlib.import_module(mod_name)
+                print(f"[PASS] import {mod_name}")
+            except Exception as exc:
+                print(f"[FAIL] import {mod_name}: {exc}")
+                selftest_ok = False
+
+        try:
+            from nexus_tools.uia_worker import COMTYPES_GEN_DIR
+            from nexus_tools.tools.t32_screen_probe import screen_probe
+
+            print(f"[INFO] COMTYPES_GEN_DIR={COMTYPES_GEN_DIR}")
+            probe_res = _json.loads(screen_probe(action="foreground"))
+            if probe_res.get("success"):
+                print("[PASS] UIA screen_probe(action='foreground')")
+            else:
+                print(f"[FAIL] UIA screen_probe: {probe_res}")
+                selftest_ok = False
+        except Exception as exc:
+            print(f"[FAIL] UIA screen_probe exception: {exc}")
+            selftest_ok = False
+
+        sys.exit(0 if selftest_ok else 1)
 
     # ─── Step 14: Start UI ──────────────────────────────────────────────────
     logger.info("Starting UI (%s mode)...", args.ui_mode)

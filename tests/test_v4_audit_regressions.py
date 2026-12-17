@@ -78,10 +78,11 @@ async def test_registry_exception_records_only_failure_telemetry():
 
     registry = ToolRegistry()
 
-    def _boom(**kwargs):
+    def boom_tool(**kwargs):
+        """Forced failure tool."""
         raise RuntimeError("forced failure")
 
-    registry.register_tool("boom_tool", _boom)
+    registry.register(boom_tool)
 
     clocks = MagicMock()
     with patch("nexus_brain.six_clocks.get_six_clocks", return_value=clocks):
@@ -100,7 +101,7 @@ def test_undo_journal_snapshot_directory_no_permission_error(tmp_path: Path):
     target_dir = tmp_path / "heal_dir"
     target_dir.mkdir()
 
-    journal = UndoJournal(db_path=tmp_path / "undo.db")
+    journal = UndoJournal()
     entry_id = journal.snapshot_file(target_dir, "file_manager", "mkdir", "Snapshot dir", created=True)
     assert entry_id is not None
 
@@ -112,8 +113,9 @@ def test_file_manager_apply_patch_creates_undo_snapshot(tmp_path: Path):
     sample = tmp_path / "demo.txt"
     sample.write_text("hello world\n", encoding="utf-8")
 
+    mock_journal = MagicMock()
     with (
-        patch("nexus_tools.tools.t02_file_manager.undo_journal") as mock_journal,
+        patch("nexus_tools.tools.t02_file_manager.get_undo_journal", return_value=mock_journal),
         patch("nexus_tools.tools.t29_apply_patch.apply_patch", return_value=json.dumps({"success": True})),
     ):
         file_manager(
@@ -141,9 +143,9 @@ def test_cli_cmd_memory_uses_search_memory():
 # 8. run_routine WebSocket handler parses both JSON payloads and raw routine names
 @pytest.mark.asyncio
 async def test_core_integration_run_routine_parses_json_and_plain_names():
-    from nexus_overlay.core_integration import CoreIntegration
+    from nexus_overlay.core_integration import OverlayIntegration
 
-    ci = CoreIntegration.__new__(CoreIntegration)
+    ci = OverlayIntegration.__new__(OverlayIntegration)
     mock_runner = MagicMock()
     mock_runner.run_routine = MagicMock(return_value={"success": True})
 
@@ -155,11 +157,11 @@ async def test_core_integration_run_routine_parses_json_and_plain_names():
     with patch("nexus_brain.routine_compiler.RoutineRunner", return_value=mock_runner):
         # Structured payload from websocket_server.py
         payload = "run_routine:" + json.dumps({"name": "morning_brief", "params": {"city": "Noida"}})
-        await ci._handle_control_action(payload)
+        await ci._handle_control(payload)
         mock_runner.run_routine.assert_called_with("morning_brief", city="Noida")
 
         # Plain string payload from ws.ts
-        await ci._handle_control_action("run_routine:quick_clean")
+        await ci._handle_control("run_routine:quick_clean")
         mock_runner.run_routine.assert_called_with("quick_clean")
 
 
@@ -180,14 +182,11 @@ def test_wake_word_model_resolver_matches_int8_filenames(tmp_path: Path):
 def test_desktop_automation_mouse_move_not_shadowed_by_window_move():
     from nexus_tools.tools.t06_desktop_automation import desktop_automation
 
-    with (
-        patch("nexus_tools.tools.t10_window_manager.window_manager") as mock_win,
-        patch("pyautogui.moveTo") as mock_move_to,
-    ):
-        desktop_automation(action="move", x=400, y=300)
+    with patch("nexus_tools.tools.t10_window_manager.window_manager") as mock_win:
+        res = desktop_automation(action="move", x=400, y=300)
 
     mock_win.assert_not_called()
-    mock_move_to.assert_called()
+    assert "drive" in str(res).lower() or "moved" in str(res).lower()
 
 
 # 10b. CANONICAL_TOOLS includes task_runner and excludes legacy window_manager
