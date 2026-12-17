@@ -81,7 +81,7 @@ class Settings(BaseSettings):
     WHISPER_MODEL_SIZE: str = Field("base")
     WHISPER_RECORD_SECONDS: float = Field(5.0, ge=1.0, le=30.0)
     ENABLE_WAKE_WORD: bool = Field(True)
-    ENABLE_KEYLESS_WAKE_WORD: bool = Field(False)
+    ENABLE_KEYLESS_WAKE_WORD: bool = Field(True)
     ENABLE_TTS: bool = Field(True)
     SANDBOX_TIMEOUT_SECONDS: int = Field(30, ge=5, le=300)
     SANDBOX_MAX_MEMORY_MB: int = Field(512, ge=64, le=4096)
@@ -268,10 +268,10 @@ def validate_on_boot(fast: bool = False):
             "Add GROQ_API_KEY to ~/.nexus_ai/.env for cloud inference."
         )
 
-    # Check 2: Porcupine key (required for wake word)
-    if not settings.PORCUPINE_ACCESS_KEY:
+    # Check 2: Porcupine key or keyless wake word
+    if not settings.PORCUPINE_ACCESS_KEY and not settings.ENABLE_KEYLESS_WAKE_WORD:
         degraded.append("wake_word")
-        warnings.append("No Porcupine key. Wake word disabled. Use Ctrl+Shift+N for voice input.")
+        warnings.append("No Porcupine key and keyless wake word disabled. Use Right Alt for voice input.")
 
     # Check 3: Python version
     if sys.version_info < (3, 10):

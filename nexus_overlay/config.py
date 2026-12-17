@@ -35,7 +35,9 @@ class OverlayConfig:
     window_height: int = 520
     window_x: Optional[int] = None  # None = auto (bottom-right)
     window_y: Optional[int] = None
-    always_on_top: bool = True
+    always_on_top: bool = False
+    auto_summon_on_wake: bool = True
+    idle_demote_delay_sec: float = 2.0
     frameless: bool = True
     transparent: bool = True
     resizable: bool = False
@@ -149,6 +151,10 @@ class OverlayConfig:
     @classmethod
     def from_dict(cls, data: dict) -> "OverlayConfig":
         """Create config from dictionary."""
+        data = dict(data or {})
+        # Migrate legacy saved configs that had always_on_top=True before dynamic Z-order existed
+        if "auto_summon_on_wake" not in data and data.get("always_on_top") is True:
+            data["always_on_top"] = False
         # Convert lists back to tuples
         for key in ["ring_multipliers", "ring_line_widths", "ring_dash_patterns",
                     "ring_rotation_speeds", "ring_global_alphas"]:
@@ -157,7 +163,9 @@ class OverlayConfig:
         # Convert config_file back to Path
         if "config_file" in data and isinstance(data["config_file"], str):
             data["config_file"] = Path(data["config_file"])
-        return cls(**data)
+        valid_fields = cls.__dataclass_fields__.keys()
+        filtered = {k: v for k, v in data.items() if k in valid_fields}
+        return cls(**filtered)
     
     def save(self) -> None:
         """Save config to file."""

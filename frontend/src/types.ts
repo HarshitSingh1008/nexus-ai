@@ -130,6 +130,8 @@ export interface WsMessageCoreToUi {
     | 'knowledge_graph'
     | 'ui_pointer'
     | 'set_stealth'
+    | 'summon_overlay'
+    | 'demote_overlay'
     | 'stealth_status'
     | 'status_alert'
     | 'approval_diff_card'

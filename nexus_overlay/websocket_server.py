@@ -316,6 +316,18 @@ class OverlayWebSocketServer:
             json.dumps({"type": "set_stealth", "enabled": bool(enabled), "timestamp": time.time()})
         )
 
+    def send_summon_command(self) -> bool:
+        """Broadcast a cross-process summon command (`summon_overlay`) to the pywebview frontend."""
+        return self._enqueue(
+            json.dumps({"type": "summon_overlay", "timestamp": time.time()})
+        )
+
+    def send_demote_command(self) -> bool:
+        """Broadcast a cross-process demote command (`demote_overlay`) to the pywebview frontend."""
+        return self._enqueue(
+            json.dumps({"type": "demote_overlay", "timestamp": time.time()})
+        )
+
     def send_live_status(self, status: Dict[str, Any]) -> None:
         """Push native Live/LOCAL mode status to the HUD (non-blocking)."""
         payload = dict(status or {})

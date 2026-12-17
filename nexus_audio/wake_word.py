@@ -169,8 +169,8 @@ class WakeWordDaemon(ServiceBase):
         if not self._settings.ENABLE_WAKE_WORD:
             self._state = WakeWordState.DISABLED
         elif not self._settings.PORCUPINE_ACCESS_KEY:
-            if getattr(self._settings, "ENABLE_KEYLESS_WAKE_WORD", False):
-                logger.info("No PORCUPINE_ACCESS_KEY set; enabling opt-in keyless faster-whisper wake-word mode.")
+            if getattr(self._settings, "ENABLE_KEYLESS_WAKE_WORD", True):
+                logger.info("No PORCUPINE_ACCESS_KEY set; enabling keyless faster-whisper wake-word mode.")
                 self._keyless_mode = True
                 self._state = WakeWordState.IDLE
             else:
@@ -322,7 +322,9 @@ class WakeWordDaemon(ServiceBase):
                 if self._paused or capture.is_capturing():
                     continue
                 lower = text.lower()
-                if any(w in lower for w in wake_words):
+                phonetic_variants = ("hey nexus", "hey next us", "a nexus", "hey lexus")
+                matched = any(w in lower for w in wake_words) or any(v in lower for v in phonetic_variants)
+                if matched:
                     self._emit_event(WakeWordEvent(type="wake", text=text, confidence=0.85, state=WakeWordState.WAKE_DETECTED))
                     self._emit_event(WakeWordEvent(type="transcription", text=text, state=WakeWordState.IDLE))
             except Exception as loop_err:

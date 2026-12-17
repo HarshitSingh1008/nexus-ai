@@ -29,6 +29,89 @@ _ACTIVE_WINDOW = None
 _STEALTH_ENABLED = False
 
 
+def summon_overlay(hwnd: Optional[int] = None) -> dict:
+    """Promote the overlay window to HWND_TOPMOST without stealing keyboard focus."""
+    if sys.platform != "win32":
+        return {"supported": False, "summoned": False, "reason": "win32_only"}
+    target_hwnd = hwnd if hwnd is not None else _resolve_window_hwnd(_ACTIVE_WINDOW)
+    if not target_hwnd:
+        return {"supported": True, "summoned": False, "reason": "hwnd_not_found"}
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        SW_SHOWNOACTIVATE = 4
+        HWND_TOPMOST = -1
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+        SWP_SHOWWINDOW = 0x0040
+
+        if user32.IsIconic(int(target_hwnd)) or not user32.IsWindowVisible(int(target_hwnd)):
+            user32.ShowWindow(int(target_hwnd), SW_SHOWNOACTIVATE)
+        ok = bool(
+            user32.SetWindowPos(
+                int(target_hwnd),
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        )
+        return {"supported": True, "summoned": ok, "hwnd": int(target_hwnd)}
+    except Exception as exc:
+        return {"supported": False, "summoned": False, "reason": str(exc)}
+
+
+def demote_overlay(hwnd: Optional[int] = None, always_on_top: Optional[bool] = None) -> dict:
+    """Drop the overlay window behind active apps unless always_on_top is locked True."""
+    if always_on_top is None:
+        cfg = _load_overlay_config()
+        always_on_top = bool(getattr(cfg, "always_on_top", False))
+    if always_on_top:
+        return {"supported": True, "demoted": False, "reason": "always_on_top_locked"}
+    if sys.platform != "win32":
+        return {"supported": False, "demoted": False, "reason": "win32_only"}
+    target_hwnd = hwnd if hwnd is not None else _resolve_window_hwnd(_ACTIVE_WINDOW)
+    if not target_hwnd:
+        return {"supported": True, "demoted": False, "reason": "hwnd_not_found"}
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        HWND_NOTOPMOST = -2
+        HWND_BOTTOM = 1
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOACTIVATE = 0x0010
+
+        user32.SetWindowPos(
+            int(target_hwnd),
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+        ok = bool(
+            user32.SetWindowPos(
+                int(target_hwnd),
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        )
+        return {"supported": True, "demoted": ok, "hwnd": int(target_hwnd)}
+    except Exception as exc:
+        return {"supported": False, "demoted": False, "reason": str(exc)}
+
+
 def set_stealth_mode(enabled: bool) -> bool:
     """
     Apply or clear Windows screen-share concealment (`SetWindowDisplayAffinity`)
@@ -200,6 +283,14 @@ class _WindowApi:
             "platform": sys.platform,
         }
 
+    def summon_overlay(self) -> dict:
+        hwnd = _resolve_window_hwnd(self._window)
+        return summon_overlay(hwnd=hwnd)
+
+    def demote_overlay(self) -> dict:
+        hwnd = _resolve_window_hwnd(self._window)
+        return demote_overlay(hwnd=hwnd)
+
 
 def _compute_dist_stamp(dist: Path) -> str:
     """Compute a compact signature of built frontend assets to detect UI updates."""
@@ -267,7 +358,7 @@ def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = 
     width = int(getattr(cfg, "window_width", 380) or 380)
     height = int(getattr(cfg, "window_height", 560) or 560)
     frameless = bool(getattr(cfg, "frameless", True))
-    on_top = bool(getattr(cfg, "always_on_top", True))
+    on_top = bool(getattr(cfg, "always_on_top", False))
     win_x, win_y = _calculate_window_position(
         width,
         height,

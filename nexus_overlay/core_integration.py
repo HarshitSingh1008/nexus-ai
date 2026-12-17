@@ -107,6 +107,8 @@ class OverlayIntegration:
         self._private_mode: bool = False
         self._initialized: bool = False
         self._started: bool = False
+        self._demote_timer: Optional[threading.Timer] = None
+        self._demote_lock = threading.Lock()
         self._hud_sm = HudStateMachine(self._broadcast_hud_state)
 
     async def _broadcast_hud_state(self, payload: dict) -> None:
@@ -409,12 +411,67 @@ class OverlayIntegration:
         self._ws_server.stop()
         logger.info("Overlay integration stopped")
 
+    def cancel_demote(self) -> None:
+        """Cancel any pending idle demote timer."""
+        lock = getattr(self, "_demote_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._demote_lock = lock
+        with lock:
+            timer = getattr(self, "_demote_timer", None)
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+                self._demote_timer = None
+
+    def summon_overlay(self) -> None:
+        """Cancel pending demote and summon the overlay window without stealing focus."""
+        self.cancel_demote()
+        cfg = getattr(self, "_config", None)
+        if cfg is not None and not getattr(cfg, "auto_summon_on_wake", True):
+            return
+        ws = getattr(self, "_ws_server", None)
+        if ws is not None and hasattr(ws, "send_summon_command"):
+            ws.send_summon_command()
+
+    def demote_overlay(self) -> None:
+        """Drop the overlay window behind active apps unless always_on_top is locked True."""
+        cfg = getattr(self, "_config", None)
+        if cfg is not None and getattr(cfg, "always_on_top", False):
+            return
+        ws = getattr(self, "_ws_server", None)
+        if ws is not None and hasattr(ws, "send_demote_command"):
+            ws.send_demote_command()
+
+    def schedule_demote(self) -> None:
+        """Schedule idle overlay demotion after the configured grace delay."""
+        self.cancel_demote()
+        cfg = getattr(self, "_config", None)
+        if cfg is not None and getattr(cfg, "always_on_top", False):
+            return
+        delay = float(getattr(cfg, "idle_demote_delay_sec", 2.0) or 2.0) if cfg is not None else 2.0
+        lock = getattr(self, "_demote_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._demote_lock = lock
+        with lock:
+            timer = threading.Timer(max(0.0, delay), self.demote_overlay)
+            timer.daemon = True
+            self._demote_timer = timer
+            timer.start()
+
     def set_state(self, state: str) -> None:
         """Set overlay state (thread-safe). Delegated to ws_server.send_state."""
         with self._state_lock:
             if state == self._current_state:
                 return
             self._current_state = state
+        if state in ("listening", "thinking", "processing", "speaking"):
+            self.summon_overlay()
+        elif state == "idle":
+            self.schedule_demote()
         if self._wake_word_daemon:
             setter = getattr(self._wake_word_daemon, "set_nexus_state", None)
             if callable(setter):
@@ -478,6 +535,7 @@ class OverlayIntegration:
             from nexus_audio.wake_word import WakeWordState
 
             if event.type == "wake":
+                self.summon_overlay()
                 self.set_state("listening")
             elif event.type == "transcription":
                 text = getattr(event, "text", "").strip()
@@ -1154,6 +1212,8 @@ class OverlayIntegration:
                         if self._hold_active:
                             return
                         self._hold_active = True
+
+                    self.summon_overlay()
                     if self._wake_word_daemon:
                         pause_fn = getattr(self._wake_word_daemon, "pause", None)
                         if callable(pause_fn):
@@ -1183,6 +1243,8 @@ class OverlayIntegration:
                 if self._hold_active or capture.is_capturing() or getattr(self, "_mic_toggling", False):
                     return
                 self._hold_active = True
+
+            self.summon_overlay()
 
             # Barge-in: stop speaking when user presses hold key
             if self._tts_engine and self._tts_engine.is_speaking():

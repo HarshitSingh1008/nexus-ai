@@ -697,7 +697,7 @@ def win32_type_unicode(text: str) -> None:
         if ch == "\n":
             user32.keybd_event(0x0D, 0, 0, 0)
             user32.keybd_event(0x0D, 0, 2, 0)
-            time.sleep(0.012)
+            time.sleep(0.025)
             continue
         pair = (INPUT * 2)(
             INPUT(type=1, u=_U(ki=KEYBDINPUT(0, ord(ch), 0x0004, 0, None))),
@@ -708,7 +708,7 @@ def win32_type_unicode(text: str) -> None:
             raise UIPIBlockedError(
                 "uipi_blocked: SendInput dropped synthetic input (target window may be elevated or UIPI-protected)"
             )
-        time.sleep(0.012)
+        time.sleep(0.025)
 
 
 # ─── win32_click_at with cursor restore ────────────────────────────────────

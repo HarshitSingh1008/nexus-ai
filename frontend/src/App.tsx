@@ -25,6 +25,8 @@ declare global {
         close?: () => void
         toggle_stealth?: (enabled?: boolean) => Promise<{ supported?: boolean; enabled?: boolean; reason?: string }>
         get_stealth_status?: () => Promise<{ supported?: boolean; enabled?: boolean; reason?: string }>
+        summon_overlay?: () => Promise<{ supported?: boolean; summoned?: boolean; reason?: string }>
+        demote_overlay?: () => Promise<{ supported?: boolean; demoted?: boolean; reason?: string }>
       }
     }
   }
@@ -185,6 +187,16 @@ export default function App() {
             }
             return [...prev.slice(-3), entry]
           })
+        } else if (data.type === 'summon_overlay') {
+          const api = window.pywebview?.api
+          if (api?.summon_overlay) {
+            void api.summon_overlay().catch(() => {})
+          }
+        } else if (data.type === 'demote_overlay') {
+          const api = window.pywebview?.api
+          if (api?.demote_overlay) {
+            void api.demote_overlay().catch(() => {})
+          }
         } else if (data.type === 'set_stealth') {
           const target = Boolean(data.enabled)
           const api = window.pywebview?.api
