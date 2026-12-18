@@ -824,9 +824,35 @@ class OverlayIntegration:
             def _load_approvals() -> Dict[str, Any]:
                 try:
                     from dataclasses import asdict
+                    from nexus_brain.action_policy import ActionRiskClassifier
                     from nexus_brain.approval_store import get_approval_store
+                    from nexus_config.runtime_spec import load_runtime_spec
 
-                    pending = [asdict(item) for item in get_approval_store().list_pending()]
+                    store = get_approval_store()
+                    mode = "delete_only"
+                    try:
+                        mode = load_runtime_spec().agents.approval_mode
+                    except Exception:
+                        pass
+
+                    rows = store.list_pending()
+                    if mode in ("delete_only", "auto"):
+                        filtered = []
+                        for item in rows:
+                            atype = str(getattr(item, "action_type", "") or "")
+                            tname, _, act = atype.partition(":")
+                            if ActionRiskClassifier.requires_approval(
+                                tname, act, mode, tool_input=getattr(item, "payload", None)
+                            ):
+                                filtered.append(asdict(item))
+                            else:
+                                try:
+                                    store.decide(item.id, "auto_expired_non_delete")
+                                except Exception:
+                                    pass
+                        pending = filtered
+                    else:
+                        pending = [asdict(item) for item in rows]
                     return {"type": "approval_requests", "actions": pending}
                 except Exception:
                     return {"type": "approval_requests", "actions": []}

@@ -60,8 +60,8 @@ class AgentsSpec(BaseModel):
     max_dag_nodes: int = Field(20, ge=1, le=100)
     max_debug_retries: int = Field(3, ge=1, le=10)
     ui_serialization_lock: bool = True
-    approval_mode: Literal["strict", "balanced", "auto"] = "auto"
-    desktop_control_mode: Literal["dry_run", "background", "drive"] = "background"
+    approval_mode: Literal["strict", "balanced", "auto", "delete_only"] = "delete_only"
+    desktop_control_mode: Literal["dry_run", "background", "drive"] = "drive"
 
 
 class ToolsSpec(BaseModel):
@@ -130,7 +130,7 @@ class LiveSpec(BaseModel):
     voice: str = Field("Puck", min_length=1)
     thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"] = "MINIMAL"
     affective_dialog: bool = False
-    vision_enabled: bool = False
+    vision_enabled: bool = True
     proactive_video_enabled: bool = True
     google_search_grounding: bool = False
     silence_stop_s: float = Field(0.8, gt=0.0)

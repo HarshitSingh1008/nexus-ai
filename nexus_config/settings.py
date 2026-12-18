@@ -108,7 +108,7 @@ class Settings(BaseSettings):
     OVERLAY_WS_PORT: int = Field(8765, ge=1024, le=65535, description="WebSocket port for overlay")
     OVERLAY_WINDOW_WIDTH: int = Field(360, ge=160, le=480, description="Overlay window width")
     OVERLAY_WINDOW_HEIGHT: int = Field(520, ge=160, le=720, description="Overlay window height")
-    OVERLAY_ALWAYS_ON_TOP: bool = Field(True, description="Keep overlay always on top")
+    OVERLAY_ALWAYS_ON_TOP: bool = Field(False, description="Keep overlay always on top")
     OVERLAY_FRAMELESS: bool = Field(True, description="Frameless overlay window")
     OVERLAY_TRANSPARENT: bool = Field(True, description="Transparent overlay background")
     

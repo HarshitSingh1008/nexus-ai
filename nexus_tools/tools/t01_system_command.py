@@ -218,6 +218,12 @@ def run_system_command(
                 "error": sp_err,
                 "returncode": -1,
             })
+        if command.lower() == "start":
+            args = ["/c", "start", ""] + args
+            command = "cmd"
+        else:
+            args = ["-NoProfile", "-Command", f"Start-Process {' '.join(args)}"]
+            command = "powershell"
 
     # Shell wrappers can run arbitrary code; reject chained/destructive bodies
     # before the existing whitelist and flag validation runs.

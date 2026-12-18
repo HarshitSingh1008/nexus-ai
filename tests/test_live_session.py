@@ -187,7 +187,7 @@ def test_live_config_is_schema_clean():
     assert spec.voice == "Puck"
     assert spec.thinking_level == "MINIMAL"
     assert spec.affective_dialog is False
-    assert spec.vision_enabled is False
+    assert spec.vision_enabled is True
     assert spec.silence_stop_s == 0.8
     assert spec.no_speech_timeout_s == 6.0
     with pytest.raises(ValidationError):

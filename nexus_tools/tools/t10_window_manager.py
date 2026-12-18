@@ -320,11 +320,12 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                 win.close()
                 # Verify closure
                 verified_state = _verify_window_state(window_title, "close")
+                closed_ok = bool(verified_state.get("verified"))
                 return json.dumps({
-                    "success": True, 
-                    "result": "Window closed", 
-                    "error": None,
-                    "verified": verified_state["verified"],
+                    "success": closed_ok,
+                    "result": "Window closed" if closed_ok else None,
+                    "error": None if closed_ok else f"Window '{window_title}' did not close (may have unsaved changes or dialog)",
+                    "verified": closed_ok,
                     "post_state": verified_state["post_state"],
                 })
         

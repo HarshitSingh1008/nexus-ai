@@ -49,7 +49,7 @@ export default function App() {
   const [liveAvailable, setLiveAvailable] = useState(false)
   const [liveConnected, setLiveConnected] = useState(false)
   const [privateMode, setPrivateMode] = useState(false)
-  const [visionWatch, setVisionWatch] = useState(false)
+  const [visionWatch, setVisionWatch] = useState(true)
   const [handsFreeEnabled, setHandsFreeEnabled] = useState(false)
   const [constellationSources, setConstellationSources] = useState<ConstellationSource[]>([])
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([])
@@ -433,11 +433,11 @@ export default function App() {
   }
 
   const handleScreenVision = (event: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }) => {
-    // Click: one fresh JPEG. Shift/Ctrl-click: toggle 1 FPS watched vision.
+    // Click: toggle always-on EYE vision OFF/ON. Shift/Ctrl-click: send one fresh JPEG.
     if (event.shiftKey || event.ctrlKey || event.metaKey) {
-      wsRef.current?.sendScreenVision('toggle')
-    } else {
       wsRef.current?.sendScreenVision('single')
+    } else {
+      wsRef.current?.sendScreenVision('toggle')
     }
   }
 
@@ -587,7 +587,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleScreenVision}
-            title="EYE: click for one fresh screen JPEG; Shift-click toggles 1 FPS watch"
+            title="EYE: Always-On by default — click to toggle screen vision OFF/ON (Shift-click for single frame)"
             aria-label="Send screen vision frame"
             style={{
               height: '22px',

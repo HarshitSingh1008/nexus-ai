@@ -230,7 +230,7 @@ def main():
     # ─── Step 8-11: Initialize UI & Core Subsystems (Parallel for Fast Launch) ─
     overlay_proc = None
     overlay_integration = None
-    if args.ui_mode in ("web", "overlay"):
+    if args.ui_mode in ("web", "overlay") and not args.selftest and not args.health_only:
         try:
             from nexus_overlay.core_integration import get_overlay_integration
 
@@ -486,6 +486,7 @@ def main():
         required_mods = (
             "pyautogui", "pyscreeze", "pytweening", "pygetwindow", "pyperclip",
             "PIL", "win32com.client", "pythoncom", "pywintypes", "dotenv", "comtypes",
+            "requests", "huggingface_hub", "faster_whisper",
         )
         print("=== NEXUS AI --selftest ===")
         for mod_name in required_mods:
@@ -523,7 +524,7 @@ def main():
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
-    if args.ui_mode in ("web", "overlay"):
+    if args.ui_mode in ("web", "overlay") and not args.selftest and not args.health_only:
         _run_overlay_ui(
             orchestrator,
             overlay_integration,

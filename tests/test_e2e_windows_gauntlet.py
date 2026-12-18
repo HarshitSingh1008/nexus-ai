@@ -65,17 +65,31 @@ def test_e2e_screen_probe_foreground_uia():
     assert res.get("success") is True
 
 
+def _launch_and_focus_notepad():
+    """Launch Notepad and wait until it is focused in the foreground."""
+    from nexus_tools.tools.t06_desktop_automation import desktop_automation
+    from nexus_tools.tools.t32_screen_probe import screen_probe
+
+    proc = subprocess.Popen(["notepad.exe"])
+    for _ in range(10):
+        time.sleep(0.4)
+        desktop_automation(action="focus", window_title="Notepad")
+        fg = json.loads(screen_probe(action="foreground"))
+        title = str((fg.get("result") or {}).get("title") or fg.get("post_state", {}).get("title") or "").lower()
+        if "notepad" in title:
+            break
+    time.sleep(0.3)
+    return proc
+
+
 def test_e2e_notepad_launch_type_and_verify():
     """Launch notepad.exe, type 'Nexus E2E OK', verify via clipboard, and close."""
     import pyautogui
     import pyperclip
     from nexus_tools.tools.t06_desktop_automation import desktop_automation
 
-    proc = subprocess.Popen(["notepad.exe"])
+    proc = _launch_and_focus_notepad()
     try:
-        time.sleep(1.5)
-        desktop_automation(action="focus", window_title="Notepad")
-        time.sleep(0.3)
         type_res = json.loads(desktop_automation(action="type", text="Nexus E2E OK"))
         assert type_res.get("success") is True
         time.sleep(0.3)
@@ -97,6 +111,45 @@ def test_e2e_notepad_launch_type_and_verify():
             pass
 
         assert "Nexus E2E OK" in copied
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except Exception:
+            proc.kill()
+
+
+def test_e2e_notepad_operator_copy_paste_drag():
+    """Full operator workflow: type, ctrl+a, copy, end, enter, paste (doubled), and smooth Win32 drag."""
+    from nexus_tools.tools.t06_desktop_automation import desktop_automation
+
+    proc = _launch_and_focus_notepad()
+    try:
+        t_res = json.loads(desktop_automation(action="type", text="Nexus Operator E2E"))
+        assert t_res.get("success") is True
+        time.sleep(0.2)
+
+        desktop_automation(action="hotkey", text="ctrl+a")
+        time.sleep(0.1)
+        c_res = json.loads(desktop_automation(action="copy"))
+        assert c_res.get("success") is True
+        assert "Nexus Operator E2E" in (c_res.get("result") or "")
+
+        desktop_automation(action="key_press", text="right")
+        desktop_automation(action="key_press", text="enter")
+        p_res = json.loads(desktop_automation(action="paste", text="Nexus Operator E2E"))
+        assert p_res.get("success") is True
+        time.sleep(0.2)
+
+        desktop_automation(action="hotkey", text="ctrl+a")
+        time.sleep(0.1)
+        c2_res = json.loads(desktop_automation(action="copy"))
+        assert (c2_res.get("result") or "").count("Nexus Operator E2E") >= 2
+
+        d_res = json.loads(
+            desktop_automation(action="drag", start_x=200, start_y=200, end_x=380, end_y=260, duration_ms=200)
+        )
+        assert d_res.get("success") is True
     finally:
         proc.terminate()
         try:

@@ -711,6 +711,165 @@ def win32_type_unicode(text: str) -> None:
         time.sleep(0.025)
 
 
+def win32_drag(
+    start_x: int,
+    start_y: int,
+    end_x: int,
+    end_y: int,
+    button: str = "left",
+    duration_ms: int = 300,
+) -> None:
+    """Smooth interpolated Win32 SendInput mouse drag across virtual screen coordinates."""
+    if sys.platform != "win32":
+        raise RuntimeError("win32_drag is Windows-only")
+    import ctypes
+    import ctypes.wintypes as w
+    import time
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", w.LONG),
+            ("dy", w.LONG),
+            ("mouseData", w.DWORD),
+            ("dwFlags", w.DWORD),
+            ("time", w.DWORD),
+            ("dwExtraInfo", ctypes.POINTER(w.ULONG)),
+        ]
+
+    class _U(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("pad", ctypes.c_byte * 32)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", w.DWORD), ("u", _U)]
+
+    user32 = ctypes.windll.user32
+    vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+    vy = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+    vw = max(1, user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+    vh = max(1, user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+
+    def _norm(px: int, py: int) -> tuple[int, int]:
+        nx = int(((px - vx) * 65535) / vw)
+        ny = int(((py - vy) * 65535) / vh)
+        return max(0, min(65535, nx)), max(0, min(65535, ny))
+
+    MOUSEEVENTF_MOVE = 0x0001
+    MOUSEEVENTF_LEFTDOWN = 0x0002
+    MOUSEEVENTF_LEFTUP = 0x0004
+    MOUSEEVENTF_RIGHTDOWN = 0x0008
+    MOUSEEVENTF_RIGHTUP = 0x0010
+    MOUSEEVENTF_VIRTUALDESK = 0x4000
+    MOUSEEVENTF_ABSOLUTE = 0x8000
+
+    down_flag = MOUSEEVENTF_RIGHTDOWN if button == "right" else MOUSEEVENTF_LEFTDOWN
+    up_flag = MOUSEEVENTF_RIGHTUP if button == "right" else MOUSEEVENTF_LEFTUP
+    abs_flags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+
+    sx, sy = _norm(int(start_x), int(start_y))
+    ex, ey = _norm(int(end_x), int(end_y))
+
+    def _send(dx: int, dy: int, flags: int) -> None:
+        inp = INPUT(type=0, u=_U(mi=MOUSEINPUT(dx, dy, 0, flags | abs_flags, 0, None)))
+        sent = user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+        if sent < 1:
+            raise UIPIBlockedError("uipi_blocked: SendInput dropped mouse drag input")
+
+    _send(sx, sy, MOUSEEVENTF_MOVE)
+    time.sleep(0.02)
+    _send(sx, sy, down_flag)
+    steps = 20
+    step_sleep = max(0.005, (max(50, int(duration_ms)) / 1000.0) / steps)
+    for i in range(1, steps + 1):
+        ix = int(sx + (ex - sx) * (i / steps))
+        iy = int(sy + (ey - sy) * (i / steps))
+        _send(ix, iy, MOUSEEVENTF_MOVE)
+        time.sleep(step_sleep)
+    _send(ex, ey, up_flag)
+
+
+def win32_hotkey(keys: List[str]) -> None:
+    """Send a Win32 SendInput keyboard shortcut (supports Win, Ctrl, Shift, Alt, F-keys, arrows)."""
+    if sys.platform != "win32":
+        raise RuntimeError("win32_hotkey is Windows-only")
+    import ctypes
+    import ctypes.wintypes as w
+    import time
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", w.WORD),
+            ("wScan", w.WORD),
+            ("dwFlags", w.DWORD),
+            ("time", w.DWORD),
+            ("dwExtraInfo", ctypes.POINTER(w.ULONG)),
+        ]
+
+    class _U(ctypes.Union):
+        _fields_ = [("ki", KEYBDINPUT), ("pad", ctypes.c_byte * 32)]
+
+    class INPUT(ctypes.Structure):
+        _fields_ = [("type", w.DWORD), ("u", _U)]
+
+    _ALIASES = {
+        "windows": "win", "winleft": "win", "winright": "win", "super": "win", "meta": "win", "cmd": "win",
+        "control": "ctrl", "ctrlleft": "ctrl", "ctrlright": "ctrl",
+        "option": "alt", "altleft": "alt", "altright": "alt",
+        "esc": "escape", "return": "enter", "del": "delete", "bksp": "backspace", "back": "backspace",
+        "pgup": "pageup", "pgdn": "pagedown",
+    }
+    _VK_MAP = {
+        "win": 0x5B, "ctrl": 0x11, "shift": 0x10, "alt": 0x12,
+        "tab": 0x09, "enter": 0x0D, "escape": 0x1B, "space": 0x20,
+        "backspace": 0x08, "delete": 0x2E, "insert": 0x2D,
+        "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
+        "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+        "printscreen": 0x2C, "prtsc": 0x2C,
+        "f1": 0x70, "f2": 0x71, "f3": 0x72, "f4": 0x73,
+        "f5": 0x74, "f6": 0x75, "f7": 0x76, "f8": 0x77,
+        "f9": 0x78, "f10": 0x79, "f11": 0x7A, "f12": 0x7B,
+    }
+    _EXTENDED_VKS = {0x5B, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E}
+    _MODIFIERS = {"win", "ctrl", "shift", "alt"}
+
+    norm_keys = [_ALIASES.get(str(k).strip().lower(), str(k).strip().lower()) for k in keys if str(k).strip()]
+    if not norm_keys:
+        return
+
+    def _to_vk(k: str) -> int:
+        if k in _VK_MAP:
+            return _VK_MAP[k]
+        if len(k) == 1 and k.isalnum():
+            return ord(k.upper())
+        raise ValueError(f"Unsupported hotkey token: '{k}'")
+
+    user32 = ctypes.windll.user32
+
+    def _send_vk(vk: int, key_up: bool = False) -> None:
+        flags = 0x0002 if key_up else 0x0000
+        if vk in _EXTENDED_VKS:
+            flags |= 0x0001  # KEYEVENTF_EXTENDEDKEY
+        inp = INPUT(type=1, u=_U(ki=KEYBDINPUT(vk, 0, flags, 0, None)))
+        sent = user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+        if sent < 1:
+            raise UIPIBlockedError("uipi_blocked: SendInput dropped hotkey input")
+
+    mods = [k for k in norm_keys if k in _MODIFIERS]
+    mains = [k for k in norm_keys if k not in _MODIFIERS]
+
+    for m in mods:
+        _send_vk(_to_vk(m), key_up=False)
+    if mods and mains:
+        time.sleep(0.025)
+    for k in mains:
+        vk = _to_vk(k)
+        _send_vk(vk, key_up=False)
+        _send_vk(vk, key_up=True)
+    if mods:
+        time.sleep(0.025)
+        for m in reversed(mods):
+            _send_vk(_to_vk(m), key_up=True)
+
+
 # ─── win32_click_at with cursor restore ────────────────────────────────────
 
 def win32_click_at(x: int, y: int, *, double: bool = False, right: bool = False, restore_cursor: bool = True) -> None:

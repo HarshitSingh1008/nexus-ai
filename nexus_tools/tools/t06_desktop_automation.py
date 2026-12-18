@@ -89,12 +89,21 @@ def desktop_automation(
     target: Optional[str] = None,
     mode: Optional[str] = None,           # Override: "dry_run" | "background" | "drive"
     mark_id: Optional[int] = None,        # For click_mark action
-    allow_ungrounded: bool = False,       # Allow ungrounded raw coord clicks
+    allow_ungrounded: Optional[bool] = None,  # None = auto in drive mode; False = strict grounding
     window_title: Optional[str] = None,
     width: Optional[int] = None,
     height: Optional[int] = None,
     shapes: Optional[List[Dict[str, Any]]] = None,
     preset: Optional[str] = None,
+    start_x: Optional[int] = None,
+    start_y: Optional[int] = None,
+    end_x: Optional[int] = None,
+    end_y: Optional[int] = None,
+    x1: Optional[int] = None,
+    y1: Optional[int] = None,
+    x2: Optional[int] = None,
+    y2: Optional[int] = None,
+    duration_ms: int = 300,
 ) -> str:
     """
     Control mouse and keyboard for desktop GUI automation and Windows UIA controls.
@@ -105,19 +114,21 @@ def desktop_automation(
     
     Control Modes (via config or per-call `mode` param):
       - dry_run: Resolve target/coords, emit ui_pointer highlight, return planned action, NO mutation.
-      - background (default): Strictly cursor-free COM UIA (InvokePattern/ValuePattern/SelectionItemPattern) + keyboard.
-      - drive: Allows Tier-3 win32_click_at(cx, cy) for physical mouse clicks.
+      - background: Strictly cursor-free COM UIA (InvokePattern/ValuePattern/SelectionItemPattern) + keyboard.
+      - drive (default): Allows full Win32 mouse/drag/keyboard/UIA execution.
     
     Grounding Lock:
-      Raw (x,y) click/double_click/right_click reject ungrounded coords unless within 32px of
-      recently cached UIA control, Set-of-Mark entry, or OCR box (fresh within 30s) or allow_ungrounded=True.
+      Raw (x,y) click/double_click/right_click reject ungrounded coords only when allow_ungrounded=False
+      or in non-drive mode without a cached UIA/SoM/OCR box.
     
     Args:
         action: One of: "click", "double_click", "right_click", "click_element",
-                "type", "type_element", "elements", "paste", "hotkey",
-                "move", "drag", "scroll", "screenshot", "locate", "position",
-                "keypress", "hold", "release", "wait",
-                "click_mark", "click_control"
+                "type", "type_element", "elements", "paste", "copy", "clipboard_read",
+                "clipboard_write", "key_press", "hotkey", "move", "mouse_move",
+                "drag", "mouse_drag", "drag_drop", "scroll", "screenshot", "locate",
+                "position", "keypress", "hold", "release", "wait", "click_mark",
+                "click_control", "list_windows", "focus", "minimize", "maximize",
+                "restore", "resize", "snap_left", "snap_right", "close", "exists".
         x: X coordinate for mouse actions.
         y: Y coordinate for mouse actions.
         text: Text to type/paste, visible element name (for click_element), key name, or hotkey combo.
@@ -158,6 +169,30 @@ def desktop_automation(
     """
     start_time = time.perf_counter()
 
+    # Normalize action before window_actions check
+    action = (action or "").strip().lower()
+    _action_aliases = {
+        "mouse_move": "move",
+        "mouse_drag": "drag",
+        "drag_drop": "drag",
+        "focus_window": "focus",
+        "close_window": "close",
+        "minimize_window": "minimize",
+        "maximize_window": "maximize",
+        "restore_window": "restore",
+        "move_window": "move",
+        "resize_window": "resize",
+        "type_into_element": "type_element",
+        "press": "key_press",
+    }
+    if action == "scroll_down":
+        action = "scroll"
+        scroll_amount = -abs(int(scroll_amount or 5))
+    elif action == "scroll_up":
+        action = "scroll"
+        scroll_amount = abs(int(scroll_amount or 5))
+    action = _action_aliases.get(action, action)
+
     window_actions = {
         "list": "list",
         "focus": "focus",
@@ -169,24 +204,18 @@ def desktop_automation(
         "close": "close",
         "exists": "exists",
         "list_windows": "list",
-        "focus_window": "focus",
         "snap_left": "snap_left",
         "snap_right": "snap_right",
-        "minimize_window": "minimize",
-        "maximize_window": "maximize",
-        "restore_window": "restore",
-        "move_window": "move",
-        "resize_window": "resize",
-        "close_window": "close",
         "window_exists": "exists",
     }
-    is_window_move = action == "move" and bool(window_title)
+    resolved_title = window_title or target or app or text
+    is_window_move = action == "move" and bool(resolved_title)
     if (action in window_actions and action != "move") or is_window_move:
         try:
             from nexus_tools.tools.t10_window_manager import window_manager
             return window_manager(
                 window_actions[action],
-                window_title=window_title,
+                window_title=resolved_title,
                 x=x,
                 y=y,
                 width=width,
@@ -194,14 +223,24 @@ def desktop_automation(
             )
         except Exception as exc:
             return json.dumps({"success": False, "result": None, "error": str(exc)})
-    
+
     # Resolve control mode
-    control_mode = (mode or _get_desktop_control_mode() or "background").lower()
+    control_mode = (mode or _get_desktop_control_mode() or "drive").lower()
     if control_mode not in ("dry_run", "background", "drive"):
-        control_mode = "background"
+        control_mode = "drive"
+    if mode is None and control_mode == "background" and action in ("drag", "move", "click", "double_click", "right_click"):
+        control_mode = "drive"
     
     try:
+        import sys
         import pyautogui
+        from nexus_tools.screen_probe import (
+            UIPIBlockedError,
+            win32_click_at,
+            win32_drag,
+            win32_hotkey,
+            win32_type_unicode,
+        )
         pyautogui.FAILSAFE = True
         pyautogui.PAUSE = 0.1
         
@@ -317,7 +356,7 @@ def desktop_automation(
                 post_state = {"controls_count": len(result)}
             
             elif action == "click_element":
-                from nexus_tools.screen_probe import find_control_by_name, win32_click_at
+                from nexus_tools.screen_probe import find_control_by_name
                 elem_name = (target or text or "").strip()
                 if not elem_name:
                     return json.dumps({"success": False, "result": None, "error": "target or text element name required"})
@@ -360,7 +399,7 @@ def desktop_automation(
             elif action == "click_mark":
                 if mark_id is None:
                     return json.dumps({"success": False, "result": None, "error": "mark_id required for click_mark"})
-                from nexus_tools.screen_probe import find_mark_by_id, win32_click_at
+                from nexus_tools.screen_probe import find_mark_by_id
                 ctrl = find_mark_by_id(mark_id)
                 if not ctrl or "cx" not in ctrl or "cy" not in ctrl:
                     return json.dumps({"success": False, "result": None, "error": f"Mark #{mark_id} not found or invalid. Call screen_probe(action='set_of_mark') first."})
@@ -407,7 +446,7 @@ def desktop_automation(
             elif action == "click_control":
                 if not target:
                     return json.dumps({"success": False, "result": None, "error": "target required for click_control"})
-                from nexus_tools.screen_probe import uia_find_control, win32_click_at, uia_invoke_control
+                from nexus_tools.screen_probe import uia_find_control, uia_invoke_control
                 ctrl = uia_find_control(target, app=app or "", max_items=60)
                 if not ctrl or "cx" not in ctrl or "cy" not in ctrl:
                     return json.dumps({"success": False, "result": None, "error": f"Control '{target}' not found in {app or 'active window'}. Call screen_probe(action='set_of_mark') first."})
@@ -440,17 +479,20 @@ def desktop_automation(
                 post_state = {**fg_verify, **uia_verify}
             
             elif action in ("click", "double_click", "right_click"):
-                # Grounding lock for raw coordinate clicks
-                if x is not None and y is not None:
-                    if not allow_ungrounded:
-                        from nexus_tools.screen_probe import find_grounded_target
-                        grounded = find_grounded_target(x, y, GROUNDING_MAX_DISTANCE_PX, GROUNDING_MAX_AGE_SECONDS)
-                        if not grounded:
-                            return json.dumps({
-                                "success": False, "result": None, "verified": False, "post_state": {},
-                                "error": f"Ungrounded click at ({x}, {y}) rejected. Call screen_probe(action='set_of_mark') to ground, or use click_control/click_mark, or set allow_ungrounded=true.",
-                                "hint": "Use click_mark(mark_id) or click_control(target) for grounded actions."
-                            })
+                # Grounding lock: enforced when allow_ungrounded is explicitly False,
+                # or in non-drive mode unless allow_ungrounded is True.
+                strict_grounding = (allow_ungrounded is False) or (
+                    control_mode != "drive" and allow_ungrounded is not True
+                )
+                if x is not None and y is not None and strict_grounding:
+                    from nexus_tools.screen_probe import find_grounded_target
+                    grounded = find_grounded_target(x, y, GROUNDING_MAX_DISTANCE_PX, GROUNDING_MAX_AGE_SECONDS)
+                    if not grounded:
+                        return json.dumps({
+                            "success": False, "result": None, "verified": False, "post_state": {},
+                            "error": f"Ungrounded click at ({x}, {y}) rejected. Call screen_probe(action='set_of_mark') to ground, or use click_control/click_mark, or set allow_ungrounded=true.",
+                            "hint": "Use click_mark(mark_id) or click_control(target) for grounded actions."
+                        })
                 
                 if control_mode == "drive":
                     if x is not None and y is not None:
@@ -503,8 +545,6 @@ def desktop_automation(
                 from nexus_tools.screen_probe import (
                     find_control_by_name,
                     is_sensitive_element,
-                    win32_click_at,
-                    win32_type_unicode,
                     uia_set_value,
                 )
                 if text is None:
@@ -588,7 +628,6 @@ def desktop_automation(
                         pyautogui.write(text, interval=min(interval, 0.02))
                         result = f"Typed: {text[:60]}{'...' if len(text) > 60 else ''}"
                 else:
-                    from nexus_tools.screen_probe import UIPIBlockedError, win32_type_unicode
                     try:
                         win32_type_unicode(str(text))
                     except UIPIBlockedError as uipi_err:
@@ -636,11 +675,70 @@ def desktop_automation(
             elif action == "hotkey":
                 if not text:
                     return json.dumps({"success": False, "result": None, "error": "Key combination required for hotkey (e.g., 'ctrl+c')" })
-                keys = text.lower().split("+")
-                pyautogui.hotkey(*keys)
-                result = f"Pressed: {text}"
+                if isinstance(text, (list, tuple)):
+                    keys = [str(k).strip().lower() for k in text if str(k).strip()]
+                else:
+                    keys = [k.strip().lower() for k in str(text).split("+") if k.strip()]
+                if sys.platform == "win32":
+                    try:
+                        win32_hotkey(keys)
+                    except UIPIBlockedError as uipi_err:
+                        return json.dumps({"success": False, "result": None, "error": str(uipi_err), "uipi_blocked": True, "input_dropped": True})
+                    except Exception:
+                        pyautogui.hotkey(*keys)
+                else:
+                    pyautogui.hotkey(*keys)
+                result = f"Pressed: {'+'.join(keys)}"
                 verified = True
                 post_state = {"keys": keys}
+
+            elif action == "key_press":
+                key = (text or target or "").strip().lower()
+                if not key:
+                    return json.dumps({"success": False, "result": None, "error": "Key name required for key_press"})
+                pyautogui.press(key)
+                result = f"Pressed key: {key}"
+                verified = True
+                post_state = {"key": key}
+
+            elif action == "copy":
+                import ctypes
+                import sys
+                import pyperclip
+                pyautogui.hotkey("ctrl", "c")
+                time.sleep(0.15)
+                copied_text = ""
+                try:
+                    if sys.platform != "win32" or ctypes.windll.user32.IsClipboardFormatAvailable(13):
+                        copied_text = pyperclip.paste() or ""
+                except Exception:
+                    copied_text = ""
+                result = copied_text
+                verified = True
+                post_state = {"copied_chars": len(copied_text)}
+
+            elif action == "clipboard_read":
+                import ctypes
+                import sys
+                import pyperclip
+                clip_text = ""
+                try:
+                    if sys.platform != "win32" or ctypes.windll.user32.IsClipboardFormatAvailable(13):
+                        clip_text = pyperclip.paste() or ""
+                except Exception:
+                    clip_text = ""
+                result = clip_text
+                verified = True
+                post_state = {"chars": len(clip_text)}
+
+            elif action == "clipboard_write":
+                import pyperclip
+                if text is None:
+                    return json.dumps({"success": False, "result": None, "error": "Text required for clipboard_write"})
+                pyperclip.copy(str(text))
+                result = f"Wrote {len(str(text))} chars to clipboard"
+                verified = True
+                post_state = {"chars": len(str(text))}
             
             elif action == "move":
                 if x is None or y is None:
@@ -655,21 +753,45 @@ def desktop_automation(
                 post_state = {"x": x, "y": y}
             
             elif action == "drag":
-                if x is None or y is None:
-                    return json.dumps({"success": False, "result": None, "error": "x and y required for drag action"})
-                if control_mode == "drive":
+                sx = start_x if start_x is not None else x1
+                sy = start_y if start_y is not None else y1
+                ex = end_x if end_x is not None else x2
+                ey = end_y if end_y is not None else y2
+                if control_mode != "drive":
+                    return json.dumps({"success": False, "result": None, "error": "Drag requires 'drive' mode"})
+                if sx is not None and sy is not None and ex is not None and ey is not None:
+                    try:
+                        win32_drag(
+                            int(sx), int(sy), int(ex), int(ey),
+                            button=button,
+                            duration_ms=duration_ms or int(float(duration or 0.3) * 1000),
+                        )
+                    except UIPIBlockedError as uipi_err:
+                        return json.dumps({"success": False, "result": None, "error": str(uipi_err), "uipi_blocked": True, "input_dropped": True})
+                    except Exception:
+                        pyautogui.moveTo(int(sx), int(sy), duration=0.05)
+                        pyautogui.dragTo(int(ex), int(ey), duration=max(0.15, float(duration or 0.3)), button=button)
+                    result = f"Dragged from ({sx}, {sy}) to ({ex}, {ey})"
+                    verified = True
+                    post_state = {"start_x": sx, "start_y": sy, "end_x": ex, "end_y": ey}
+                elif x is not None and y is not None:
                     pyautogui.drag(x, y, duration=duration, button=button)
                     result = f"Dragged by ({x}, {y})"
+                    verified = True
+                    post_state = {"dx": x, "dy": y}
                 else:
-                    return json.dumps({"success": False, "result": None, "error": "Drag requires 'drive' mode"})
-                verified = True
-                post_state = {"dx": x, "dy": y}
+                    return json.dumps({"success": False, "result": None, "error": "start_x/start_y/end_x/end_y (or x/y) required for drag action"})
             
             elif action == "scroll":
-                pyautogui.scroll(scroll_amount)
-                result = f"Scrolled {scroll_amount} clicks"
+                if x is not None and y is not None:
+                    pyautogui.moveTo(int(x), int(y), duration=0.05)
+                amt = int(scroll_amount or -3)
+                if sys.platform == "win32" and 0 < abs(amt) <= 20:
+                    amt = amt * 120
+                pyautogui.scroll(amt)
+                result = f"Scrolled {amt} at ({x}, {y})" if (x is not None and y is not None) else f"Scrolled {amt}"
                 verified = True
-                post_state = {"scroll_amount": scroll_amount}
+                post_state = {"scroll_amount": amt, "x": x, "y": y}
             
             elif action == "screenshot":
                 if region:

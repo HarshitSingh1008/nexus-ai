@@ -682,7 +682,7 @@ class ToolRegistry(ServiceBase):
         risk = ActionRiskClassifier.classify(tool_name, action)
         
         # Get approval mode from settings
-        approval_mode = "balanced"
+        approval_mode = "delete_only"
         try:
             from nexus_config.runtime_spec import load_runtime_spec
             spec = load_runtime_spec()
@@ -690,7 +690,9 @@ class ToolRegistry(ServiceBase):
         except Exception:
             pass
         
-        needs_approval = ActionRiskClassifier.requires_approval(tool_name, action, approval_mode)
+        needs_approval = ActionRiskClassifier.requires_approval(
+            tool_name, action, approval_mode, tool_input=tool_input
+        )
         
         # Check if approval needed
         if needs_approval:

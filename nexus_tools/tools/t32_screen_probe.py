@@ -77,10 +77,20 @@ def screen_probe(
             res = ocr_screen_image(image_path=image_path, with_words=with_words)
             ok = "error" not in res
             return json.dumps({"success": ok, "result": res if ok else None, "error": res.get("error")})
-        if act == "find_text":
-            res = find_text_on_screen(query=query, image_path=image_path)
-            ok = "error" not in res
-            return json.dumps({"success": ok, "result": res if ok else None, "error": res.get("error")})
+        if act in ("find_text", "query", "search", "find"):
+            if (query or "").strip():
+                res = find_text_on_screen(query=query, image_path=image_path)
+                ok = "error" not in res
+                return json.dumps({"success": ok, "result": res if ok else None, "error": res.get("error")})
+            res = see_screen(
+                max_items=max_items,
+                include_ocr=True,
+                with_words=with_words,
+                include_text=True,
+                target_provider=target_provider,
+            )
+            ok = not res.get("blocked")
+            return json.dumps({"success": ok, "result": res, "error": res.get("error")})
         if act == "set_of_mark":
             res = build_set_of_mark(max_elements=max_elements)
             if "error" in res:

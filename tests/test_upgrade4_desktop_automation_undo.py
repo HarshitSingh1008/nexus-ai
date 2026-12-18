@@ -295,7 +295,7 @@ def test_runtime_spec_desktop_control_mode():
     spec = AgentsSpec()
     assert hasattr(spec, "desktop_control_mode")
     assert spec.desktop_control_mode in ("dry_run", "background", "drive")
-    assert spec.desktop_control_mode == "background"  # Default
+    assert spec.desktop_control_mode == "drive"  # Default
 
 
 # ─── Test Registry Valid Actions ────────────────────────────────────────────

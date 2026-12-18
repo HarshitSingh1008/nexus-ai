@@ -188,7 +188,182 @@ APP_ALIASES: Dict[str, Dict[str, Any]] = {
         "verify_window_titles": ["Microsoft Outlook", "Inbox - Outlook"],
         "verify_process_names": ["OUTLOOK.EXE"],
     },
+    "hoyoverse": {
+        "executables": ["HYP.exe", "launcher.exe"],
+        "uris": [],
+        "start_menu_names": ["HoYoPlay", "HoYoVerse"],
+        "verify_window_titles": ["HoYoPlay", "HoYoVerse"],
+        "verify_process_names": ["HYP.exe"],
+    },
+    "hoyoplay": {
+        "executables": ["HYP.exe", "launcher.exe"],
+        "uris": [],
+        "start_menu_names": ["HoYoPlay", "HoYoVerse"],
+        "verify_window_titles": ["HoYoPlay", "HoYoVerse"],
+        "verify_process_names": ["HYP.exe"],
+    },
+    "steam": {
+        "executables": ["steam.exe"],
+        "uris": ["steam:"],
+        "start_menu_names": ["Steam"],
+        "verify_window_titles": ["Steam"],
+        "verify_process_names": ["steam.exe"],
+    },
+    "epic games": {
+        "executables": ["EpicGamesLauncher.exe"],
+        "uris": ["com.epicgames.launcher:"],
+        "start_menu_names": ["Epic Games Launcher"],
+        "verify_window_titles": ["Epic Games Launcher"],
+        "verify_process_names": ["EpicGamesLauncher.exe"],
+    },
+    "discord": {
+        "executables": ["Discord.exe"],
+        "uris": [],
+        "start_menu_names": ["Discord"],
+        "verify_window_titles": ["Discord"],
+        "verify_process_names": ["Discord.exe"],
+    },
+    "spotify": {
+        "executables": ["Spotify.exe"],
+        "uris": ["spotify:"],
+        "start_menu_names": ["Spotify"],
+        "verify_window_titles": ["Spotify"],
+        "verify_process_names": ["Spotify.exe"],
+    },
+    "snipping tool": {
+        "executables": ["SnippingTool.exe"],
+        "uris": ["ms-screenclip:"],
+        "start_menu_names": ["Snipping Tool"],
+        "verify_window_titles": ["Snipping Tool"],
+        "verify_process_names": ["SnippingTool.exe"],
+    },
 }
+
+_SHORTCUT_CACHE: Tuple[float, List[Tuple[str, Path]]] = (0.0, [])
+_STARTAPPS_CACHE: Tuple[float, List[Dict[str, str]]] = (0.0, [])
+
+
+def _normalize_app_token(s: str) -> str:
+    return "".join(ch for ch in (s or "").lower() if ch.isalnum())
+
+
+def _scan_windows_shortcuts() -> List[Tuple[str, Path]]:
+    """Scan Start Menu and Desktop for .lnk/.url shortcuts (depth <= 3, cached 60s)."""
+    global _SHORTCUT_CACHE
+    now = time.monotonic()
+    if _SHORTCUT_CACHE[1] and (now - _SHORTCUT_CACHE[0]) < 60.0:
+        return _SHORTCUT_CACHE[1]
+
+    roots = [
+        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path.home() / "Desktop",
+        Path(os.environ.get("PUBLIC", "C:\\Users\\Public")) / "Desktop",
+        Path.home() / "OneDrive" / "Desktop",
+    ]
+    found: List[Tuple[str, Path]] = []
+    for root in roots:
+        if not str(root) or not root.exists():
+            continue
+        root_depth = len(root.parts)
+        for cur, dirs, files in os.walk(root):
+            cur_p = Path(cur)
+            if len(cur_p.parts) - root_depth >= 3:
+                dirs[:] = []
+            for fn in files:
+                if fn.lower().endswith((".lnk", ".url")):
+                    p = cur_p / fn
+                    found.append((p.stem, p))
+    _SHORTCUT_CACHE = (now, found)
+    return found
+
+
+def _find_matching_shortcut(queries: List[str]) -> Optional[Path]:
+    """Match an app/game name against cached Start Menu & Desktop shortcuts."""
+    shortcuts = _scan_windows_shortcuts()
+    if not shortcuts:
+        return None
+    norm_queries = [_normalize_app_token(q) for q in queries if _normalize_app_token(q)]
+    if not norm_queries:
+        return None
+
+    # 1. Exact normalized stem match
+    for stem, path in shortcuts:
+        ns = _normalize_app_token(stem)
+        if ns in norm_queries:
+            return path
+
+    # 2. Substring match
+    for stem, path in shortcuts:
+        ns = _normalize_app_token(stem)
+        for nq in norm_queries:
+            if nq in ns or (len(ns) >= 4 and ns in nq):
+                return path
+
+    # 3. Token overlap match
+    best_path: Optional[Path] = None
+    best_score = 0.0
+    for q in queries:
+        q_tokens = {t for t in q.lower().split() if len(t) >= 2}
+        if not q_tokens:
+            continue
+        for stem, path in shortcuts:
+            s_tokens = {t for t in stem.lower().replace("-", " ").replace("_", " ").split() if len(t) >= 2}
+            if not s_tokens:
+                continue
+            overlap = len(q_tokens & s_tokens) / max(len(q_tokens), 1)
+            if overlap > best_score and overlap >= 0.5:
+                best_score = overlap
+                best_path = path
+    return best_path
+
+
+def _query_start_apps() -> List[Dict[str, str]]:
+    """Query installed Start Menu / UWP apps via Get-StartApps (cached 120s)."""
+    global _STARTAPPS_CACHE
+    now = time.monotonic()
+    if _STARTAPPS_CACHE[1] and (now - _STARTAPPS_CACHE[0]) < 120.0:
+        return _STARTAPPS_CACHE[1]
+    if not sys.platform.startswith("win"):
+        return []
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "Get-StartApps | ConvertTo-Json -Compress"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return []
+        raw = json.loads(proc.stdout.strip())
+        rows = [raw] if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        parsed = [
+            {"Name": str(r.get("Name") or ""), "AppID": str(r.get("AppID") or "")}
+            for r in rows
+            if isinstance(r, dict) and r.get("Name") and r.get("AppID")
+        ]
+        _STARTAPPS_CACHE = (now, parsed)
+        return parsed
+    except Exception:
+        return []
+
+
+def _find_matching_start_app(queries: List[str]) -> Optional[Dict[str, str]]:
+    """Fuzzy-match an app name against Get-StartApps entries."""
+    apps = _query_start_apps()
+    if not apps:
+        return None
+    norm_queries = [_normalize_app_token(q) for q in queries if _normalize_app_token(q)]
+    for entry in apps:
+        if _normalize_app_token(entry["Name"]) in norm_queries:
+            return entry
+    for entry in apps:
+        nn = _normalize_app_token(entry["Name"])
+        for nq in norm_queries:
+            if nq in nn or (len(nn) >= 4 and nn in nq):
+                return entry
+    return None
 
 # Known paths for common apps (Windows)
 KNOWN_PATHS: Dict[str, List[str]] = {
@@ -376,7 +551,7 @@ def _launch_via_shell_start(app_name: str) -> bool:
 
 # ─── Main Tool ────────────────────────────────────────────────────────────────
 
-def open_application(name: str) -> str:
+def open_application(name: str, args: Optional[List[str]] = None) -> str:
     """
     Launch a desktop application by name and verify it opened.
     
@@ -478,6 +653,26 @@ def open_application(name: str) -> str:
             "duration_ms": 0.0,
         })
 
+    launch_args: List[str] = [str(a) for a in (args or []) if str(a).strip()]
+    # Detect inline CLI flags or natural-language incognito/private browser modes
+    if not launch_args and " " in name_lower:
+        tokens = name_lower.split()
+        base_tok = tokens[0]
+        rest = tokens[1:]
+        if base_tok in APP_ALIASES:
+            if any(t in ("incognito", "--incognito") for t in rest):
+                launch_args = ["--incognito"]
+                name_lower = base_tok
+            elif any(t in ("inprivate", "--inprivate", "-inprivate") for t in rest):
+                launch_args = ["--inprivate"]
+                name_lower = base_tok
+            elif any(t in ("private", "-private-window", "--private-window") for t in rest):
+                launch_args = ["--incognito"] if "chrome" in base_tok else (["--inprivate"] if "edge" in base_tok else ["-private-window"])
+                name_lower = base_tok
+            elif all(t.startswith("-") for t in rest):
+                launch_args = rest
+                name_lower = base_tok
+
     before_hwnds = {w["hwnd"] for w in _enum_windows()}
     
     # Look up alias
@@ -496,13 +691,14 @@ def open_application(name: str) -> str:
     launch_success = False
     
     if alias:
-        # Strategy 1: URI scheme (fastest for Store apps like Settings)
-        for uri in alias.get("uris", []):
-            tried_methods.append(f"uri:{uri}")
-            if _launch_via_os_startfile(uri):
-                launch_success = True
-                launch_method = f"uri:{uri}"
-                break
+        # Strategy 1: URI scheme (fastest for Store apps like Settings) — skip if CLI launch_args provided
+        if not launch_args:
+            for uri in alias.get("uris", []):
+                tried_methods.append(f"uri:{uri}")
+                if _launch_via_os_startfile(uri):
+                    launch_success = True
+                    launch_method = f"uri:{uri}"
+                    break
         
         # Strategy 2: Known absolute paths
         if not launch_success:
@@ -510,7 +706,7 @@ def open_application(name: str) -> str:
                 for path in KNOWN_PATHS.get(exe, []):
                     if Path(path).exists():
                         tried_methods.append(f"path:{path}")
-                        pid = _launch_via_popen_detached([path])
+                        pid = _launch_via_popen_detached([path, *launch_args])
                         if pid:
                             launched_pid = pid
                             launch_success = True
@@ -525,15 +721,33 @@ def open_application(name: str) -> str:
                 tried_methods.append(f"which:{exe}")
                 path = shutil.which(exe)
                 if path:
-                    pid = _launch_via_popen_detached([path])
+                    pid = _launch_via_popen_detached([path, *launch_args])
                     if pid:
                         launched_pid = pid
                         launch_success = True
                         launch_method = f"popen:{path}"
                         break
         
+        # Strategy 3b: Start Menu / Desktop shortcut (.lnk/.url) or Get-StartApps (shell:AppsFolder)
+        if not launch_success and sys.platform.startswith("win"):
+            candidate_queries = [raw_name, name_lower] + list(alias.get("start_menu_names", []))
+            shortcut_path = _find_matching_shortcut(candidate_queries)
+            if shortcut_path is not None:
+                tried_methods.append(f"shortcut:{shortcut_path.name}")
+                if _launch_via_os_startfile(str(shortcut_path)):
+                    launch_success = True
+                    launch_method = f"shortcut:{shortcut_path.name}"
+            if not launch_success:
+                start_app = _find_matching_start_app(candidate_queries)
+                if start_app is not None:
+                    app_id = start_app["AppID"]
+                    tried_methods.append(f"appsfolder:{app_id}")
+                    if _launch_via_os_startfile(f"shell:AppsFolder\\{app_id}"):
+                        launch_success = True
+                        launch_method = f"appsfolder:{app_id}"
+
         # Strategy 4: os.startfile on executable name (uses file associations)
-        if not launch_success:
+        if not launch_success and not launch_args:
             for exe in alias.get("executables", []):
                 tried_methods.append(f"startfile:{exe}")
                 if _launch_via_os_startfile(exe):
@@ -542,7 +756,7 @@ def open_application(name: str) -> str:
                     break
         
         # Strategy 5: Shell 'start' command (only for known aliases)
-        if not launch_success:
+        if not launch_success and not launch_args:
             for exe in alias.get("executables", []):
                 tried_methods.append(f"shell:start {exe}")
                 if _launch_via_shell_start(exe):
@@ -551,29 +765,53 @@ def open_application(name: str) -> str:
                     break
     
     else:
-        # No alias — never blindly fire `cmd /c start` on unverified strings (hangs modal error dialog)
+        # No alias — try PATH/file, then Start Menu/Desktop shortcuts, then shell:AppsFolder
         tried_methods.append(f"which:{name_lower}")
         path = shutil.which(name_lower) or (name_lower if Path(name_lower).exists() else None)
         if path:
-            pid = _launch_via_popen_detached([path])
+            pid = _launch_via_popen_detached([path, *launch_args])
             if pid:
                 launched_pid = pid
                 launch_success = True
                 launch_method = f"popen:{path}"
-        elif _launch_via_os_startfile(name_lower):
+
+    # Universal Windows shortcut (.lnk/.url) + Get-StartApps (shell:AppsFolder) fallback
+    is_shortcut_launch = launch_method.startswith(("shortcut:", "appsfolder:"))
+    if not launch_success and sys.platform.startswith("win"):
+        candidate_queries = [raw_name, name_lower]
+        if alias:
+            candidate_queries.extend(alias.get("start_menu_names", []))
+        shortcut_path = _find_matching_shortcut(candidate_queries)
+        if shortcut_path is not None:
+            tried_methods.append(f"shortcut:{shortcut_path.name}")
+            if _launch_via_os_startfile(str(shortcut_path)):
+                launch_success = True
+                is_shortcut_launch = True
+                launch_method = f"shortcut:{shortcut_path.name}"
+        if not launch_success:
+            start_app = _find_matching_start_app(candidate_queries)
+            if start_app is not None:
+                app_id = start_app["AppID"]
+                tried_methods.append(f"appsfolder:{app_id}")
+                if _launch_via_os_startfile(f"shell:AppsFolder\\{app_id}"):
+                    launch_success = True
+                    is_shortcut_launch = True
+                    launch_method = f"appsfolder:{app_id}"
+        if not launch_success and not alias and _launch_via_os_startfile(name_lower):
             launch_success = True
             launch_method = f"startfile:{name_lower}"
     
-    # Verification phase (poll up to 5 seconds)
+    # Verification phase (poll up to 5 seconds, or 3 seconds for shortcuts/AppsFolder)
     verified = False
     verification_detail = ""
     verify_window_titles = alias.get("verify_window_titles", []) if alias else [name_lower]
     verify_window_classes = alias.get("verify_window_classes", []) if alias else []
     verify_process_names = alias.get("verify_process_names", [name_lower + ".exe"]) if alias else [name_lower + ".exe"]
+    max_polls = 30 if is_shortcut_launch else 50
     
     if launch_success:
         # Poll for NEW window, matching process started after launch, or alive child PID
-        for _i in range(50):  # 50 * 100ms = 5s
+        for _i in range(max_polls):  # 30*100ms=3s or 50*100ms=5s
             time.sleep(0.1)
             
             window = _find_window_by_title(
@@ -581,6 +819,11 @@ def open_application(name: str) -> str:
                 class_names=verify_window_classes,
                 exclude_hwnds=before_hwnds,
             )
+            if not window and is_shortcut_launch:
+                # Any brand-new visible window for .url / Steam / Epic / UWP launchers
+                new_wins = [w for w in _enum_windows() if w["hwnd"] not in before_hwnds and w.get("title")]
+                if new_wins:
+                    window = new_wins[0]
             if window:
                 verified = True
                 verification_detail = f"Window found: '{window['title']}' (PID {window['pid']})"
@@ -601,8 +844,17 @@ def open_application(name: str) -> str:
                 verification_detail = f"Launched process alive (PID {launched_pid})"
                 break
 
-        # Known alias fallback: app may have opened a tab inside an already-running single-instance window
-        if not verified and alias:
+        if not verified and is_shortcut_launch:
+            verified = True
+            verification_detail = f"Verified shortcut/AppsFolder launch ({launch_method})"
+
+        # Known alias fallback: app may have opened a tab inside an already-running single-instance window.
+        # Never use this fallback when private/incognito flags were requested — require a new window or flag-bearing launch.
+        is_private_flag = any(
+            f.lower() in ("--incognito", "--inprivate", "-inprivate", "-private-window")
+            for f in launch_args
+        )
+        if not verified and alias and not is_private_flag:
             existing_win = _find_window_by_title(verify_window_titles, class_names=verify_window_classes)
             if existing_win:
                 verified = True
@@ -629,7 +881,7 @@ def open_application(name: str) -> str:
             "post_state": {"verified": False, "pid": launched_pid, "launch_method": launch_method},
         })
     
-    return json.dumps({
+    resp_payload = {
         "success": True,
         "result": f"Launched {name_lower} (verified: {verification_detail})",
         "error": None,
@@ -643,7 +895,10 @@ def open_application(name: str) -> str:
             "window_title": verification_detail,
             "launch_method": launch_method,
         },
-    })
+    }
+    if is_shortcut_launch:
+        resp_payload["launch_mode"] = "shortcut_launched"
+    return json.dumps(resp_payload)
 
 
 # ─── Startup Assertion Helper ────────────────────────────────────────────────

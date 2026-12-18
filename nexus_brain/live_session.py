@@ -80,9 +80,13 @@ LOCAL_FUNCTION_TOOLS = (
 )
 
 TOOL_DESCRIPTIONS = {
-    "open_application": "Open an installed application or URL in the default browser.",
-    "window_manager": "List, focus, minimize, maximize, move, or close desktop windows.",
-    "desktop_automation": "Control the desktop with safe keyboard, mouse, and hotkey actions.",
+    "open_application": "Open an installed application or URL in the default browser (supports optional CLI args and incognito/private browser modes).",
+    "desktop_automation": (
+        "Control the Windows desktop: mouse (click, double_click, right_click, mouse_move, drag, scroll), "
+        "keyboard (type, key_press, hotkey), clipboard (copy, paste, clipboard_read, clipboard_write), "
+        "UIA controls (click_control, type_element), and windows (list_windows, focus, minimize, maximize, "
+        "restore, move, resize, snap_left, snap_right, close)."
+    ),
     "screen_probe": "Inspect UIA/OCR screen state, or send an explicit Live vision frame.",
     "file_manager": "Read, write, search, list, patch, and manage local files.",
     "run_system_command": "Run a whitelisted system command with strict validation.",
@@ -122,7 +126,7 @@ class LiveRuntimeConfig:
     voice: str = "Puck"
     thinking_level: str = "MINIMAL"
     affective_dialog: bool = False
-    vision_enabled: bool = False
+    vision_enabled: bool = True
     proactive_video_enabled: bool = True
     google_search_grounding: bool = False
     silence_stop_s: float = 0.8
@@ -162,7 +166,7 @@ class LiveRuntimeConfig:
             voice=str(getattr(live, "voice", "Puck") or "Puck"),
             thinking_level=str(getattr(live, "thinking_level", "MINIMAL") or "MINIMAL").upper(),
             affective_dialog=bool(getattr(live, "affective_dialog", False)),
-            vision_enabled=bool(getattr(live, "vision_enabled", False)),
+            vision_enabled=bool(getattr(live, "vision_enabled", True)),
             proactive_video_enabled=bool(getattr(live, "proactive_video_enabled", True)),
             google_search_grounding=bool(
                 getattr(live, "google_search_grounding", False)
@@ -273,7 +277,23 @@ def build_system_instruction() -> str:
     except Exception:
         pass
 
-    parts = [persona, f"CURRENT LOCAL DATE/TIME/TIMEZONE: {when}"]
+    parts = [
+        persona,
+        (
+            "ACTIVE HANDS-ON WINDOWS OPERATOR POLICY:\n"
+            "- Screen vision (EYE) is active by default unless the user explicitly toggles EYE off or enables private mode.\n"
+            "- You have full direct Windows desktop control via `desktop_automation` (click, double_click, right_click, "
+            "mouse_move, drag, type, key_press, hotkey, copy, paste, clipboard_read, clipboard_write, scroll, focus_window, "
+            "click_element, type_into_element) and `screen_probe`.\n"
+            "- NEVER tell the user 'I cannot draw/click/drag/copy/paste that, please do it yourself' unless a tool "
+            "explicitly returned `uipi_blocked` (elevated Admin/UAC window) or the user explicitly disabled EYE / enabled private mode.\n"
+            "- STRICT TRUTHFULNESS & EXECUTION RULE: NEVER claim you opened, closed, clicked, dragged, typed, or modified "
+            "anything unless you actually called the tool in this turn AND received `success: true` in the tool response. "
+            "If a tool returns `success: false`, tell the user what failed or immediately try an alternate tool/method (e.g., `screen_probe` + `desktop_automation`).\n"
+            "- Always complete multi-step GUI workflows end-to-end: observe screen -> execute click/drag/type/copy/paste -> verify."
+        ),
+        f"CURRENT LOCAL DATE/TIME/TIMEZONE: {when}",
+    ]
     if memory_lines:
         parts.append(
             "COMPACT PERSISTENT MEMORY (use only when relevant):\n" + "\n".join(memory_lines)
@@ -461,6 +481,7 @@ class GeminiLiveSession:
         # Vision watch flags (Upgrade #4: EYE frame diffing + rollover)
         self._vision_watch = False
         self._vision_watch_enabled = False  # Persistent flag across rollover
+        self._eye_muted_by_user = False
         self._video_session_started_at: Optional[float] = None  # monotonic time of first video frame
         self._last_sent_thumbnail: Optional[Any] = None  # 64x36 grayscale for diffing
         
@@ -664,6 +685,8 @@ class GeminiLiveSession:
         self._ensure_output_stream()
         self._receive_task = asyncio.create_task(self._receive_loop(), name="nexus-live-receive")
         self._audio_task = asyncio.create_task(self._audio_pump_loop(), name="nexus-live-audio")
+        if self.config.vision_enabled and not self._private_mode and not getattr(self, "_eye_muted_by_user", False):
+            await self.set_vision_watch(True)
         self._emit_status()
         logger.info("Gemini Live connected (%s, voice=%s)", self._active_model, self.config.voice)
         return True
@@ -1018,6 +1041,23 @@ class GeminiLiveSession:
 
     async def _extract_memory(self, user: str, assistant: str) -> None:
         try:
+            u_clean = (user or "").strip()
+            if len(u_clean) < 20:
+                return
+            if os.environ.get("NEXUS_LIVE_BG_MEMORY", "1") == "0":
+                return
+            u_low = u_clean.lower()
+            _FACT_SIGNALS = (
+                "my ", "i am ", "i'm ", "i live", "i like", "i prefer",
+                "remember", "call me", "work at", "study ", "my name",
+            )
+            if not any(sig in u_low for sig in _FACT_SIGNALS):
+                return
+            now = time.monotonic()
+            last = getattr(self, "_last_memory_extract_at", 0.0)
+            if now - last < 30.0:
+                return
+            self._last_memory_extract_at = now
             from nexus_memory.fact_extractor import FactExtractor
             from nexus_memory.user_profile import get_user_profile
 
@@ -1096,6 +1136,7 @@ class GeminiLiveSession:
             result = {"success": False, "error": str(exc)}
 
         duration_ms = (time.perf_counter() - started) * 1000.0
+        logger.info("Live tool call: %s(%s) -> status=%s (%.0fms)", name, list(args.keys()), status, duration_ms)
         self._emit("on_tool_event", name, status, duration_ms)
         try:
             from nexus_memory.memory_store import get_memory_store
@@ -1764,6 +1805,7 @@ class GeminiLiveSession:
             return False
 
     async def set_vision_watch(self, enabled: bool) -> bool:
+        self._eye_muted_by_user = not bool(enabled)
         enabled = (
             bool(enabled) and not self._private_mode and self._session is not None
         )

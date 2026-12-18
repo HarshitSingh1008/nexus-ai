@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import threading
 import uuid
@@ -117,6 +118,9 @@ class ActionRiskClassifier:
             "controls": RiskLevel.READ_ONLY,
             "ocr": RiskLevel.READ_ONLY,
             "find_text": RiskLevel.READ_ONLY,
+            "query": RiskLevel.READ_ONLY,
+            "search": RiskLevel.READ_ONLY,
+            "find": RiskLevel.READ_ONLY,
             "privacy_check": RiskLevel.READ_ONLY,
             "set_of_mark": RiskLevel.READ_ONLY,
         },
@@ -132,28 +136,46 @@ class ActionRiskClassifier:
             "wait": RiskLevel.READ_ONLY,
             "hotkey": RiskLevel.REVERSIBLE_WRITE,
             "move": RiskLevel.REVERSIBLE_WRITE,
+            "mouse_move": RiskLevel.REVERSIBLE_WRITE,
             "drag": RiskLevel.REVERSIBLE_WRITE,
+            "mouse_drag": RiskLevel.REVERSIBLE_WRITE,
+            "drag_drop": RiskLevel.REVERSIBLE_WRITE,
             "scroll": RiskLevel.REVERSIBLE_WRITE,
+            "scroll_down": RiskLevel.REVERSIBLE_WRITE,
+            "scroll_up": RiskLevel.REVERSIBLE_WRITE,
+            "press": RiskLevel.REVERSIBLE_WRITE,
             "screenshot": RiskLevel.READ_ONLY,
             "locate": RiskLevel.READ_ONLY,
             "position": RiskLevel.READ_ONLY,
+            "copy": RiskLevel.REVERSIBLE_WRITE,
+            "clipboard_read": RiskLevel.READ_ONLY,
+            "clipboard_write": RiskLevel.REVERSIBLE_WRITE,
             "keypress": RiskLevel.REVERSIBLE_WRITE,
+            "key_press": RiskLevel.REVERSIBLE_WRITE,
             "hold": RiskLevel.REVERSIBLE_WRITE,
             "release": RiskLevel.REVERSIBLE_WRITE,
             "click_mark": RiskLevel.REVERSIBLE_WRITE,
             "click_control": RiskLevel.REVERSIBLE_WRITE,
+            "type_into_element": RiskLevel.REVERSIBLE_WRITE,
             "list": RiskLevel.READ_ONLY,
             "list_windows": RiskLevel.READ_ONLY,
             "exists": RiskLevel.READ_ONLY,
             "window_exists": RiskLevel.READ_ONLY,
             "focus": RiskLevel.REVERSIBLE_WRITE,
+            "focus_window": RiskLevel.REVERSIBLE_WRITE,
             "snap_left": RiskLevel.REVERSIBLE_WRITE,
             "snap_right": RiskLevel.REVERSIBLE_WRITE,
             "minimize": RiskLevel.REVERSIBLE_WRITE,
+            "minimize_window": RiskLevel.REVERSIBLE_WRITE,
             "maximize": RiskLevel.REVERSIBLE_WRITE,
+            "maximize_window": RiskLevel.REVERSIBLE_WRITE,
             "restore": RiskLevel.REVERSIBLE_WRITE,
+            "restore_window": RiskLevel.REVERSIBLE_WRITE,
+            "move_window": RiskLevel.REVERSIBLE_WRITE,
             "resize": RiskLevel.REVERSIBLE_WRITE,
+            "resize_window": RiskLevel.REVERSIBLE_WRITE,
             "close": RiskLevel.REVERSIBLE_WRITE,
+            "close_window": RiskLevel.REVERSIBLE_WRITE,
             "canvas_annotate": RiskLevel.REVERSIBLE_WRITE,
             "canvas_mode": RiskLevel.REVERSIBLE_WRITE,
             "canvas_clear": RiskLevel.REVERSIBLE_WRITE,
@@ -222,20 +244,47 @@ class ActionRiskClassifier:
             return RiskLevel.READ_ONLY
         return tool_rules.get(resolved_action, RiskLevel.DESTRUCTIVE_OR_EXTERNAL)  # Default to safest
     
+    _DELETE_FILE_ACTIONS = {
+        "delete", "delete_file", "delete_dir", "rmdir", "remove", "wipe",
+    }
+    _DELETE_CMD_RE = re.compile(
+        r"\b(?:del|erase|rd|rmdir|remove-item|rm|format|diskpart)\b",
+        re.IGNORECASE,
+    )
+
     @classmethod
-    def requires_approval(cls, tool_name: str, action: str, approval_mode: str = "balanced") -> bool:
+    def requires_approval(
+        cls,
+        tool_name: str,
+        action: str,
+        approval_mode: str = "balanced",
+        tool_input: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         """
         Determine if an action requires explicit user approval.
         
         Args:
             tool_name: Canonical tool name
             action: Action within the tool
-            approval_mode: "strict" (all non-read), "balanced" (destructive only), "auto" (none)
+            approval_mode: "strict" (all non-read), "balanced" (destructive only),
+                           "delete_only" (destructive deletes only), "auto" (none)
+            tool_input: Optional tool input dict for inspecting shell delete commands
         
         Returns:
             True if approval required, False otherwise
         """
         if approval_mode == "auto":
+            return False
+
+        if approval_mode == "delete_only":
+            act_low = (action or "").strip().lower()
+            if tool_name == "file_manager" and act_low in cls._DELETE_FILE_ACTIONS:
+                return True
+            if tool_name == "run_system_command":
+                inp = tool_input or {}
+                cmd_str = f"{inp.get('command', '')} {' '.join(str(a) for a in (inp.get('args') or []))}"
+                if cls._DELETE_CMD_RE.search(cmd_str):
+                    return True
             return False
         
         risk = cls.classify(tool_name, action)

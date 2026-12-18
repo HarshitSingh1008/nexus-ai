@@ -1548,8 +1548,11 @@ class LLMRouter:
             self._groq_client = AsyncGroq(
                 api_key=self._settings.GROQ_API_KEY,
                 timeout=self._settings.LLM_REQUEST_TIMEOUT,
+                max_retries=0,
             )
         return self._groq_client
+
+    _NO_JSON_MODE_MODELS: set[str] = {"openai/gpt-oss-20b"}
 
     # Groq model max token limits (safety caps aligned with Groq on-demand limits)
     _GROQ_MAX_TOKENS: Dict[str, int] = {
@@ -1631,11 +1634,16 @@ class LLMRouter:
             temperature=temperature,
             max_tokens=safe_max_tokens,
         )
+        stripped_json_mode = False
+        no_json_models = getattr(self, "_no_json_mode_models", set(self._NO_JSON_MODE_MODELS))
+        self._no_json_mode_models = no_json_models
         if response_format:
-            kwargs["response_format"] = response_format
+            if model in no_json_models:
+                stripped_json_mode = True
+            else:
+                kwargs["response_format"] = response_format
 
         response = None
-        stripped_json_mode = False
         for attempt in range(3):
             try:
                 response = await client.chat.completions.create(**kwargs)
@@ -1669,6 +1677,7 @@ class LLMRouter:
                 # retry immediately without response_format and parse JSON from text output instead.
                 if ("json_validate_failed" in err_str or "400" in err_str) and "response_format" in kwargs:
                     kwargs.pop("response_format", None)
+                    no_json_models.add(model)
                     stripped_json_mode = True
                     continue
                 # Daily quota (TPD) exhausted -> fail fast without sleeping so fallback model takes over immediately

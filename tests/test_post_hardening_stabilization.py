@@ -114,7 +114,7 @@ async def test_llm_router_groq_400_fallback_extracts_fenced_json():
     router._check_and_prepare_cloud_payload = MagicMock(side_effect=lambda _p, msgs: msgs)
 
     resp = await router._call_groq(
-        model="openai/gpt-oss-20b",
+        model="llama-3.3-70b-versatile",
         messages=[{"role": "user", "content": "hi"}],
         temperature=0.0,
         max_tokens=512,
