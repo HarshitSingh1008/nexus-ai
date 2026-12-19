@@ -82,7 +82,6 @@ def run_health_check(fast: bool = False) -> HealthCheckResult:
         "psutil": {"import": "psutil", "required": False},
         "httpx": {"import": "httpx", "required": False},
         "pydantic": {"import": "pydantic", "required": True},
-        "langchain_core": {"import": "langchain_core", "required": True},
     }
     
     dep_results = {}

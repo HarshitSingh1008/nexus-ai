@@ -101,7 +101,8 @@ class TestBootValidation:
         """Test that validate_on_boot returns a BootStatus namedtuple."""
         from nexus_config.settings import validate_on_boot
 
-        with patch("nexus_config.settings.get_settings", return_value=mock_settings):
+        with patch("nexus_config.settings.get_settings", return_value=mock_settings), \
+             patch("urllib.request.urlopen", side_effect=OSError("offline test")):
             status = validate_on_boot()
         assert status.ok is not None
         assert hasattr(status, "missing_keys")
@@ -113,7 +114,8 @@ class TestBootValidation:
         """Test that boot validation reports missing API keys."""
         from nexus_config.settings import validate_on_boot
 
-        with patch("nexus_config.settings.get_settings", return_value=mock_settings):
+        with patch("nexus_config.settings.get_settings", return_value=mock_settings), \
+             patch("urllib.request.urlopen", side_effect=OSError("offline test")):
             status = validate_on_boot()
         # Groq is now optional - only Ollama is required
         assert "GROQ_API_KEY" not in status.missing_keys
@@ -122,7 +124,8 @@ class TestBootValidation:
         """Test that platform-specific notes are generated."""
         from nexus_config.settings import validate_on_boot
 
-        with patch("nexus_config.settings.get_settings", return_value=mock_settings):
+        with patch("nexus_config.settings.get_settings", return_value=mock_settings), \
+             patch("urllib.request.urlopen", side_effect=OSError("offline test")):
             status = validate_on_boot()
         assert len(status.platform_notes) >= 0
 

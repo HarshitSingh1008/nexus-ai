@@ -15,7 +15,6 @@ Performance (i3 7th Gen):
 
 import asyncio
 import logging
-import queue
 import threading
 import time
 from dataclasses import dataclass
@@ -139,28 +138,21 @@ class WakeWordDaemon(ServiceBase):
         # Callback for transcription results
         self._callback: Optional[Callable[[WakeWordEvent], None]] = None
         
-        # Porcupine and recorder instances
-        self._porcupine = None
-        self._recorder = None
+        # Keyword spotter & Whisper instances
         self._keyword_spotter = None
         self._kws_ring = []
         self._whisper_model = None
-        
+
         # Control flags
         self._running = False
         self._thread: Optional[threading.Thread] = None
-        
+        self._is_busy_callback: Optional[Callable[[], bool]] = None
+        self._last_wake_hit_at: float = 0.0
+
         # Current state
         self._state = WakeWordState.DISABLED
         self._state_lock = threading.Lock()
-        
-        # Audio buffer (for recording after wake)
-        self._audio_buffer: List[int] = []
-        self._recording = False
-        
-        # Queues for async transcription
-        self._transcription_queue: queue.Queue = queue.Queue()
-        
+
         # Result event
         self._wake_detected_event = threading.Event()
         self._keyless_mode = False
@@ -192,6 +184,10 @@ class WakeWordDaemon(ServiceBase):
                      or transcription completes.
         """
         self._callback = callback
+
+    def set_busy_callback(self, callback: Optional[Callable[[], bool]]) -> None:
+        """Set a callback returning True whenever Nexus/Live is busy (not idle)."""
+        self._is_busy_callback = callback
     
     # ── Service Lifecycle ───────────────────────────────────────────────────
     
@@ -217,37 +213,60 @@ class WakeWordDaemon(ServiceBase):
         try:
             self._init_porcupine()
         except Exception as e:
-            logger.error("Failed to initialize Porcupine: %s", e)
+            logger.error("Failed to initialize keyword spotter: %s", e)
             self._set_state(WakeWordState.ERROR)
             self._emit_event(WakeWordEvent(
                 type="error",
-                error=f"Porcupine init failed: {e}",
+                error=f"Keyword spotter init failed: {e}",
                 state=WakeWordState.ERROR,
             ))
             return
-        
+
         self._running = True
-        self._thread = threading.Thread(
-            target=self._detection_loop,
-            daemon=True,
-            name="nexus-wake-word",
-        )
-        self._thread.start()
-        
-        # Start transcription worker thread
-        threading.Thread(
-            target=self._transcription_worker,
-            daemon=True,
-            name="nexus-whisper-worker",
-        ).start()
-        
+        self._set_state(WakeWordState.IDLE)
         logger.info("Wake word daemon started (words: %s)", self._settings.WAKE_WORDS)
+
+    def _is_busy(self, capture: Any, tts: Any) -> bool:
+        """Return True if wake-word detection should pause/yield."""
+        if self._paused or self.get_state() != WakeWordState.IDLE:
+            return True
+        if capture.is_capturing() or tts.is_speaking():
+            return True
+        busy_cb = getattr(self, "_is_busy_callback", None)
+        if busy_cb is not None:
+            try:
+                if busy_cb():
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _passes_webrtcvad(self, pcm_data: bytes) -> bool:
+        """Require >=25% speech frames via webrtcvad.Vad(2) over 30ms frames."""
+        try:
+            import webrtcvad
+        except Exception:
+            return True
+        frame_bytes = 960  # 30ms @ 16kHz, 16-bit mono
+        total_frames = len(pcm_data) // frame_bytes
+        if total_frames <= 0:
+            return False
+        vad = webrtcvad.Vad(2)
+        speech_frames = 0
+        for i in range(0, total_frames * frame_bytes, frame_bytes):
+            chunk = pcm_data[i:i + frame_bytes]
+            try:
+                if vad.is_speech(chunk, 16000):
+                    speech_frames += 1
+            except Exception:
+                continue
+        return (speech_frames / total_frames) >= 0.25
 
     def _keyless_detection_loop(self) -> None:
         """
         Keyless faster-whisper background wake-word loop (requires no Porcupine API key).
         Reads exclusively from the shared AudioCapture stream (never opens a competing
-        sounddevice.rec() stream) and yields whenever push-to-talk or TTS is active.
+        sounddevice.rec() stream) and yields whenever push-to-talk, TTS, or Live is active.
         """
         try:
             import numpy as np
@@ -259,12 +278,13 @@ class WakeWordDaemon(ServiceBase):
             logger.info("Keyless wake-word dependencies/audio unavailable (%s); idling cleanly.", e)
             return
 
+        wake_model_name = getattr(self._settings, "WAKE_WHISPER_MODEL", "tiny.en") or "tiny.en"
         try:
             model = WhisperModel(
-                model_size_or_path=self._settings.WHISPER_MODEL_SIZE,
+                model_size_or_path=wake_model_name,
                 device="cpu",
                 compute_type="int8",
-                cpu_threads=2,
+                cpu_threads=1,
             )
         except Exception as e:
             logger.info("Keyless wake-word Whisper load skipped: %s", e)
@@ -281,7 +301,13 @@ class WakeWordDaemon(ServiceBase):
         self._set_state(WakeWordState.IDLE)
         while self._running:
             try:
-                if self._paused or capture.is_capturing() or tts.is_speaking():
+                if self._is_busy(capture, tts):
+                    pcm_chunks.clear()
+                    buffered_bytes = 0
+                    time.sleep(0.05)
+                    continue
+
+                if (time.monotonic() - getattr(self, "_last_wake_hit_at", 0.0)) < 2.5:
                     pcm_chunks.clear()
                     buffered_bytes = 0
                     time.sleep(0.05)
@@ -304,7 +330,7 @@ class WakeWordDaemon(ServiceBase):
                 pcm_chunks.clear()
                 buffered_bytes = 0
 
-                if self._paused or capture.is_capturing() or tts.is_speaking():
+                if self._is_busy(capture, tts):
                     continue
 
                 rms = calculate_rms(pcm_data, sample_width=2)
@@ -313,18 +339,22 @@ class WakeWordDaemon(ServiceBase):
                     noise_floor = noise_floor * 0.85 + rms * 0.15
                     continue
 
+                if not self._passes_webrtcvad(pcm_data):
+                    continue
+
                 boosted = normalize_audio(pcm_data, target_rms=0.15, max_gain=20.0)
                 audio_f32 = np.frombuffer(boosted, dtype=np.int16).astype(np.float32) / 32768.0
                 segments, _ = model.transcribe(audio_f32, beam_size=1, language="en")
                 text = normalize_wake_transcript(" ".join(s.text for s in segments))
                 if is_whisper_hallucination(text):
                     continue
-                if self._paused or capture.is_capturing():
+                if self._is_busy(capture, tts):
                     continue
                 lower = text.lower()
                 phonetic_variants = ("hey nexus", "hey next us", "a nexus", "hey lexus")
                 matched = any(w in lower for w in wake_words) or any(v in lower for v in phonetic_variants)
                 if matched:
+                    self._last_wake_hit_at = time.monotonic()
                     self._emit_event(WakeWordEvent(type="wake", text=text, confidence=0.85, state=WakeWordState.WAKE_DETECTED))
                     self._emit_event(WakeWordEvent(type="transcription", text=text, state=WakeWordState.IDLE))
             except Exception as loop_err:
@@ -337,21 +367,6 @@ class WakeWordDaemon(ServiceBase):
         """Stop wake word daemon."""
         self._running = False
         self._wake_detected_event.set()  # Unblock any waiting
-        
-        if self._recorder:
-            try:
-                self._recorder.delete()
-            except Exception:
-                pass
-            self._recorder = None
-        
-        if self._porcupine:
-            try:
-                self._porcupine.delete()
-            except Exception:
-                pass
-            self._porcupine = None
-        
         self._set_state(WakeWordState.DISABLED)
         logger.info("Wake word daemon stopped.")
     
@@ -404,18 +419,8 @@ class WakeWordDaemon(ServiceBase):
         self._paused = False
 
     def trigger_manual(self) -> None:
-        """
-        Manually trigger voice input (Porcupine hotkey fallback).
-        Safe no-op in keyless mode (push-to-talk uses AudioCapture.capture_once()).
-        """
-        if self._state == WakeWordState.DISABLED:
-            return
-        if self._keyless_mode or self._recorder is None:
-            logger.debug("Ignoring trigger_manual in keyless mode; use AudioCapture.capture_once()")
-            return
-
-        logger.info("Manual wake triggered (hotkey)")
-        self._start_recording()
+        """Safe no-op; push-to-talk uses AudioCapture.capture_once() / Live hold_activity."""
+        logger.debug("Ignoring trigger_manual; use AudioCapture.capture_once() or Live hold_activity")
     
     def is_listening(self) -> bool:
         """Check if the daemon is actively listening for wake words."""
@@ -515,216 +520,6 @@ class WakeWordDaemon(ServiceBase):
             logger.debug("Sherpa-onnx keyword spotter initialized")
         except Exception as exc:
             logger.warning("Sherpa-onnx KWS unavailable: %s", exc)
-    
-    def _detection_loop(self) -> None:
-        """
-        Main detection loop — runs on background thread.
-        
-        Continuously reads audio frames and checks for wake words.
-        On detection: records audio, queues for transcription.
-        """
-        if not (self._porcupine or getattr(self, "_kws_spotter", None)) or not self._recorder:
-            return
-        
-        try:
-            self._recorder.start()
-            self._set_state(WakeWordState.IDLE)
-            
-            while self._running:
-                # Read audio frame (32ms at 16kHz)
-                frame = self._recorder.read()
-                
-                if self._recording:
-                    # Collect audio for transcription
-                    self._audio_buffer.extend(frame)
-                    
-                    # Check recording duration
-                    elapsed = (time.time() - self._record_start_time)
-                    if elapsed >= self._settings.WHISPER_RECORD_SECONDS:
-                        self._stop_recording_and_transcribe()
-                    continue
-                
-                # Check for wake word
-                result = self._porcupine.process(frame)
-                
-                if result >= 0:
-                    keyword_index = result
-                    keyword = self._settings.WAKE_WORDS[keyword_index]
-                    confidence = 0.95  # Porcupine doesn't give confidence scores
-                    
-                    logger.info("Wake word detected: '%s' (idx=%d)", keyword, keyword_index)
-                    self._emit_event(WakeWordEvent(
-                        type="wake",
-                        text=keyword,
-                        state=WakeWordState.WAKE_DETECTED,
-                        confidence=confidence,
-                    ))
-                    
-                    # Start recording
-                    self._start_recording()
-                
-                # Small sleep to prevent busy-waiting on weak hardware
-                if not self._recording:
-                    time.sleep(0.005)  # 5ms = ~200Hz polling, fine for voice
-        
-        except Exception as e:
-            logger.error("Wake word detection loop error: %s", e)
-            self._set_state(WakeWordState.ERROR)
-            self._emit_event(WakeWordEvent(
-                type="error",
-                error=f"Detection loop: {e}",
-                state=WakeWordState.ERROR,
-            ))
-        finally:
-            try:
-                self._recorder.stop()
-            except Exception:
-                pass
-    
-    def _start_recording(self) -> None:
-        """Start recording audio after wake word detection."""
-        self._audio_buffer = []
-        self._recording = True
-        self._record_start_time = time.time()
-        self._set_state(WakeWordState.WAKE_DETECTED)
-        
-        # Start a timeout thread (in case recording hangs)
-        threading.Timer(
-            self._settings.WHISPER_RECORD_SECONDS + 2.0,
-            self._recording_timeout,
-        ).start()
-    
-    def _recording_timeout(self) -> None:
-        """Timeout handler — forces transcription if recording is stuck."""
-        if self._recording:
-            logger.warning("Recording timeout — forcing transcription")
-            self._stop_recording_and_transcribe()
-    
-    def _stop_recording_and_transcribe(self) -> None:
-        """Stop recording and queue audio for Whisper transcription."""
-        if not self._recording:
-            return
-        
-        self._recording = False
-        self._set_state(WakeWordState.TRANSCRIBING)
-        
-        # Convert signed int16 samples from PvRecorder to float32 waveform for Whisper
-        import numpy as np
-
-        if not self._audio_buffer:
-            self._set_state(WakeWordState.IDLE)
-            return
-
-        audio_data = (
-            np.asarray(self._audio_buffer, dtype=np.int16).astype(np.float32) / 32768.0
-        )
-
-        # Queue for transcription
-        self._transcription_queue.put(audio_data)
-        
-        logger.debug("Recording stopped (%d frames, %.1f seconds)",
-            len(self._audio_buffer),
-            len(self._audio_buffer) / 16000 if self._audio_buffer else 0)
-    
-    def _transcription_worker(self) -> None:
-        """
-        Background thread for Whisper transcription.
-        
-        Processes audio from the transcription queue. Whisper runs on CPU
-        (int8 quantized) which takes ~1-3 seconds for 5s of audio on i3.
-        """
-        # Lazy-load Whisper model
-        model = None
-        
-        while self._running:
-            try:
-                audio_data = self._transcription_queue.get(timeout=1.0)
-            except queue.Empty:
-                continue
-            
-            if audio_data is None:
-                break
-            
-            try:
-                if model is None:
-                    model = self._load_whisper_model()
-                
-                if model is None:
-                    self._emit_event(WakeWordEvent(
-                        type="error",
-                        error="Whisper model failed to load",
-                        state=WakeWordState.ERROR,
-                    ))
-                    self._set_state(WakeWordState.IDLE)
-                    continue
-                
-                # Transcribe
-                logger.debug("Transcribing %d audio samples...", len(audio_data))
-                segments, info = model.transcribe(
-                    audio_data,
-                    beam_size=1,               # Fastest (vs 5 for best quality)
-                    best_of=1,
-                    temperature=0.0,
-                    vad_filter=True,            # Filter out silence
-                    vad_parameters={"threshold": 0.5, "min_speech_duration_ms": 250},
-                )
-                
-                text = " ".join(seg.text for seg in segments).strip()
-                
-                if text:
-                    logger.info("Transcription: '%s'", text)
-                    self._emit_event(WakeWordEvent(
-                        type="transcription",
-                        text=text,
-                        state=WakeWordState.IDLE,
-                    ))
-                else:
-                    logger.debug("No speech detected in audio")
-                
-                self._set_state(WakeWordState.IDLE)
-                
-            except Exception as e:
-                logger.error("Transcription error: %s", e)
-                self._emit_event(WakeWordEvent(
-                    type="error",
-                    error=f"Transcription: {e}",
-                    state=WakeWordState.IDLE,
-                ))
-                self._set_state(WakeWordState.IDLE)
-    
-    def _load_whisper_model(self):
-        """
-        Lazy-load faster-whisper model.
-        
-        Model loading takes ~2-3 seconds for 'base' on i3.
-        Only loads when first wake word is detected.
-        """
-        try:
-            from faster_whisper import WhisperModel
-            
-            model_size = self._settings.WHISPER_MODEL_SIZE
-            compute_type = self._settings.WHISPER_COMPUTE_TYPE
-            device = self._settings.WHISPER_DEVICE
-            
-            logger.info("Loading Whisper model '%s' (%s, %s)...", model_size, device, compute_type)
-            
-            model = WhisperModel(
-                model_size_or_path=model_size,
-                device=device,
-                compute_type=compute_type,
-                cpu_threads=2,  # i3 has 2 physical cores
-                num_workers=1,
-            )
-            
-            logger.info("Whisper model loaded.")
-            return model
-        
-        except ImportError:
-            logger.error("faster-whisper not installed. Install: pip install faster-whisper")
-            return None
-        except Exception as e:
-            logger.error("Failed to load Whisper model: %s", e)
-            return None
 
 
 @lru_cache(maxsize=1)

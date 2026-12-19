@@ -101,6 +101,7 @@ export default function App() {
     const client = new WsClient({
       onOpen: () => {
         setConnected(true)
+        setToolEvents((prev) => prev.filter((t) => t.status !== 'running'))
         client.sendGetModels()
         client.sendGetApprovals()
         client.sendGetLiveStatus()
@@ -110,6 +111,7 @@ export default function App() {
         setConnected(false)
         setLiveConnected(false)
         setVisionWatch(false)
+        setToolEvents((prev) => prev.filter((t) => t.status !== 'running'))
         setState('idle')
       },
       onMessage: (data) => {
@@ -118,8 +120,13 @@ export default function App() {
           setState(nextState)
           if (nextState === 'idle') {
             setConstellationSources([])
+            setToolEvents((prev) => prev.filter((t) => t.status !== 'running'))
             setStatusNote((prev) =>
               prev === 'Listening…' || prev === 'Transcribing…' ? '' : prev
+            )
+          } else if (nextState === 'thinking') {
+            setStatusNote((prev) =>
+              prev === 'Listening…' || prev === 'Listening (hold)...' || prev === 'Transcribing…' ? '' : prev
             )
           } else if (nextState === 'speaking') {
             setStatusNote('')

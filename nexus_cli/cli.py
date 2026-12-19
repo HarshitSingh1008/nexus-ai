@@ -192,9 +192,10 @@ def _cmd_init(args: list, headless: bool = False) -> None:
 
 
 def _cmd_serve(args: list, headless: bool = False) -> None:
-    """Start local OpenAI-compatible HTTP endpoint on 127.0.0.1."""
+    """Start local overlay WebSocket server on 127.0.0.1."""
     import argparse as _argparse
-    from nexus_overlay.websocket_server import run_server
+    import time as _time
+    from nexus_overlay.websocket_server import OverlayWebSocketServer
     from nexus_config.runtime_spec import load_runtime_spec
 
     spec = load_runtime_spec()
@@ -202,7 +203,16 @@ def _cmd_serve(args: list, headless: bool = False) -> None:
     p.add_argument("--host", default=spec.tools_and_memory.ui.serve_host)
     p.add_argument("--port", type=int, default=spec.tools_and_memory.ui.serve_port)
     parsed, _ = p.parse_known_args(args)
-    run_server(host=parsed.host, port=parsed.port)
+    server = OverlayWebSocketServer(host=parsed.host, port=parsed.port)
+    if not server.start():
+        print(f"Failed to start overlay server on {parsed.host}:{parsed.port}")
+        sys.exit(1)
+    print(f"NEXUS overlay WebSocket server listening on ws://{parsed.host}:{parsed.port}/nexus/overlay")
+    try:
+        while server.is_running:
+            _time.sleep(0.5)
+    except KeyboardInterrupt:
+        server.stop()
 
 
 def _cmd_run(args: list, headless: bool = False) -> None:

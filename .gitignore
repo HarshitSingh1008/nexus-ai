@@ -34,6 +34,7 @@ nus-desktop/
 nus-companion/
 nexus-ai.md
 nexus-ai-part*.md
+*audit_dump*.md
 part*_test_output.txt
 part*_audit.txt
 test_output.txt

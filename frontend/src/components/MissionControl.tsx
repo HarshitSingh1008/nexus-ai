@@ -67,6 +67,10 @@ export function MissionControl({
 
   const totalClock = clocksData?.summary?.clocks?.total_ms
 
+  if (!open && readyProviders === 0 && layers.length === 0) {
+    return null
+  }
+
   return (
     <div style={{ position: 'absolute', right: 18, top: 48, zIndex: 40, width: open ? 320 : 132 }}>
       <button

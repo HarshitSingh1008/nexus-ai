@@ -378,6 +378,7 @@ class TestQuietMicCalibrationAndAutoGain:
         monkeypatch.setattr("nexus_audio.capture.get_audio_capture", lambda: FakeSharedCapture())
         monkeypatch.setattr("nexus_audio.tts_engine.get_tts_engine", lambda: FakeTTS())
         monkeypatch.setattr("faster_whisper.WhisperModel", FakeWhisperModel)
+        monkeypatch.setattr(daemon, "_passes_webrtcvad", lambda _pcm: True)
 
         daemon._keyless_detection_loop()
         assert cap_state["calls"] >= 3

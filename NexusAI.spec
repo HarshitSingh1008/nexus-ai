@@ -25,10 +25,18 @@ datas += collect_data_files('google.genai')
 
 hiddenimports = [
     'nexus_brain.live_session',
+    'nexus_brain.live_config',
+    'nexus_brain.live_audio',
+    'nexus_brain.live_vision',
+    'nexus_brain.hydra_pool',
+    'nexus_brain.llm_providers',
+    'nexus_brain.llm_router',
     'onnxruntime',
     'onnxruntime.capi.onnxruntime_pybind11_state',
     'nexus_ui.webview_app',
     'nexus_overlay.core_integration',
+    'nexus_overlay.control_handlers',
+    'nexus_overlay.voice_input',
     'nexus_overlay.websocket_server',
     'nexus_overlay.audio_tap',
     'nexus_overlay.config',
@@ -63,6 +71,13 @@ hiddenimports = [
     'nexus_tools.security_guard',
     'nexus_tools.mcp_client',
     'nexus_tools.screen_probe',
+    'nexus_tools.win_driver',
+    'nexus_tools.win_driver.errors',
+    'nexus_tools.win_driver.mouse',
+    'nexus_tools.win_driver.keyboard',
+    'nexus_tools.win_driver.clipboard',
+    'nexus_tools.win_driver.uia_actions',
+    'nexus_tools.win_driver.vision',
     'nexus_tools.uia_worker',
     'nexus_tools.automation_guard',
     'httpx',
@@ -112,8 +127,9 @@ try:
     datas += collect_dynamic_libs('kokoro_onnx')
 except Exception:
     pass
-hiddenimports += collect_submodules('google.genai')
-hiddenimports += collect_submodules('mcp')
+_no_tests = lambda name: ".tests" not in name and not name.endswith(".tests") and ".test_" not in name
+hiddenimports += collect_submodules('google.genai', filter=_no_tests)
+hiddenimports += collect_submodules('mcp', filter=_no_tests)
 
 a = Analysis(
     ['main.py'],
@@ -135,6 +151,7 @@ a = Analysis(
         'customtkinter', 'tkinter', 'matplotlib', 'docx', 'pptx', 'openpyxl',
         'pypdf2', 'pytesseract', 'plyer', 'click', 'aiohttp',
         'beautifulsoup4', 'readability_lxml', 'posthog',
+        'pytest', '_pytest', 'pluggy', 'iniconfig', 'py', 'google.genai.tests',
     ],
     noarchive=False,
     optimize=0,

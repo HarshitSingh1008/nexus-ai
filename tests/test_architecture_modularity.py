@@ -1,0 +1,62 @@
+"""Headless structural & modularity guard tests for Stage 3."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+
+def test_new_modules_import_and_reexports_intact():
+    from nexus_brain import hydra_pool, live_audio, live_config, live_session, live_vision, llm_providers, llm_router
+    from nexus_overlay import control_handlers, core_integration, voice_input
+
+    assert live_session.GeminiLiveSession is not None
+    assert live_session.LiveRuntimeConfig is live_config.LiveRuntimeConfig
+    assert live_session.build_tool_declarations is live_config.build_tool_declarations
+    assert issubclass(live_session.GeminiLiveSession, live_audio.LiveAudioMixin)
+    assert issubclass(live_session.GeminiLiveSession, live_vision.LiveVisionMixin)
+
+    assert core_integration.OverlayIntegration is not None
+    assert core_integration.HudStateMachine is not None
+    assert issubclass(core_integration.OverlayIntegration, control_handlers.OverlayControlMixin)
+    assert issubclass(core_integration.OverlayIntegration, voice_input.OverlayVoiceMixin)
+
+    assert llm_router.LLMRouter is not None
+    assert llm_router.ModelSlot is hydra_pool.ModelSlot
+    assert llm_router.get_llm_router is not None
+    assert issubclass(llm_router.LLMRouter, hydra_pool.HydraPoolMixin)
+    assert issubclass(llm_router.LLMRouter, llm_providers.LLMProvidersMixin)
+
+
+def test_mega_file_line_count_ceilings():
+    ceilings = {
+        "nexus_brain/live_session.py": 750,
+        "nexus_overlay/core_integration.py": 850,
+        "nexus_brain/llm_router.py": 700,
+        "nexus_tools/tools/t06_desktop_automation.py": 350,
+    }
+    for rel, max_lines in ceilings.items():
+        count = len(Path(rel).read_text(encoding="utf-8").splitlines())
+        assert count <= max_lines, f"{rel} grew to {count} lines (ceiling {max_lines})"
+
+
+def test_live_flush_playback_survives_portaudio_error():
+    from nexus_brain.live_session import GeminiLiveSession
+
+    sess = GeminiLiveSession()
+    bad_stream = MagicMock()
+    bad_stream.abort.side_effect = RuntimeError("PortAudioError: stream aborted")
+    sess._output_stream = bad_stream
+    sess._owns_output_stream = True
+    sess._pcm_buf.extend(b"\x01\x02" * 100)
+
+    with (
+        patch.object(sess, "_stop_output_stream") as mock_stop,
+        patch.object(sess, "_ensure_output_stream") as mock_ensure,
+    ):
+        elapsed = sess.flush_playback()
+
+    assert elapsed >= 0.0
+    assert len(sess._pcm_buf) == 0
+    mock_stop.assert_called_once()
+    mock_ensure.assert_called_once()

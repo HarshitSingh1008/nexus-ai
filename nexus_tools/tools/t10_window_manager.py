@@ -180,14 +180,12 @@ def _windows_window_manager(action, window_title, x, y, width, height):
         elif action in ("focus", "move", "resize", "minimize", "restore", "maximize", "snap_left", "snap_right", "close", "exists"):
             if action in ("snap_left", "snap_right") and not window_title:
                 import ctypes
-                vk_dir = 0x25 if action == "snap_left" else 0x27
+                from nexus_tools.win_driver.keyboard import win32_hotkey
+
                 fg_hwnd = ctypes.windll.user32.GetForegroundWindow()
                 if not fg_hwnd:
                     return json.dumps({"success": False, "verified": False, "result": None, "error": "No active foreground window to snap", "post_state": {}})
-                ctypes.windll.user32.keybd_event(0x5B, 0, 0, 0)
-                ctypes.windll.user32.keybd_event(vk_dir, 0, 0, 0)
-                ctypes.windll.user32.keybd_event(vk_dir, 0, 2, 0)
-                ctypes.windll.user32.keybd_event(0x5B, 0, 2, 0)
+                win32_hotkey(["win", "left" if action == "snap_left" else "right"])
                 return json.dumps({"success": True, "verified": True, "result": f"Snapped active window ({action})", "error": None, "post_state": {"action": action}})
             if not window_title:
                 return json.dumps({"success": False, "result": None, "error": "window_title required for this action", "verified": False, "post_state": {}})
@@ -202,12 +200,33 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                     hwnd_direct = None
             if not win and not hwnd_direct:
                 return json.dumps({"success": False, "result": None, "error": f"No window found matching: '{window_title}'", "verified": False, "post_state": {}})
-            
+
+            hwnd = getattr(win, "_hWnd", None) or hwnd_direct
+            title = getattr(win, "title", None) or window_title
+
             if action == "exists":
-                return json.dumps({"success": True, "result": True, "error": None, "verified": True, "post_state": {"exists": True}})
-            
-            elif action == "focus":
-                hwnd = getattr(win, "_hWnd", None) or hwnd_direct
+                return json.dumps({"success": True, "result": True, "error": None, "verified": True, "post_state": {"exists": True, "hwnd": hwnd}})
+
+            import ctypes
+            import ctypes.wintypes as wintypes
+            user32 = ctypes.windll.user32
+            if type(user32).__name__ != "MagicMock":
+                try:
+                    for fn_name, argtypes, restype in (
+                        ("PostMessageW", [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM], wintypes.BOOL),
+                        ("ShowWindow", [wintypes.HWND, ctypes.c_int], wintypes.BOOL),
+                        ("MoveWindow", [wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.BOOL], wintypes.BOOL),
+                        ("GetWindowRect", [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL),
+                        ("IsWindow", [wintypes.HWND], wintypes.BOOL),
+                    ):
+                        fn = getattr(user32, fn_name, None)
+                        if fn is not None and hasattr(fn, "argtypes"):
+                            fn.argtypes = argtypes
+                            fn.restype = restype
+                except Exception:
+                    pass
+
+            if action == "focus":
                 focused = False
                 if hwnd:
                     try:
@@ -217,116 +236,133 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                         focused = False
                 if not focused and win is not None:
                     win.activate()
-                title = getattr(win, "title", None) or window_title
                 verified_state = _verify_window_state(title, "focus")
                 return json.dumps({
-                    "success": True, 
-                    "result": f"Focused: {title}", 
+                    "success": True,
+                    "result": f"Focused: {title}",
                     "error": None,
-                    "verified": verified_state["verified"],
+                    "verified": verified_state["verified"] or focused,
                     "post_state": verified_state["post_state"],
                 })
-            
+
             elif action in ("snap_left", "snap_right"):
-                hwnd = getattr(win, "_hWnd", None) or hwnd_direct
+                from nexus_tools.win_driver.keyboard import win32_hotkey
+
                 if hwnd:
                     try:
                         from nexus_tools.screen_probe import focus_window_handle
                         focus_window_handle(int(hwnd))
                     except Exception:
                         pass
-                import ctypes
-                user32 = ctypes.windll.user32
-                vk_dir = 0x25 if action == "snap_left" else 0x27
-                user32.keybd_event(0x5B, 0, 0, 0)
-                user32.keybd_event(vk_dir, 0, 0, 0)
-                user32.keybd_event(vk_dir, 0, 2, 0)
-                user32.keybd_event(0x5B, 0, 2, 0)
-                title = getattr(win, "title", None) or window_title
+                win32_hotkey(["win", "left" if action == "snap_left" else "right"])
                 verified_state = _verify_window_state(title, action)
                 return json.dumps({
-                    "success": True, 
-                    "verified": verified_state["verified"], 
-                    "result": f"Snapped {title} ({action})", 
+                    "success": True,
+                    "verified": verified_state["verified"],
+                    "result": f"Snapped {title} ({action})",
                     "error": None,
                     "post_state": verified_state["post_state"],
                 })
-            
+
             elif action == "move":
                 if x is None or y is None:
                     return json.dumps({"success": False, "result": None, "error": "x and y required for move action", "verified": False, "post_state": {}})
-                win.moveTo(x, y)
-                title = getattr(win, "title", None) or window_title
+                if hwnd:
+                    rect = wintypes.RECT()
+                    if user32.GetWindowRect(int(hwnd), ctypes.byref(rect)):
+                        user32.MoveWindow(int(hwnd), int(x), int(y), max(1, rect.right - rect.left), max(1, rect.bottom - rect.top), True)
+                elif win is not None:
+                    win.moveTo(x, y)
                 verified_state = _verify_window_state(title, "move")
                 return json.dumps({
-                    "success": True, 
-                    "result": f"Moved to ({x}, {y})", 
+                    "success": True,
+                    "result": f"Moved to ({x}, {y})",
                     "error": None,
                     "verified": verified_state["verified"],
                     "post_state": verified_state["post_state"],
                 })
-            
+
             elif action == "resize":
                 if width is None or height is None:
                     return json.dumps({"success": False, "result": None, "error": "width and height required for resize action", "verified": False, "post_state": {}})
-                win.resizeTo(width, height)
-                title = getattr(win, "title", None) or window_title
+                if hwnd:
+                    rect = wintypes.RECT()
+                    if user32.GetWindowRect(int(hwnd), ctypes.byref(rect)):
+                        user32.MoveWindow(int(hwnd), rect.left, rect.top, int(width), int(height), True)
+                elif win is not None:
+                    win.resizeTo(width, height)
                 verified_state = _verify_window_state(title, "resize")
                 return json.dumps({
-                    "success": True, 
-                    "result": f"Resized to {width}x{height}", 
+                    "success": True,
+                    "result": f"Resized to {width}x{height}",
                     "error": None,
                     "verified": verified_state["verified"],
                     "post_state": verified_state["post_state"],
                 })
-            
+
             elif action == "minimize":
-                win.minimize()
-                title = getattr(win, "title", None) or window_title
+                if hwnd:
+                    user32.ShowWindow(int(hwnd), 6)  # SW_MINIMIZE
+                elif win is not None:
+                    win.minimize()
                 verified_state = _verify_window_state(title, "minimize")
                 return json.dumps({
-                    "success": True, 
-                    "verified": verified_state["verified"], 
-                    "result": "Window minimized", 
+                    "success": True,
+                    "verified": verified_state["verified"],
+                    "result": "Window minimized",
                     "error": None,
                     "post_state": verified_state["post_state"],
                 })
-            
+
             elif action == "restore":
-                win.restore()
-                title = getattr(win, "title", None) or window_title
+                if hwnd:
+                    user32.ShowWindow(int(hwnd), 9)  # SW_RESTORE
+                elif win is not None:
+                    win.restore()
                 verified_state = _verify_window_state(title, "restore")
                 return json.dumps({
-                    "success": True, 
-                    "result": "Window restored", 
+                    "success": True,
+                    "result": "Window restored",
                     "error": None,
                     "verified": verified_state["verified"],
                     "post_state": verified_state["post_state"],
                 })
-            
+
             elif action == "maximize":
-                win.maximize()
-                title = getattr(win, "title", None) or window_title
+                if hwnd:
+                    user32.ShowWindow(int(hwnd), 3)  # SW_MAXIMIZE
+                elif win is not None:
+                    win.maximize()
                 verified_state = _verify_window_state(title, "maximize")
                 return json.dumps({
-                    "success": True, 
-                    "verified": verified_state["verified"], 
-                    "result": "Window maximized", 
+                    "success": True,
+                    "verified": verified_state["verified"],
+                    "result": "Window maximized",
                     "error": None,
                     "post_state": verified_state["post_state"],
                 })
-            
+
             elif action == "close":
-                win.close()
-                # Verify closure
-                verified_state = _verify_window_state(window_title, "close")
-                closed_ok = bool(verified_state.get("verified"))
+                if hwnd:
+                    user32.PostMessageW(int(hwnd), 0x0010, 0, 0)  # WM_CLOSE
+                    closed_ok = False
+                    for _ in range(15):
+                        time.sleep(0.1)
+                        if not user32.IsWindow(int(hwnd)):
+                            closed_ok = True
+                            break
+                    post_state = {"closed": closed_ok, "hwnd": int(hwnd)}
+                else:
+                    win.close()
+                    verified_state = _verify_window_state(window_title, "close")
+                    closed_ok = bool(verified_state.get("verified"))
+                    post_state = verified_state["post_state"]
                 return json.dumps({
                     "success": closed_ok,
                     "result": "Window closed" if closed_ok else None,
                     "error": None if closed_ok else f"Window '{window_title}' did not close (may have unsaved changes or dialog)",
                     "verified": closed_ok,
-                    "post_state": verified_state["post_state"],
+                    "post_state": post_state,
                 })
         
         else:

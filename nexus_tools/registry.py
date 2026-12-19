@@ -169,6 +169,16 @@ class SharedUILock:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.release()
 
+    async def acquire_async(self, timeout: float = 15.0) -> bool:
+        depth = _ASYNC_UI_LOCK_DEPTH.get()
+        if depth > 0:
+            _ASYNC_UI_LOCK_DEPTH.set(depth + 1)
+            return True
+        ok = await asyncio.to_thread(self._raw.acquire, True, timeout)
+        if ok:
+            _ASYNC_UI_LOCK_DEPTH.set(1)
+        return ok
+
     async def __aenter__(self):
         depth = _ASYNC_UI_LOCK_DEPTH.get()
         if depth > 0:
@@ -547,7 +557,11 @@ class ToolRegistry(ServiceBase):
         except Exception:
             resolved_hints = {}
         for param_name, param in signature.parameters.items():
-            if param_name in ("self", "args", "kwargs"):
+            if param_name == "self" or param.kind in (
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+                inspect.Parameter.POSITIONAL_ONLY,
+            ):
                 continue
             annotation = resolved_hints.get(param_name, param.annotation)
             entry = _json_schema_for_type(annotation)
@@ -755,15 +769,29 @@ class ToolRegistry(ServiceBase):
             "risk": risk,
         }
         
+        base_timeout = float(getattr(self._settings, "SANDBOX_TIMEOUT_SECONDS", 30.0) or 30.0)
+        tool_timeout = (
+            max(45.0, base_timeout)
+            if tool_name in ("open_application", "run_system_command")
+            else base_timeout
+        )
         start = time.perf_counter()
-        
+
         try:
-            # UI serialization
+            # UI serialization with bounded acquire + per-tool execution timeout
             if is_ui or is_ui_op:
-                async with self._ui_lock:
-                    result = await self._call_tool(tool_func, tool_input)
+                if not await self._ui_lock.acquire_async(timeout=15.0):
+                    raise asyncio.TimeoutError("Timed out waiting for UI lock")
+                try:
+                    result = await asyncio.wait_for(
+                        self._call_tool(tool_func, tool_input), timeout=tool_timeout
+                    )
+                finally:
+                    await self._ui_lock.__aexit__(None, None, None)
             else:
-                result = await self._call_tool(tool_func, tool_input)
+                result = await asyncio.wait_for(
+                    self._call_tool(tool_func, tool_input), timeout=tool_timeout
+                )
             
             duration_ms = (time.perf_counter() - start) * 1000
 
@@ -819,6 +847,25 @@ class ToolRegistry(ServiceBase):
 
             return result
         
+        except asyncio.TimeoutError:
+            duration_ms = (time.perf_counter() - start) * 1000
+            timeout_err = f"Tool '{tool_name}' timed out after {int(tool_timeout)}s"
+            self._audit_logger.log(
+                event_type="TOOL_TIMEOUT",
+                data=audit_data,
+                module="nexus_tools.registry",
+                function_name=tool_name,
+                duration_ms=duration_ms,
+                success=False,
+                error=timeout_err,
+            )
+            return json.dumps({
+                "success": False,
+                "result": None,
+                "error": timeout_err,
+                "timed_out": True,
+            })
+
         except Exception as e:
             duration_ms = (time.perf_counter() - start) * 1000
             try:
@@ -945,10 +992,64 @@ class ToolRegistry(ServiceBase):
             ("directory", "path"),
             ("cmd", "command"),
             ("seconds", "duration"),
+            ("title", "window_title"),
+            ("window", "window_title"),
+            ("app", "window_title"),
+            ("target", "window_title"),
+            ("key", "keys"),
+            ("shortcut", "keys"),
+            ("shortcut", "text"),
+            ("key", "text"),
+            ("keys", "text"),
+            ("hotkey", "text"),
+            ("amount", "scroll_amount"),
+            ("clicks", "scroll_amount"),
+            ("x_coord", "x"),
+            ("y_coord", "y"),
+            ("pos_x", "x"),
+            ("pos_y", "y"),
+            ("coord_x", "x"),
+            ("coord_y", "y"),
+            ("x_value", "x"),
+            ("y_value", "y"),
+            ("from_x", "start_x"),
+            ("from_y", "start_y"),
+            ("to_x", "end_x"),
+            ("to_y", "end_y"),
+            ("start_x_value", "start_x"),
+            ("start_y_value", "start_y"),
+            ("end_x_value", "end_x"),
+            ("end_y_value", "end_y"),
+            ("target_x", "end_x"),
+            ("target_y", "end_y"),
+            ("start_x", "x"),
+            ("from_x", "x"),
+            ("start_y", "y"),
+            ("from_y", "y"),
+            ("end_x", "to_x"),
+            ("target_x", "to_x"),
+            ("end_y", "to_y"),
+            ("target_y", "to_y"),
+            ("content", "text"),
+            ("value", "text"),
+            ("url", "target"),
         )
         for src, dst in aliases:
             if src in normalized and src not in expected and dst in expected and dst not in normalized:
                 normalized[dst] = normalized.pop(src)
+
+        for int_key in (
+            "x", "y", "start_x", "start_y", "end_x", "end_y",
+            "x1", "y1", "x2", "y2", "to_x", "to_y",
+            "scroll_amount", "width", "height",
+        ):
+            if int_key in normalized and int_key in expected:
+                val = normalized[int_key]
+                if isinstance(val, (float, str)) and not isinstance(val, bool):
+                    try:
+                        normalized[int_key] = int(float(val))
+                    except (ValueError, TypeError):
+                        pass
         return normalized
 
     def _validate_tool_input(
@@ -979,7 +1080,7 @@ class ToolRegistry(ServiceBase):
                 if param.kind in (
                     inspect.Parameter.VAR_POSITIONAL,
                     inspect.Parameter.POSITIONAL_ONLY,
-                ) or param_name in ("self", "args"):
+                ) or param_name == "self":
                     continue
                 expected.add(param_name)
                 if param.default is inspect.Parameter.empty:

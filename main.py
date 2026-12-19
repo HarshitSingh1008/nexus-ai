@@ -107,6 +107,107 @@ def _ensure_ollama_running(settings, logger) -> bool:
     return False
 
 
+def acquire_single_instance_mutex(name: str = "Local\\NexusAI_Core_SingleInstance") -> tuple[bool, Any]:
+    """Acquire a Windows named mutex to enforce single-instance interactive launch."""
+    if sys.platform != "win32":
+        return True, None
+    try:
+        import ctypes
+        import ctypes.wintypes as w
+
+        kernel32 = ctypes.windll.kernel32
+        if hasattr(kernel32.CreateMutexW, "restype"):
+            try:
+                kernel32.CreateMutexW.argtypes = [w.LPVOID, w.BOOL, w.LPCWSTR]
+                kernel32.CreateMutexW.restype = w.HANDLE
+                kernel32.CloseHandle.argtypes = [w.HANDLE]
+                kernel32.CloseHandle.restype = w.BOOL
+            except Exception:
+                pass
+        handle = kernel32.CreateMutexW(None, False, name)
+        last_err = kernel32.GetLastError()
+        if last_err == 183:  # ERROR_ALREADY_EXISTS
+            if handle:
+                kernel32.CloseHandle(handle)
+            return False, None
+        return True, handle
+    except Exception:
+        return True, None
+
+
+def assign_kill_on_close_job(proc: Any) -> Any:
+    """Attach a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE to a child process."""
+    if sys.platform != "win32" or proc is None:
+        return None
+    proc_handle = getattr(proc, "_handle", None)
+    if not proc_handle:
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as w
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", w.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", w.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", w.DWORD),
+                ("SchedulingClass", w.DWORD),
+            ]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        if hasattr(kernel32.CreateJobObjectW, "restype"):
+            try:
+                kernel32.CreateJobObjectW.argtypes = [w.LPVOID, w.LPCWSTR]
+                kernel32.CreateJobObjectW.restype = w.HANDLE
+                kernel32.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+                kernel32.SetInformationJobObject.restype = w.BOOL
+                kernel32.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+                kernel32.AssignProcessToJobObject.restype = w.BOOL
+                kernel32.CloseHandle.argtypes = [w.HANDLE]
+                kernel32.CloseHandle.restype = w.BOOL
+            except Exception:
+                pass
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(info), ctypes.sizeof(info)
+        )
+        if ok and kernel32.AssignProcessToJobObject(job, w.HANDLE(int(proc_handle))):
+            return job
+        kernel32.CloseHandle(job)
+    except Exception:
+        pass
+    return None
+
+
 def main():
     """
     NEXUS AI boot sequence.
@@ -114,6 +215,12 @@ def main():
     Called when running `python main.py` or `nexus run`.
     """
     _configure_windows_stdio()
+    try:
+        from nexus_tools.win_driver.errors import enable_dpi_awareness
+
+        enable_dpi_awareness()
+    except Exception:
+        pass
     # ─── Step 0: Parse CLI arguments ─────────────────────────────────────────
     import argparse
 
@@ -122,9 +229,9 @@ def main():
     )
     parser.add_argument(
         "--ui-mode",
-        choices=["web", "overlay", "hud", "headless"],
+        choices=["web", "overlay", "headless"],
         default="web",
-        help="UI mode: web (default React/Three.js HUD), overlay (alias for web), hud (CustomTkinter fallback), headless (CLI)",
+        help="UI mode: web (default React/Three.js HUD), overlay (alias for web), headless (CLI)",
     )
     parser.add_argument(
         "--headless",
@@ -162,6 +269,13 @@ def main():
     # Handle --headless alias
     if args.headless:
         args.ui_mode = "headless"
+
+    _instance_mutex = None
+    if not args.selftest and not args.health_only:
+        acquired, _instance_mutex = acquire_single_instance_mutex()
+        if not acquired:
+            print("NEXUS AI is already running.")
+            sys.exit(0)
 
     # ─── Step 1: Configure Logging ───────────────────────────────────────────
     log_level = logging.DEBUG if args.verbose else logging.INFO
@@ -229,6 +343,7 @@ def main():
 
     # ─── Step 8-11: Initialize UI & Core Subsystems (Parallel for Fast Launch) ─
     overlay_proc = None
+    _overlay_job = None
     overlay_integration = None
     if args.ui_mode in ("web", "overlay") and not args.selftest and not args.health_only:
         try:
@@ -248,6 +363,7 @@ def main():
             overlay_proc = subprocess.Popen(
                 cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
             )
+            _overlay_job = assign_kill_on_close_job(overlay_proc)
             logger.info("Web UI process launched early (PID: %d)", overlay_proc.pid)
         except Exception as e:
             logger.warning("Early overlay launch skipped: %s", e)
@@ -453,6 +569,18 @@ def main():
                 ws.stop()
             audio = get_audio_tap_manager()
             audio.stop()
+            if overlay_proc is not None and overlay_proc.poll() is None:
+                overlay_proc.terminate()
+                try:
+                    overlay_proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    overlay_proc.kill()
+            if _overlay_job is not None and sys.platform == "win32":
+                try:
+                    import ctypes
+                    ctypes.windll.kernel32.CloseHandle(_overlay_job)
+                except Exception:
+                    pass
         except Exception as e:
             logging.getLogger("nexus.boot").debug("Shutdown cleanup error: %s", e)
 
@@ -477,6 +605,27 @@ def main():
     if health.warnings:
         print(f"  ({len(health.warnings)} warnings — run 'nexus health' for details)")
 
+    def _format_effective_config_banner() -> str:
+        from nexus_config.runtime_spec import load_runtime_spec
+        from nexus_overlay.config import get_overlay_config
+
+        spec = load_runtime_spec()
+        ov_cfg = get_overlay_config()
+        src = getattr(spec, "source_path", None) or "defaults"
+        return (
+            f"Effective runtime config (source={src}): "
+            f"approval_mode={spec.agents.approval_mode} "
+            f"desktop_control_mode={spec.agents.desktop_control_mode} "
+            f"vision_enabled={spec.live.vision_enabled} "
+            f"keyless_wake_word={spec.tools_and_memory.audio.keyless_wake_word_enabled} "
+            f"always_on_top={ov_cfg.always_on_top}"
+        )
+
+    try:
+        logger.info(_format_effective_config_banner())
+    except Exception:
+        pass
+
     # ─── Handle selftest ─────────────────────────────────────────────────────
     if args.selftest:
         import importlib
@@ -484,11 +633,21 @@ def main():
 
         selftest_ok = True
         required_mods = (
+            "nexus_tools.win_driver",
+            "nexus_brain.live_config", "nexus_brain.live_audio", "nexus_brain.live_vision",
+            "nexus_brain.hydra_pool", "nexus_brain.llm_providers",
+            "nexus_overlay.control_handlers", "nexus_overlay.voice_input",
             "pyautogui", "pyscreeze", "pytweening", "pygetwindow", "pyperclip",
             "PIL", "win32com.client", "pythoncom", "pywintypes", "dotenv", "comtypes",
             "requests", "huggingface_hub", "faster_whisper",
+            "sounddevice", "webrtcvad", "websockets", "httpx", "groq", "google.genai",
         )
         print("=== NEXUS AI --selftest ===")
+        try:
+            print(_format_effective_config_banner())
+        except Exception as exc:
+            print(f"[WARN] effective config banner failed: {exc}")
+
         for mod_name in required_mods:
             try:
                 importlib.import_module(mod_name)
@@ -496,6 +655,19 @@ def main():
             except Exception as exc:
                 print(f"[FAIL] import {mod_name}: {exc}")
                 selftest_ok = False
+
+        try:
+            from nexus_tools.registry import get_tool_registry
+
+            reg_names = get_tool_registry().list_llm_tool_names()
+            if len(reg_names) == 12:
+                print(f"[PASS] ToolRegistry loaded {len(reg_names)} canonical tools")
+            else:
+                print(f"[FAIL] ToolRegistry expected 12 tools, got {len(reg_names)}: {reg_names}")
+                selftest_ok = False
+        except Exception as exc:
+            print(f"[FAIL] ToolRegistry check exception: {exc}")
+            selftest_ok = False
 
         try:
             from nexus_tools.uia_worker import COMTYPES_GEN_DIR
@@ -511,6 +683,14 @@ def main():
         except Exception as exc:
             print(f"[FAIL] UIA screen_probe exception: {exc}")
             selftest_ok = False
+
+        try:
+            from nexus_brain.task_kernel import get_task_kernel
+
+            kernel = get_task_kernel()
+            asyncio.run(kernel.shutdown())
+        except Exception:
+            pass
 
         sys.exit(0 if selftest_ok else 1)
 
@@ -603,56 +783,6 @@ def _stop_background_loop(loop: asyncio.AbstractEventLoop, thread) -> None:
             loop.close()
     except Exception:
         pass
-
-
-def _run_hud_ui(orchestrator, loop: asyncio.AbstractEventLoop):
-    """Run the CustomTkinter JARVIS HUD with proper async integration."""
-    from nexus_ui.custom_hud import build_hud, run_hud
-
-    loop_thread = _start_background_loop(loop)
-    try:
-        hud = build_hud()
-
-        # Create async queues for event bus
-        output_queue = asyncio.Queue(maxsize=500)
-        progress_queue = asyncio.Queue(maxsize=200)
-
-        # Wire orchestrator queues to event bus
-        orchestrator.set_queues(output_queue, progress_queue)
-
-        # Wire HUD input callback to submit via orchestrator on the persistent loop
-        def on_user_input(text: str) -> None:
-            logger = logging.getLogger("nexus.boot")
-            logger.info("User input received (%d chars)", len(text))
-
-            # Schedule orchestrator.run on the persistent event loop
-            async def process():
-                try:
-                    result = await orchestrator.run(text)
-                    return result
-                except Exception as e:
-                    logger.error("Orchestrator error: %s", e)
-                    return {"final_response": f"Error: {e}"}
-
-            # Run on persistent loop (thread-safe)
-            future = asyncio.run_coroutine_threadsafe(process(), loop)
-            try:
-                future.result(timeout=60.0)
-            except Exception as e:
-                logger.error("Orchestrator future error: %s", e)
-
-            # The orchestrator now emits typed events directly to the event bus
-            # which the HUD subscribes to. No need to push to output_queue manually.
-
-        hud.set_input_callback(on_user_input)
-
-        # Set initial status
-        hud.set_status("Ready")
-
-        # Start the UI (this blocks)
-        run_hud(hud, headless=False)
-    finally:
-        _stop_background_loop(loop, loop_thread)
 
 
 def _run_headless_ui(orchestrator, loop: asyncio.AbstractEventLoop):

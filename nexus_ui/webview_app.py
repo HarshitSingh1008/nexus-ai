@@ -10,7 +10,7 @@ import logging
 import shutil
 import sys
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 try:
     import webview  # type: ignore
@@ -29,6 +29,29 @@ _ACTIVE_WINDOW = None
 _STEALTH_ENABLED = False
 
 
+def _configure_user32_ctypes(user32: Any) -> None:
+    """Ensure 64-bit safe HWND/HANDLE argtypes/restype on real Win32 user32 functions."""
+    try:
+        import ctypes.wintypes as w
+
+        if type(user32).__name__ == "MagicMock":
+            return
+        for name, argtypes, restype in (
+            ("SetWindowPos", [w.HWND, w.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, w.UINT], w.BOOL),
+            ("ShowWindow", [w.HWND, ctypes.c_int], w.BOOL),
+            ("IsIconic", [w.HWND], w.BOOL),
+            ("IsWindowVisible", [w.HWND], w.BOOL),
+            ("SetWindowDisplayAffinity", [w.HWND, w.DWORD], w.BOOL),
+            ("FindWindowW", [w.LPCWSTR, w.LPCWSTR], w.HWND),
+        ):
+            fn = getattr(user32, name, None)
+            if fn is not None and hasattr(fn, "argtypes"):
+                fn.argtypes = argtypes
+                fn.restype = restype
+    except Exception:
+        pass
+
+
 def summon_overlay(hwnd: Optional[int] = None) -> dict:
     """Promote the overlay window to HWND_TOPMOST without stealing keyboard focus."""
     if sys.platform != "win32":
@@ -40,6 +63,7 @@ def summon_overlay(hwnd: Optional[int] = None) -> dict:
         import ctypes
 
         user32 = ctypes.windll.user32
+        _configure_user32_ctypes(user32)
         SW_SHOWNOACTIVATE = 4
         HWND_TOPMOST = -1
         SWP_NOSIZE = 0x0001
@@ -81,6 +105,7 @@ def demote_overlay(hwnd: Optional[int] = None, always_on_top: Optional[bool] = N
         import ctypes
 
         user32 = ctypes.windll.user32
+        _configure_user32_ctypes(user32)
         HWND_NOTOPMOST = -2
         HWND_BOTTOM = 1
         SWP_NOSIZE = 0x0001
@@ -144,8 +169,10 @@ def set_window_stealth(hwnd: Optional[int], enabled: bool) -> dict:
             "reason": "Window handle unavailable",
         }
     try:
+        user32 = ctypes.windll.user32
+        _configure_user32_ctypes(user32)
         affinity = WDA_EXCLUDEFROMCAPTURE if enabled else WDA_NONE
-        ok = bool(ctypes.windll.user32.SetWindowDisplayAffinity(int(hwnd), affinity))
+        ok = bool(user32.SetWindowDisplayAffinity(int(hwnd), affinity))
         return {
             "supported": True,
             "enabled": bool(enabled and ok),
@@ -176,7 +203,9 @@ def _resolve_window_hwnd(window) -> Optional[int]:
         pass
     try:
         title = str(getattr(window, "title", "NEXUS") or "NEXUS")
-        hwnd = ctypes.windll.user32.FindWindowW(None, title)
+        user32 = ctypes.windll.user32
+        _configure_user32_ctypes(user32)
+        hwnd = user32.FindWindowW(None, title)
         return int(hwnd) if hwnd else None
     except Exception:
         return None
