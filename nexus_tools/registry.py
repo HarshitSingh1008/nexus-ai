@@ -174,7 +174,19 @@ class SharedUILock:
         if depth > 0:
             _ASYNC_UI_LOCK_DEPTH.set(depth + 1)
             return True
-        ok = await asyncio.to_thread(self._raw.acquire, True, timeout)
+        fut = asyncio.ensure_future(asyncio.to_thread(self._raw.acquire, True, timeout))
+        try:
+            ok = await asyncio.shield(fut)
+        except BaseException:
+            def _release_if_acquired(done_fut) -> None:
+                try:
+                    if not done_fut.cancelled() and done_fut.exception() is None and done_fut.result():
+                        self._raw.release()
+                except Exception:
+                    pass
+
+            fut.add_done_callback(_release_if_acquired)
+            raise
         if ok:
             _ASYNC_UI_LOCK_DEPTH.set(1)
         return ok
@@ -782,10 +794,33 @@ class ToolRegistry(ServiceBase):
             if is_ui or is_ui_op:
                 if not await self._ui_lock.acquire_async(timeout=15.0):
                     raise asyncio.TimeoutError("Timed out waiting for UI lock")
+                exec_holder: List[asyncio.Future] = []
                 try:
                     result = await asyncio.wait_for(
-                        self._call_tool(tool_func, tool_input), timeout=tool_timeout
+                        self._call_tool(
+                            tool_func,
+                            tool_input,
+                            executor_future_holder=exec_holder,
+                        ),
+                        timeout=tool_timeout,
                     )
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    if exec_holder:
+                        exec_fut = exec_holder[0]
+                        if not exec_fut.done():
+                            from nexus_tools.win_driver.errors import (
+                                cancel_active_input,
+                                clear_input_cancel,
+                            )
+
+                            cancel_active_input()
+                            try:
+                                await asyncio.wait_for(asyncio.shield(exec_fut), timeout=1.5)
+                            except Exception:
+                                pass
+                            finally:
+                                clear_input_cancel()
+                    raise
                 finally:
                     await self._ui_lock.__aexit__(None, None, None)
             else:
@@ -908,6 +943,7 @@ class ToolRegistry(ServiceBase):
         self,
         tool_func: Callable,
         tool_input: Dict[str, Any],
+        executor_future_holder: Optional[List[asyncio.Future]] = None,
     ) -> str:
         """
         Call a tool function with the given input.
@@ -926,10 +962,11 @@ class ToolRegistry(ServiceBase):
             return await tool_func(**tool_input)
         
         # Plain sync function — run in executor
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(
-            None, lambda: tool_func(**tool_input)
-        )
+        loop = asyncio.get_running_loop()
+        exec_fut = loop.run_in_executor(None, lambda: tool_func(**tool_input))
+        if executor_future_holder is not None:
+            executor_future_holder.append(exec_fut)
+        return await asyncio.shield(exec_fut)
     
     def execute_sync(
         self,

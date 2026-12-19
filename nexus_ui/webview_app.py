@@ -7,6 +7,7 @@ import argparse
 import ctypes
 import hashlib
 import logging
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -438,6 +439,17 @@ def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = 
     global _ACTIVE_WINDOW
     _ACTIVE_WINDOW = window
 
+    def _on_shown_summon() -> None:
+        try:
+            api.summon_overlay()
+        except Exception:
+            pass
+
+    try:
+        window.events.shown += _on_shown_summon
+    except Exception:
+        pass
+
     if stealth:
         def _apply_initial_stealth() -> None:
             api.toggle_stealth(True)
@@ -461,7 +473,8 @@ def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = 
         except Exception:
             pass
 
-    storage_dir = Path.home() / ".nexus_ai" / "overlay_storage"
+    custom_storage = os.environ.get("NEXUS_OVERLAY_STORAGE_DIR", "").strip()
+    storage_dir = Path(custom_storage) if custom_storage else (Path.home() / ".nexus_ai" / "overlay_storage")
     storage_dir.mkdir(parents=True, exist_ok=True)
     _bust_stale_webview_cache(dist, storage_dir)
 

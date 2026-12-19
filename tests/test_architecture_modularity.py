@@ -60,3 +60,58 @@ def test_live_flush_playback_survives_portaudio_error():
     assert len(sess._pcm_buf) == 0
     mock_stop.assert_called_once()
     mock_ensure.assert_called_once()
+
+
+def test_no_phantom_self_getattr():
+    import ast
+
+    root = Path(__file__).resolve().parent.parent
+    py_files = [root / "main.py"] + [
+        p for d in root.glob("nexus*") if d.is_dir() for p in d.rglob("*.py")
+    ]
+    assigned_attrs: set[str] = set()
+    getattr_calls: list[tuple[str, int, str]] = []
+
+    for path in py_files:
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                assigned_attrs.add(node.name)
+            elif isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, ast.Assign):
+                        for target in item.targets:
+                            if isinstance(target, ast.Name):
+                                assigned_attrs.add(target.id)
+                    elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+                        assigned_attrs.add(item.target.id)
+            elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self":
+                if isinstance(node.ctx, ast.Store):
+                    assigned_attrs.add(node.attr)
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "setattr":
+                if (
+                    len(node.args) >= 2
+                    and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id == "self"
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)
+                ):
+                    assigned_attrs.add(node.args[1].value)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
+                if (
+                    len(node.args) >= 2
+                    and isinstance(node.args[0], ast.Name)
+                    and node.args[0].id == "self"
+                    and isinstance(node.args[1], ast.Constant)
+                    and isinstance(node.args[1].value, str)
+                ):
+                    attr = node.args[1].value
+                    if not (attr.startswith("__") and attr.endswith("__")):
+                        getattr_calls.append((str(path.relative_to(root)), node.lineno, attr))
+
+    phantom = [
+        f"{rel}:{lineno} -> getattr(self, {attr!r})"
+        for rel, lineno, attr in getattr_calls
+        if attr not in assigned_attrs
+    ]
+    assert not phantom, "Phantom getattr(self, ...) references found:\n" + "\n".join(phantom)

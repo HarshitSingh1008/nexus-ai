@@ -100,6 +100,7 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
         self._hold_thread: Optional[threading.Thread] = None
         self._hold_running = False
         self._hold_active = False
+        self._hold_started_at: float = 0.0
         self._hold_lock = threading.Lock()
         # Native Gemini Live full-duplex spine (LOCAL/private mode toggles here)
         self._live_session: Optional[Any] = None
@@ -174,6 +175,17 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
         return True
 
     def _push_live_status(self, payload: Dict[str, Any]) -> None:
+        if payload.get("connected") is False:
+            with self._hold_lock:
+                self._hold_active = False
+                self._hold_started_at = 0.0
+            if self._wake_word_daemon:
+                resume_fn = getattr(self._wake_word_daemon, "resume", None)
+                if callable(resume_fn):
+                    try:
+                        resume_fn()
+                    except Exception:
+                        pass
         ws = self._ws_server
         if hasattr(ws, "send_live_status"):
             ws.send_live_status(payload)
@@ -464,12 +476,14 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
         original_callback = self._wake_word_daemon._callback
 
         def _is_wake_busy() -> bool:
-            if getattr(self, "_hud_state", "idle") != "idle":
+            if self._current_state != "idle" or self._hold_active:
                 return True
-            live = getattr(self, "_live_session", None)
-            if live is not None and getattr(live, "_state", "idle") != "idle":
+            live = self._live_session
+            if live is not None and (
+                live._state != "idle" or live.activity_active or live.is_playing()
+            ):
                 return True
-            if self._tts_engine and self._tts_engine.is_speaking():
+            if self._tts_engine is not None and self._tts_engine.is_speaking():
                 return True
             return False
 

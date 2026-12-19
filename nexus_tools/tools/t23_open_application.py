@@ -829,20 +829,28 @@ def open_application(name: str, args: Optional[List[str]] = None) -> str:
                 verification_detail = f"Window found: '{window['title']}' (PID {window['pid']})"
                 if launched_pid is None:
                     launched_pid = window["pid"]
+                try:
+                    from nexus_tools.screen_probe import focus_window_handle
+
+                    focus_window_handle(int(window["hwnd"]))
+                    time.sleep(0.15)
+                except Exception:
+                    pass
                 break
-            
-            proc = _find_process_by_name(verify_process_names, start_time - 1.0)
-            if proc:
-                verified = True
-                verification_detail = f"Process found: {proc['name']} (PID {proc['pid']})"
-                if launched_pid is None:
-                    launched_pid = proc["pid"]
-                break
-            
-            if launched_pid and _is_pid_alive(launched_pid):
-                verified = True
-                verification_detail = f"Launched process alive (PID {launched_pid})"
-                break
+
+            if _i >= 15:
+                proc = _find_process_by_name(verify_process_names, start_time - 1.0)
+                if proc:
+                    verified = True
+                    verification_detail = f"Process found: {proc['name']} (PID {proc['pid']})"
+                    if launched_pid is None:
+                        launched_pid = proc["pid"]
+                    break
+
+                if launched_pid and _is_pid_alive(launched_pid):
+                    verified = True
+                    verification_detail = f"Launched process alive (PID {launched_pid})"
+                    break
 
         if not verified and is_shortcut_launch:
             verified = True
@@ -860,6 +868,13 @@ def open_application(name: str, args: Optional[List[str]] = None) -> str:
                 verified = True
                 verification_detail = f"Existing window active: '{existing_win['title']}' (PID {existing_win['pid']})"
                 launched_pid = launched_pid or existing_win["pid"]
+                try:
+                    from nexus_tools.screen_probe import focus_window_handle
+
+                    focus_window_handle(int(existing_win["hwnd"]))
+                    time.sleep(0.15)
+                except Exception:
+                    pass
     
     duration_ms = (time.perf_counter() - start_time) * 1000
     

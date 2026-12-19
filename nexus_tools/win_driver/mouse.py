@@ -7,8 +7,10 @@ import time
 from typing import Optional
 
 from nexus_tools.win_driver.errors import (
+    WIN_INPUT_LOCK,
     UIPIBlockedError,
     get_virtual_screen_bounds,
+    is_input_cancelled,
     to_absolute_mouse_coords,
 )
 
@@ -60,21 +62,22 @@ def win32_click_at(
     abs_flags = 0x8000 | 0x4000  # MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
     down, up = (0x0008, 0x0010) if right else (0x0002, 0x0004)
 
-    user32.SetCursorPos(int(x), int(y))
-    time.sleep(0.01)
-
-    for _ in range(2 if double else 1):
-        pair = (INPUT * 2)(
-            INPUT(type=0, u=_U(mi=MOUSEINPUT(nx, ny, 0, down | abs_flags, 0, None))),
-            INPUT(type=0, u=_U(mi=MOUSEINPUT(nx, ny, 0, up | abs_flags, 0, None))),
-        )
-        sent = user32.SendInput(2, pair, ctypes.sizeof(INPUT))
-        if sent < 2:
-            raise UIPIBlockedError("uipi_blocked: SendInput dropped mouse click input")
+    with WIN_INPUT_LOCK:
+        user32.SetCursorPos(int(x), int(y))
         time.sleep(0.01)
 
-    if restore_cursor and orig_pos:
-        user32.SetCursorPos(orig_pos[0], orig_pos[1])
+        for _ in range(2 if double else 1):
+            pair = (INPUT * 2)(
+                INPUT(type=0, u=_U(mi=MOUSEINPUT(nx, ny, 0, down | abs_flags, 0, None))),
+                INPUT(type=0, u=_U(mi=MOUSEINPUT(nx, ny, 0, up | abs_flags, 0, None))),
+            )
+            sent = user32.SendInput(2, pair, ctypes.sizeof(INPUT))
+            if sent < 2:
+                raise UIPIBlockedError("uipi_blocked: SendInput dropped mouse click input")
+            time.sleep(0.01)
+
+        if restore_cursor and orig_pos:
+            user32.SetCursorPos(orig_pos[0], orig_pos[1])
 
 
 def win32_drag(
@@ -110,17 +113,22 @@ def win32_drag(
         if sent < 1:
             raise UIPIBlockedError("uipi_blocked: SendInput dropped mouse drag input")
 
-    _send(sx, sy, MOUSEEVENTF_MOVE)
-    time.sleep(0.02)
-    _send(sx, sy, down_flag)
-    steps = 20
-    step_sleep = max(0.005, (max(50, int(duration_ms)) / 1000.0) / steps)
-    for i in range(1, steps + 1):
-        ix = int(sx + (ex - sx) * (i / steps))
-        iy = int(sy + (ey - sy) * (i / steps))
-        _send(ix, iy, MOUSEEVENTF_MOVE)
-        time.sleep(step_sleep)
-    _send(ex, ey, up_flag)
+    with WIN_INPUT_LOCK:
+        _send(sx, sy, MOUSEEVENTF_MOVE)
+        time.sleep(0.02)
+        _send(sx, sy, down_flag)
+        steps = 20
+        step_sleep = max(0.005, (max(50, int(duration_ms)) / 1000.0) / steps)
+        ix, iy = sx, sy
+        for i in range(1, steps + 1):
+            if is_input_cancelled():
+                _send(ix, iy, up_flag)
+                return
+            ix = int(sx + (ex - sx) * (i / steps))
+            iy = int(sy + (ey - sy) * (i / steps))
+            _send(ix, iy, MOUSEEVENTF_MOVE)
+            time.sleep(step_sleep)
+        _send(ex, ey, up_flag)
 
 
 def win32_move(x: int, y: int, duration: float = 0.2) -> None:

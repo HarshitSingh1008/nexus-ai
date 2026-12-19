@@ -7,7 +7,7 @@ import sys
 import time
 from typing import Any, Dict, Optional
 
-from nexus_tools.win_driver.errors import UIPIBlockedError
+from nexus_tools.win_driver.errors import WIN_INPUT_LOCK, UIPIBlockedError
 from nexus_tools.win_driver.keyboard import win32_hotkey
 
 CF_UNICODETEXT = 13
@@ -98,17 +98,18 @@ def clipboard_paste(
         except Exception:
             pass
 
-    if text is not None:
-        pyperclip.copy(str(text))
-        time.sleep(0.05)
+    with WIN_INPUT_LOCK:
+        if text is not None:
+            pyperclip.copy(str(text))
+            time.sleep(0.05)
 
-    _send_ctrl_combo("v")
-    time.sleep(0.18)
+        _send_ctrl_combo("v")
+        time.sleep(0.18)
 
-    if restore_previous and has_text_clip and prev_clip is not None:
-        try:
-            pyperclip.copy(prev_clip)
-        except Exception:
-            pass
+        if restore_previous and has_text_clip and prev_clip is not None:
+            try:
+                pyperclip.copy(prev_clip)
+            except Exception:
+                pass
 
     return {"chars_pasted": len(str(text)) if text is not None else 0}

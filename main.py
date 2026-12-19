@@ -196,7 +196,8 @@ def assign_kill_on_close_job(proc: Any) -> Any:
         if not job:
             return None
         info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        # Allow sandboxed child processes (e.g. WebView2) to break away while still killing on job close
+        info.BasicLimitInformation.LimitFlags = 0x2000 | 0x0800 | 0x1000
         ok = kernel32.SetInformationJobObject(
             job, 9, ctypes.byref(info), ctypes.sizeof(info)
         )
@@ -215,12 +216,6 @@ def main():
     Called when running `python main.py` or `nexus run`.
     """
     _configure_windows_stdio()
-    try:
-        from nexus_tools.win_driver.errors import enable_dpi_awareness
-
-        enable_dpi_awareness()
-    except Exception:
-        pass
     # ─── Step 0: Parse CLI arguments ─────────────────────────────────────────
     import argparse
 
@@ -265,6 +260,13 @@ def main():
         from nexus_ui.webview_app import run_webui
 
         sys.exit(run_webui(dev=args.webview_dev, debug=args.verbose))
+
+    try:
+        from nexus_tools.win_driver.errors import enable_dpi_awareness
+
+        enable_dpi_awareness()
+    except Exception:
+        pass
 
     # Handle --headless alias
     if args.headless:
@@ -360,11 +362,76 @@ def main():
             )
             if args.webview_dev:
                 cmd.append("--dev")
+            from nexus_config.settings import APP_ROOT
+
+            log_dir = APP_ROOT / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            webview_stderr_path = log_dir / "webview_stderr.log"
+            webview_stderr_fh = open(webview_stderr_path, "a", encoding="utf-8", errors="replace")
             overlay_proc = subprocess.Popen(
-                cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                cmd,
+                stderr=webview_stderr_fh,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            _overlay_job = assign_kill_on_close_job(overlay_proc)
+            if "--webview-only" not in cmd:
+                _overlay_job = assign_kill_on_close_job(overlay_proc)
             logger.info("Web UI process launched early (PID: %d)", overlay_proc.pid)
+
+            def _watch_webview_startup() -> None:
+                import tempfile
+                import time as _time
+
+                deadline = _time.monotonic() + 12.0
+                while _time.monotonic() < deadline:
+                    if overlay_proc.poll() is not None:
+                        break
+                    ws = getattr(overlay_integration, "_ws_server", None)
+                    clients = getattr(ws, "_clients", None)
+                    if clients and len(clients) > 0:
+                        return
+                    _time.sleep(0.5)
+
+                rc = overlay_proc.poll()
+                if rc is None:
+                    ws = getattr(overlay_integration, "_ws_server", None)
+                    clients = getattr(ws, "_clients", None)
+                    if clients and len(clients) > 0:
+                        return
+                try:
+                    tail = webview_stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
+                except Exception:
+                    tail = []
+                logger.warning(
+                    "Web UI did not connect within 12s (rc=%s). webview_stderr.log tail:\n%s",
+                    rc,
+                    "\n".join(tail) if tail else "<empty>",
+                )
+                if rc is None:
+                    try:
+                        overlay_proc.terminate()
+                        overlay_proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                try:
+                    retry_env = os.environ.copy()
+                    retry_env["NEXUS_OVERLAY_STORAGE_DIR"] = tempfile.mkdtemp(prefix="nexus_wv2_")
+                    subprocess.Popen(
+                        cmd,
+                        env=retry_env,
+                        stderr=webview_stderr_fh,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    logger.info("Retried Web UI launch with fresh temp storage dir")
+                except Exception as retry_exc:
+                    logger.warning("Web UI retry launch failed: %s", retry_exc)
+
+            import threading as _threading
+
+            _threading.Thread(
+                target=_watch_webview_startup,
+                daemon=True,
+                name="nexus-webview-watchdog",
+            ).start()
         except Exception as e:
             logger.warning("Early overlay launch skipped: %s", e)
 
@@ -397,11 +464,12 @@ def main():
         store.warmup_async()
         memory = get_memory_store()
         import threading
-        threading.Thread(
-            target=lambda: asyncio.run(memory.recover_crashed_sessions()),
-            daemon=True,
-            name="nexus-crash-recovery",
-        ).start()
+        if os.environ.get("NEXUS_DISTILL_CRASHED_SESSIONS", "0") == "1":
+            threading.Thread(
+                target=lambda: asyncio.run(memory.recover_crashed_sessions()),
+                daemon=True,
+                name="nexus-crash-recovery",
+            ).start()
         memory.prune_old_artifacts(48.0)
         logger.info("Memory subsystem scheduled for background warmup")
         try:

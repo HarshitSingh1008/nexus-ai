@@ -236,6 +236,24 @@ class OverlayVoiceMixin:
 
     async def _handle_hold_to_talk(self, phase: str) -> None:
         """Start/stop hold-to-talk capture (global hotkey)."""
+        def _pause_wake_word() -> None:
+            if self._wake_word_daemon:
+                fn = getattr(self._wake_word_daemon, "pause", None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+
+        def _resume_wake_word() -> None:
+            if self._wake_word_daemon:
+                fn = getattr(self._wake_word_daemon, "resume", None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+
         if phase == "down":
             self.on_user_turn_start()
         try:
@@ -244,137 +262,129 @@ class OverlayVoiceMixin:
             capture = get_audio_capture()
         except Exception as e:
             logger.debug("Hold-to-talk capture unavailable: %s", e)
-            return
+            capture = None
 
         live = getattr(self, "_live_session", None)
-        if live is not None and not live.private_mode and self._live_enabled():
-            use_live = live.connected
-            if not use_live and phase == "down":
-                use_live = await self._ensure_live_for_voice()
-            if use_live and live.connected:
-                if phase == "down":
+
+        if phase == "up":
+            try:
+                if live is not None and not live.private_mode and self._live_enabled() and live.connected:
                     with self._hold_lock:
-                        if self._hold_active:
-                            return
-                        self._hold_active = True
-                    self.summon_overlay()
-                    if self._wake_word_daemon:
-                        pause_fn = getattr(self._wake_word_daemon, "pause", None)
-                        if callable(pause_fn):
-                            try:
-                                pause_fn()
-                            except Exception:
-                                pass
-                elif phase == "up":
-                    with self._hold_lock:
-                        if not self._hold_active:
-                            return
-                await live.hold_activity(phase)
-                if phase == "up":
-                    if self._wake_word_daemon:
-                        resume_fn = getattr(self._wake_word_daemon, "resume", None)
-                        if callable(resume_fn):
-                            try:
-                                resume_fn()
-                            except Exception:
-                                pass
-                    with self._hold_lock:
-                        self._hold_active = False
-                return
+                        was_active = self._hold_active
+                    if was_active:
+                        await live.hold_activity("up")
+                elif capture is not None and capture.is_capturing():
+                    try:
+                        import winsound
 
-        if phase == "down":
-            with self._hold_lock:
-                if self._hold_active or capture.is_capturing() or getattr(self, "_mic_toggling", False):
-                    return
-                self._hold_active = True
-            self.summon_overlay()
-            if self._tts_engine and self._tts_engine.is_speaking():
-                try:
-                    await self._tts_engine.stop()
-                except Exception:
-                    pass
-
-            def _pause_wake_word() -> None:
-                if self._wake_word_daemon:
-                    fn = getattr(self._wake_word_daemon, "pause", None)
-                    if callable(fn):
-                        try:
-                            fn()
-                        except Exception:
-                            pass
-
-            def _resume_wake_word() -> None:
-                if self._wake_word_daemon:
-                    fn = getattr(self._wake_word_daemon, "resume", None)
-                    if callable(fn):
-                        try:
-                            fn()
-                        except Exception:
-                            pass
-
-            _pause_wake_word()
-            if not await asyncio.to_thread(capture.ensure_started):
-                _resume_wake_word()
+                        winsound.Beep(660, 35)
+                    except Exception:
+                        pass
+                    self.set_state("thinking")
+                    self._ws_server.send_message("system", "Transcribing...")
+                    capture.stop_capture()
+            except Exception as e:
+                logger.debug("Hold-to-talk release finalize error: %s", e)
+            finally:
                 with self._hold_lock:
                     self._hold_active = False
-                return
-
-            def on_transcript(transcript: str) -> None:
-                try:
-                    cleaned = self._filter_fallback_transcript(transcript)
-                    if cleaned:
-                        self.set_state("thinking")
-                        self._ws_server.send_message("user", cleaned, source="voice")
-                        self._run_coro_threadsafe(self._process_text_input(cleaned, input_type="voice"))
-                    else:
-                        self.set_state("idle")
-                finally:
-                    _resume_wake_word()
-                    with self._hold_lock:
-                        self._hold_active = False
-
-            ok = capture.capture_once(
-                callback=on_transcript,
-                max_duration=30.0,
-                silence_timeout=0.55,
-                min_speech_duration=0.15,
-                on_frame=self._audio_tap.push_mic_frame,
-                on_transcribing=lambda: (self.set_state("thinking"), self._ws_server.send_message("system", "Transcribing...")),
-                hold_mode=True,
-            )
-            if ok:
-                try:
-                    import winsound
-
-                    winsound.Beep(880, 40)
-                except Exception:
-                    pass
-                self.set_state("listening")
-                self._ws_server.send_message("system", "Listening (hold)...")
-            else:
+                    self._hold_started_at = 0.0
                 _resume_wake_word()
-                with self._hold_lock:
-                    self._hold_active = False
             return
 
-        with self._hold_lock:
-            if not self._hold_active:
-                return
-        try:
-            if capture.is_capturing():
-                try:
-                    import winsound
+        if capture is None:
+            return
 
-                    winsound.Beep(660, 35)
+        live_active = bool(live is not None and getattr(live, "activity_active", False))
+        cap_active = bool(capture.is_capturing())
+        with self._hold_lock:
+            if self._hold_active:
+                started_at = getattr(self, "_hold_started_at", 0.0)
+                stale_age = (time.monotonic() - started_at) > 35.0 if started_at else False
+                if stale_age or (not live_active and not cap_active):
+                    self._hold_active = False
+                    self._hold_started_at = 0.0
+
+        if live is not None and not live.private_mode and self._live_enabled():
+            use_live = live.connected
+            if not use_live:
+                use_live = await self._ensure_live_for_voice()
+            if use_live and live.connected:
+                with self._hold_lock:
+                    if self._hold_active:
+                        return
+                    self._hold_active = True
+                    self._hold_started_at = time.monotonic()
+                self.summon_overlay()
+                _pause_wake_word()
+                try:
+                    await live.hold_activity("down")
                 except Exception:
-                    pass
-                self.set_state("thinking")
-                self._ws_server.send_message("system", "Transcribing...")
-                capture.stop_capture()
-        except Exception as e:
-            logger.debug("Hold-to-talk release finalize error: %s", e)
+                    with self._hold_lock:
+                        self._hold_active = False
+                        self._hold_started_at = 0.0
+                    _resume_wake_word()
+                    raise
+                return
+
+        with self._hold_lock:
+            if self._hold_active or capture.is_capturing() or getattr(self, "_mic_toggling", False):
+                return
+            self._hold_active = True
+            self._hold_started_at = time.monotonic()
+        self.summon_overlay()
+        if self._tts_engine and self._tts_engine.is_speaking():
+            try:
+                await self._tts_engine.stop()
+            except Exception:
+                pass
+
+        _pause_wake_word()
+        if not await asyncio.to_thread(capture.ensure_started):
+            _resume_wake_word()
             with self._hold_lock:
                 self._hold_active = False
+                self._hold_started_at = 0.0
+            return
+
+        def on_transcript(transcript: str) -> None:
+            try:
+                cleaned = self._filter_fallback_transcript(transcript)
+                if cleaned:
+                    self.set_state("thinking")
+                    self._ws_server.send_message("user", cleaned, source="voice")
+                    self._run_coro_threadsafe(self._process_text_input(cleaned, input_type="voice"))
+                else:
+                    self.set_state("idle")
+            finally:
+                _resume_wake_word()
+                with self._hold_lock:
+                    self._hold_active = False
+                    self._hold_started_at = 0.0
+
+        ok = capture.capture_once(
+            callback=on_transcript,
+            max_duration=30.0,
+            silence_timeout=0.55,
+            min_speech_duration=0.15,
+            on_frame=self._audio_tap.push_mic_frame,
+            on_transcribing=lambda: (self.set_state("thinking"), self._ws_server.send_message("system", "Transcribing...")),
+            hold_mode=True,
+        )
+        if ok:
+            try:
+                import winsound
+
+                winsound.Beep(880, 40)
+            except Exception:
+                pass
+            self.set_state("listening")
+            self._ws_server.send_message("system", "Listening (hold)...")
+        else:
+            _resume_wake_word()
+            with self._hold_lock:
+                self._hold_active = False
+                self._hold_started_at = 0.0
 
     async def _handle_mic_toggle_inner(self, action: str) -> None:
         self.on_user_turn_start()

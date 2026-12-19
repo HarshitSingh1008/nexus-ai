@@ -432,7 +432,15 @@ class LiveAudioMixin:
     ) -> None:
         """Drain buffered PCM into sounddevice without blocking the audio callback."""
         if status:
-            logger.warning("Live output callback status: %s", status)
+            with self._buf_lock:
+                has_active_audio = self._callback_active_audio or bool(self._pcm_buf)
+            if has_active_audio:
+                now = time.monotonic()
+                if now - getattr(self, "_last_underflow_warn_at", 0.0) >= 5.0:
+                    self._last_underflow_warn_at = now
+                    logger.warning("Live output callback status: %s", status)
+            else:
+                logger.debug("Live output callback idle status: %s", status)
         needed = max(0, int(frames)) * 2
         played = b""
         try:

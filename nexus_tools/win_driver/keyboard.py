@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import sys
 import time
-from typing import List
+from typing import Any, List
 
-from nexus_tools.win_driver.errors import UIPIBlockedError
+from nexus_tools.win_driver.errors import (
+    WIN_INPUT_LOCK,
+    UIPIBlockedError,
+    is_input_cancelled,
+)
 
 _ALIASES = {
     "windows": "win",
@@ -93,28 +97,43 @@ def _keybd_input_types():
 
 
 def win32_type_unicode(text: str) -> None:
-    """Type Unicode text using Win32 SendInput KEYEVENTF_UNICODE (never touches clipboard)."""
+    """Type Unicode text using atomic batched Win32 SendInput (never touches clipboard)."""
     if sys.platform != "win32":
         raise RuntimeError("win32_type_unicode is Windows-only")
+    if not text:
+        return
     ctypes, KEYBDINPUT, _U, INPUT = _keybd_input_types()
     user32 = ctypes.windll.user32
 
+    events: List[Any] = []
     for ch in text:
-        if ch == "\n":
-            user32.keybd_event(0x0D, 0, 0, 0)
-            user32.keybd_event(0x0D, 0, 2, 0)
-            time.sleep(0.025)
+        if ch == "\r":
             continue
-        pair = (INPUT * 2)(
-            INPUT(type=1, u=_U(ki=KEYBDINPUT(0, ord(ch), 0x0004, 0, None))),
-            INPUT(type=1, u=_U(ki=KEYBDINPUT(0, ord(ch), 0x0004 | 0x0002, 0, None))),
-        )
-        sent = user32.SendInput(2, pair, ctypes.sizeof(INPUT))
-        if sent < 2:
-            raise UIPIBlockedError(
-                "uipi_blocked: SendInput dropped synthetic input (target window may be elevated or UIPI-protected)"
-            )
-        time.sleep(0.025)
+        if ch == "\n":
+            events.append(INPUT(type=1, u=_U(ki=KEYBDINPUT(0x0D, 0, 0x0000, 0, None))))
+            events.append(INPUT(type=1, u=_U(ki=KEYBDINPUT(0x0D, 0, 0x0002, 0, None))))
+        else:
+            code = ord(ch)
+            events.append(INPUT(type=1, u=_U(ki=KEYBDINPUT(0, code, 0x0004, 0, None))))
+            events.append(INPUT(type=1, u=_U(ki=KEYBDINPUT(0, code, 0x0004 | 0x0002, 0, None))))
+
+    if not events:
+        return
+
+    chunk_size = 128  # max 128 INPUT events (64 chars) per SendInput call
+    with WIN_INPUT_LOCK:
+        for i in range(0, len(events), chunk_size):
+            if is_input_cancelled():
+                return
+            chunk = events[i : i + chunk_size]
+            arr = (INPUT * len(chunk))(*chunk)
+            sent = user32.SendInput(len(chunk), arr, ctypes.sizeof(INPUT))
+            if sent < len(chunk):
+                raise UIPIBlockedError(
+                    "uipi_blocked: SendInput dropped synthetic input (target window may be elevated or UIPI-protected)"
+                )
+            if i + chunk_size < len(events):
+                time.sleep(0.002)
 
 
 def win32_hotkey(keys: List[str]) -> None:
@@ -148,25 +167,26 @@ def win32_hotkey(keys: List[str]) -> None:
     mains = [k for k in norm_keys if k not in _MODIFIERS]
 
     pressed_mods: List[int] = []
-    try:
-        for m in mods:
-            mvk = _to_vk(m)
-            _send_vk(mvk, key_up=False)
-            pressed_mods.append(mvk)
-        if mods and mains:
-            time.sleep(0.025)
-        for k in mains:
-            vk = _to_vk(k)
-            _send_vk(vk, key_up=False)
-            _send_vk(vk, key_up=True)
-        if pressed_mods:
-            time.sleep(0.025)
-    finally:
-        for mvk in reversed(pressed_mods):
-            try:
-                _send_vk(mvk, key_up=True)
-            except Exception:
-                pass
+    with WIN_INPUT_LOCK:
+        try:
+            for m in mods:
+                mvk = _to_vk(m)
+                _send_vk(mvk, key_up=False)
+                pressed_mods.append(mvk)
+            if mods and mains:
+                time.sleep(0.025)
+            for k in mains:
+                vk = _to_vk(k)
+                _send_vk(vk, key_up=False)
+                _send_vk(vk, key_up=True)
+            if pressed_mods:
+                time.sleep(0.025)
+        finally:
+            for mvk in reversed(pressed_mods):
+                try:
+                    _send_vk(mvk, key_up=True)
+                except Exception:
+                    pass
 
 
 def press_key(key: str) -> None:

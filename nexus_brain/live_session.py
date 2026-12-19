@@ -695,7 +695,7 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
             u_clean = (user or "").strip()
             if len(u_clean) < 20:
                 return
-            if os.environ.get("NEXUS_LIVE_BG_MEMORY", "1") == "0":
+            if os.environ.get("NEXUS_LIVE_BG_MEMORY", "0") != "1":
                 return
             u_low = u_clean.lower()
             _FACT_SIGNALS = (

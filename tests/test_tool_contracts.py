@@ -256,7 +256,8 @@ def test_wake_word_routes_exclusively_to_live_when_connected():
     from nexus_overlay.core_integration import OverlayIntegration
 
     overlay = OverlayIntegration.__new__(OverlayIntegration)
-    overlay._hud_state = "idle"
+    overlay._current_state = "idle"
+    overlay._hold_active = False
     overlay._private_mode = False
     overlay._tts_engine = None
     overlay._process_text_input = AsyncMock()
@@ -269,6 +270,8 @@ def test_wake_word_routes_exclusively_to_live_when_connected():
     live = MagicMock()
     live.connected = True
     live._state = "idle"
+    live.activity_active = False
+    live.is_playing.return_value = False
     live.hold_activity = AsyncMock()
     live.send_text_turn = AsyncMock()
     overlay._live_session = live
@@ -284,9 +287,9 @@ def test_wake_word_routes_exclusively_to_live_when_connected():
     overlay._hook_wake_word_callback()
 
     assert captured_busy["fn"]() is False
-    overlay._hud_state = "speaking"
+    overlay._current_state = "speaking"
     assert captured_busy["fn"]() is True
-    overlay._hud_state = "idle"
+    overlay._current_state = "idle"
 
     # Bare wake phrase -> hold_activity("down", auto_stop=True)
     captured_cb["fn"](WakeWordEvent(type="transcription", text="Hey Nexus", state=WakeWordState.IDLE))

@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 VENV_PYTHON = ROOT / "venv" / "Scripts" / "python.exe"
 FROZEN_EXE = ROOT / "dist" / "NexusAI" / "NexusAI.exe"
 GUI_E2E_TEST = "tests/test_e2e_windows_gauntlet.py"
+LIVE_WINDOWS_E2E_TEST = "tests/test_live_windows_e2e.py"
 
 
 @dataclass
@@ -25,10 +26,12 @@ class GateResult:
     detail: str = ""
 
 
-def build_pytest_suite_args(*, include_gui_e2e: bool = False) -> List[str]:
+def build_pytest_suite_args(*, include_gui_e2e: bool = False, include_live_windows: bool = False) -> List[str]:
     args = ["-m", "pytest", "-q"]
     if not include_gui_e2e:
         args.append(f"--ignore={GUI_E2E_TEST}")
+    if not include_live_windows:
+        args.append(f"--ignore={LIVE_WINDOWS_E2E_TEST}")
     return args
 
 
@@ -74,6 +77,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--skip-build", action="store_true", help="Skip PyInstaller executable build")
     parser.add_argument("--rebuild-frontend", action="store_true", help="Force frontend npm run build")
     parser.add_argument("--include-gui-e2e", action="store_true", help="Include GUI E2E gauntlet test")
+    parser.add_argument("--live-windows", action="store_true", help="Include unmocked Live Windows 11 Notepad E2E gauntlet")
     return parser.parse_args(argv)
 
 
@@ -114,6 +118,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p2 = _run_cmd([
         py, "-m", "pytest",
         "tests/test_architecture_modularity.py",
+        "tests/test_chaos_runtime.py",
+        "tests/test_concurrency_stress.py",
         "tests/test_tool_contracts.py",
         "tests/test_win_driver.py",
         "tests/test_production_hardening.py",
@@ -127,7 +133,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Gate 3 — Full Headless Regression Suite
     t0 = time.perf_counter()
-    p3 = _run_cmd([py, *build_pytest_suite_args(include_gui_e2e=args.include_gui_e2e)])
+    p3 = _run_cmd([py, *build_pytest_suite_args(include_gui_e2e=args.include_gui_e2e, include_live_windows=args.live_windows)])
     last_line = next((ln.strip() for ln in reversed((p3.stdout or "").splitlines()) if ln.strip()), "")
     if p3.returncode != 0:
         return fail_out(GateResult("3. Full Headless Regression Suite", False, time.perf_counter() - t0, last_line), p3)

@@ -3,7 +3,26 @@
 from __future__ import annotations
 
 import sys
+import threading
 from typing import Tuple
+
+WIN_INPUT_LOCK = threading.RLock()
+_INPUT_CANCEL_EVENT = threading.Event()
+
+
+def cancel_active_input() -> None:
+    """Signal any in-flight Win32 input primitive to abort cooperatively."""
+    _INPUT_CANCEL_EVENT.set()
+
+
+def clear_input_cancel() -> None:
+    """Reset the cooperative Win32 input cancellation signal."""
+    _INPUT_CANCEL_EVENT.clear()
+
+
+def is_input_cancelled() -> bool:
+    """Return True if cooperative input cancellation has been requested."""
+    return _INPUT_CANCEL_EVENT.is_set()
 
 
 class UIPIBlockedError(RuntimeError):

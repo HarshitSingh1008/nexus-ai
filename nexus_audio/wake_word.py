@@ -269,7 +269,10 @@ class WakeWordDaemon(ServiceBase):
         sounddevice.rec() stream) and yields whenever push-to-talk, TTS, or Live is active.
         """
         try:
+            import os
             import numpy as np
+            logging.getLogger("faster_whisper").setLevel(logging.WARNING)
+            os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
             from faster_whisper import WhisperModel
             from nexus_audio.audio_processor import SILENCE_THRESHOLD, calculate_rms, normalize_audio
             from nexus_audio.capture import get_audio_capture

@@ -98,21 +98,37 @@ def _get_windows() -> List[Dict[str, Any]]:
 
 
 def _find_window(window_title: str):
-    """Find a window by title substring."""
+    """Find a window by title substring, normalizing Win11 leading symbols/tokens."""
     import pygetwindow as gw
+
     try:
-        windows = gw.getWindowsWithTitle(window_title)
+        raw = str(window_title or "").strip()
+        if not raw:
+            return None
+        windows = gw.getWindowsWithTitle(raw)
         if windows:
             return windows[0]
-        
-        # Try case-insensitive search
-        for w in gw.getWindowsWithTitle(""):
-            try:
-                if window_title.lower() in w.title.lower():
-                    return w
-            except Exception:
-                continue
-        
+
+        cleaned = raw.lstrip("*• \t").strip()
+        candidates = [raw]
+        if cleaned and cleaned != raw:
+            candidates.append(cleaned)
+        for sep in (" - ", " — "):
+            if sep in cleaned:
+                tail = cleaned.rsplit(sep, 1)[-1].strip()
+                if tail and tail not in candidates:
+                    candidates.append(tail)
+
+        all_wins = gw.getWindowsWithTitle("")
+        for cand in candidates:
+            cand_low = cand.lower()
+            for w in all_wins:
+                try:
+                    if cand_low in (w.title or "").lower():
+                        return w
+                except Exception:
+                    continue
+
         return None
     except Exception:
         return None
@@ -195,7 +211,9 @@ def _windows_window_manager(action, window_title, x, y, width, height):
             if not win:
                 try:
                     from nexus_tools.screen_probe import find_window_by_app
-                    hwnd_direct = find_window_by_app(window_title)
+                    cleaned = str(window_title or "").lstrip("*• \t").strip()
+                    tail = cleaned.rsplit(" - ", 1)[-1].strip() if " - " in cleaned else cleaned
+                    hwnd_direct = find_window_by_app(window_title) or (find_window_by_app(tail) if tail else None)
                 except Exception:
                     hwnd_direct = None
             if not win and not hwnd_direct:
@@ -360,7 +378,10 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                 return json.dumps({
                     "success": closed_ok,
                     "result": "Window closed" if closed_ok else None,
-                    "error": None if closed_ok else f"Window '{window_title}' did not close (may have unsaved changes or dialog)",
+                    "error": None if closed_ok else (
+                        f"Window '{title}' stayed open (likely an unsaved-changes Save/Don't Save dialog "
+                        "is blocking close — click 'Don't save' or press Alt+N/Enter to dismiss it)"
+                    ),
                     "verified": closed_ok,
                     "post_state": post_state,
                 })

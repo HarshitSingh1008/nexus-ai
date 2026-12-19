@@ -52,6 +52,9 @@ _ACTION_ALIASES = {
     "focus_window": "focus", "close_window": "close", "minimize_window": "minimize",
     "maximize_window": "maximize", "restore_window": "restore",
     "resize_window": "resize", "type_into_element": "type_element", "press": "key_press",
+    "click_at": "click", "left_click": "click", "tap": "click",
+    "double_click_at": "double_click", "right_click_at": "right_click",
+    "type_text": "type", "write": "type", "send_keys": "hotkey", "press_key": "key_press",
 }
 _WINDOW_ACTIONS = {
     "list": "list", "list_windows": "list", "focus": "focus", "minimize": "minimize",
@@ -134,7 +137,16 @@ def desktop_automation(
         from nexus_tools.tools.t10_window_manager import window_manager
 
         wm_action = _WINDOW_ACTIONS.get(action, "move")
-        return window_manager(wm_action, window_title=window_title or target or app or text, x=x, y=y, width=width, height=height)
+        primary = window_title or target or app or text
+        raw_wm = window_manager(wm_action, window_title=primary, x=x, y=y, width=width, height=height)
+        try:
+            parsed_wm = json.loads(raw_wm)
+        except Exception:
+            parsed_wm = {}
+        fallback = app or target
+        if not parsed_wm.get("success") and fallback and fallback != primary:
+            return window_manager(wm_action, window_title=fallback, x=x, y=y, width=width, height=height)
+        return raw_wm
 
     control_mode = (mode or _get_desktop_control_mode() or "drive").lower()
     if control_mode not in ("dry_run", "background", "drive"):
@@ -169,6 +181,29 @@ def desktop_automation(
             verified = False
             post_state: Dict[str, Any] = {}
 
+            if action in ("type", "paste", "hotkey", "key_press", "keypress", "copy") and (app or window_title):
+                target_label = str(app or window_title)
+                target_hwnd = None
+                if app:
+                    target_hwnd = _sp.find_window_by_app(str(app))
+                if not target_hwnd and window_title:
+                    from nexus_tools.tools.t10_window_manager import _find_window
+
+                    win_obj = _find_window(str(window_title))
+                    target_hwnd = getattr(win_obj, "_hWnd", None) if win_obj is not None else None
+                    if not target_hwnd:
+                        target_hwnd = _sp.find_window_by_app(str(window_title))
+                if not target_hwnd:
+                    return _err(f"Could not focus target app '{target_label}' before {action}")
+                focused_ok = _sp.focus_window_handle(int(target_hwnd))
+                time.sleep(0.12)
+                fg_now = _verify_foreground_window()
+                fg_hwnd = fg_now.get("hwnd")
+                if not focused_ok and fg_hwnd != int(target_hwnd):
+                    return _err(f"Could not focus target app '{target_label}' before {action}")
+                if fg_hwnd is not None and int(fg_hwnd) != int(target_hwnd):
+                    return _err(f"Could not focus target app '{target_label}' before {action}")
+
             if action == "elements":
                 result, verified, post_state = handle_elements(app)
             elif action in ("click_element", "click_mark", "click_control", "type_element", "click", "double_click", "right_click"):
@@ -199,11 +234,15 @@ def desktop_automation(
                     except Exception:
                         pyautogui.write(text, interval=min(interval, 0.02))
                     result = f"Typed: {text[:60]}{'...' if len(text) > 60 else ''}"
-                verified, post_state = True, {"chars_typed": len(text)}
+                verified, post_state = True, {
+                    "chars_typed": len(text),
+                    "foreground_title": str(_verify_foreground_window().get("title") or ""),
+                }
             elif action == "paste":
                 if text is None:
                     return _err("Text required for paste action")
                 post_state = clipboard_paste(text, restore_previous=False, snapshot_undo=True)
+                post_state["foreground_title"] = str(_verify_foreground_window().get("title") or "")
                 result, verified = f"Pasted {len(text)} chars via clipboard", True
             elif action == "copy":
                 result = clipboard_copy()

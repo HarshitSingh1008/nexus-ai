@@ -67,7 +67,11 @@ export function MissionControl({
 
   const totalClock = clocksData?.summary?.clocks?.total_ms
 
-  if (!open && readyProviders === 0 && layers.length === 0) {
+  const activeLayers = layers.filter(
+    (l) => !['done', 'completed', 'failed', 'cancelled'].includes(String(l.status || '').toLowerCase())
+  )
+
+  if (!open && activeLayers.length === 0) {
     return null
   }
 

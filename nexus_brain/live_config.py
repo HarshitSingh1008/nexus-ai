@@ -181,6 +181,38 @@ def _tool_properties(name: str) -> Dict[str, Any]:
     return dict(properties) if isinstance(properties, dict) else {}
 
 
+_DESKTOP_AUTOMATION_ACTION_ENUM = (
+    "click", "double_click", "right_click", "move", "drag", "scroll", "scroll_down", "scroll_up", "position",
+    "type", "key_press", "hotkey", "hold", "release", "wait",
+    "copy", "paste", "clipboard_read", "clipboard_write",
+    "elements", "click_control", "click_mark", "click_element", "type_element", "screenshot", "locate",
+    "list_windows", "exists", "focus", "minimize", "maximize", "restore", "move_window", "resize", "snap_left", "snap_right", "close",
+    "canvas_annotate", "canvas_mode", "canvas_clear",
+)
+
+_SCREEN_PROBE_ACTION_ENUM = (
+    "see", "snapshot", "foreground", "controls", "ocr",
+    "find_text", "set_of_mark", "privacy_check", "live_vision",
+)
+
+
+def _tool_action_enum(name: str) -> Optional[List[str]]:
+    """Return canonical action/operation enum values for action-dispatched tools."""
+    if name == "desktop_automation":
+        return list(_DESKTOP_AUTOMATION_ACTION_ENUM)
+    if name == "screen_probe":
+        return list(_SCREEN_PROBE_ACTION_ENUM)
+    try:
+        from nexus_tools.registry import _VALID_TOOL_ACTIONS
+
+        valid = _VALID_TOOL_ACTIONS.get(name)
+        if valid:
+            return sorted(str(v) for v in valid)
+    except Exception:
+        pass
+    return None
+
+
 def _tool_json_schema(name: str) -> Dict[str, Any]:
     """Return a complete, typed object schema for a canonical or MCP tool."""
     _ensure_tool_schemas_loaded()
@@ -201,6 +233,13 @@ def _tool_json_schema(name: str) -> Dict[str, Any]:
     if name == "device_control":
         properties["level"] = {"type": "integer", "default": 50}
         properties["confirm"] = {"type": "boolean", "default": False}
+    enum_vals = _tool_action_enum(name)
+    if enum_vals:
+        prop_key = "operation" if "operation" in properties else ("action" if "action" in properties else None)
+        if prop_key:
+            prop_schema = dict(properties[prop_key] or {})
+            prop_schema["enum"] = list(enum_vals)
+            properties[prop_key] = prop_schema
     schema["properties"] = properties
     schema.pop("additionalProperties", None)
     if not schema["properties"] and name in LOCAL_FUNCTION_TOOLS:
