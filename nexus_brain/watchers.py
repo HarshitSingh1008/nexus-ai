@@ -202,3 +202,104 @@ async def watch_screen_region_settle(
             previous = None
         await asyncio.sleep(max(0.05, poll_s))
 
+
+async def watch_screen_stable(
+    region=None,
+    stable_s: float = 3.0,
+    diff_threshold: float = 0.015,
+    poll_s: float = 0.5,
+    timeout_s: Optional[float] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+    pause_event: Optional[asyncio.Event] = None,
+    grab_fn=None,
+) -> bool:
+    """Read-only watcher: resolves True when normalized screen diff stays below diff_threshold for stable_s."""
+    from PIL import ImageGrab
+
+    started = time.monotonic()
+    stable_since: Optional[float] = None
+    previous = None
+    while True:
+        if await _pause(pause_event, cancel_event):
+            raise asyncio.CancelledError
+        if timeout_s is not None and time.monotonic() - started >= timeout_s:
+            raise TimeoutError("watch_screen_stable timed out")
+
+        def _capture():
+            if grab_fn is not None:
+                img = grab_fn(region)
+            else:
+                bbox = tuple(region) if region and len(region) == 4 else None
+                img = ImageGrab.grab(bbox=bbox)
+            return img.convert("RGB").resize((64, 36))
+
+        try:
+            image = await asyncio.to_thread(_capture)
+            if previous is not None:
+                diff = sum(
+                    abs(a - b)
+                    for pa, pb in zip(previous.getdata(), image.getdata(), strict=False)
+                    for a, b in zip(pa, pb, strict=False)
+                ) / max(1, 64 * 36 * 3 * 255.0)
+                if diff <= diff_threshold:
+                    if stable_since is None:
+                        stable_since = time.monotonic()
+                    if time.monotonic() - stable_since >= stable_s:
+                        return True
+                else:
+                    stable_since = None
+            previous = image
+        except Exception:
+            stable_since = None
+            previous = None
+        await asyncio.sleep(max(0.05, poll_s))
+
+
+async def watch_screen_text(
+    pattern: str,
+    region=None,
+    poll_s: float = 1.0,
+    invert: bool = False,
+    timeout_s: Optional[float] = None,
+    cancel_event: Optional[asyncio.Event] = None,
+    pause_event: Optional[asyncio.Event] = None,
+    ocr_fn=None,
+) -> str:
+    """Read-only watcher: resolves when regex *pattern* appears (or disappears if invert=True) via OCR."""
+    started = time.monotonic()
+    regex = re.compile(str(pattern), re.I | re.DOTALL)
+    while True:
+        if await _pause(pause_event, cancel_event):
+            raise asyncio.CancelledError
+        if timeout_s is not None and time.monotonic() - started >= timeout_s:
+            raise TimeoutError("watch_screen_text timed out")
+        text = ""
+        try:
+            if ocr_fn is not None:
+                text = str(await asyncio.to_thread(ocr_fn, region) or "")
+            else:
+                from nexus_tools.screen_probe import ocr_screen_image
+
+                if region and len(region) == 4:
+                    import tempfile
+                    from PIL import ImageGrab
+
+                    shot = await asyncio.to_thread(ImageGrab.grab, tuple(region))
+                    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+                        tmp_path = tmp.name
+                    try:
+                        shot.save(tmp_path, format="PNG")
+                        res = await asyncio.to_thread(ocr_screen_image, tmp_path)
+                    finally:
+                        Path(tmp_path).unlink(missing_ok=True)
+                else:
+                    res = await asyncio.to_thread(ocr_screen_image)
+                text = str((res or {}).get("text") or "")
+        except Exception:
+            text = ""
+
+        matched = bool(regex.search(text))
+        if (not matched) if invert else matched:
+            return text[-4000:]
+        await asyncio.sleep(max(0.05, poll_s))
+

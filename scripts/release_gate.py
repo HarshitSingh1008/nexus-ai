@@ -15,7 +15,11 @@ ROOT = Path(__file__).resolve().parent.parent
 VENV_PYTHON = ROOT / "venv" / "Scripts" / "python.exe"
 FROZEN_EXE = ROOT / "dist" / "NexusAI" / "NexusAI.exe"
 GUI_E2E_TEST = "tests/test_e2e_windows_gauntlet.py"
+LIVE_TOOLS_TEST = "tests/test_all_12_tools_live.py"
 LIVE_WINDOWS_E2E_TEST = "tests/test_live_windows_e2e.py"
+CHROME_GROUNDING_E2E_TEST = "tests/test_chrome_grounding_e2e.py"
+LIVE_API_SOAK_TEST = "tests/test_live_api_soak.py"
+TIER4_TEST = "tests/test_tier4_real_world.py"
 
 
 @dataclass
@@ -26,12 +30,26 @@ class GateResult:
     detail: str = ""
 
 
-def build_pytest_suite_args(*, include_gui_e2e: bool = False, include_live_windows: bool = False) -> List[str]:
+def build_pytest_suite_args(
+    *,
+    include_gui_e2e: bool = False,
+    include_live_tools: bool = False,
+    include_live_windows: bool = False,
+    include_live_api: bool = False,
+    include_tier4: bool = False,
+) -> List[str]:
     args = ["-m", "pytest", "-q"]
     if not include_gui_e2e:
         args.append(f"--ignore={GUI_E2E_TEST}")
+    if not include_live_tools:
+        args.append(f"--ignore={LIVE_TOOLS_TEST}")
     if not include_live_windows:
         args.append(f"--ignore={LIVE_WINDOWS_E2E_TEST}")
+        args.append(f"--ignore={CHROME_GROUNDING_E2E_TEST}")
+    if not include_live_api:
+        args.append(f"--ignore={LIVE_API_SOAK_TEST}")
+    if not include_tier4:
+        args.append(f"--ignore={TIER4_TEST}")
     return args
 
 
@@ -77,8 +95,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--skip-build", action="store_true", help="Skip PyInstaller executable build")
     parser.add_argument("--rebuild-frontend", action="store_true", help="Force frontend npm run build")
     parser.add_argument("--include-gui-e2e", action="store_true", help="Include GUI E2E gauntlet test")
-    parser.add_argument("--live-windows", action="store_true", help="Include unmocked Live Windows 11 Notepad E2E gauntlet")
-    return parser.parse_args(argv)
+    parser.add_argument("--live-tools", action="store_true", help="Run Gate 7: all 12 canonical tools live integration")
+    parser.add_argument("--live-windows", action="store_true", help="Run Gate 8: unmocked Live Windows 11 OS & .exe gauntlet")
+    parser.add_argument("--repeat", type=int, default=1, help="Repeat count for Gate 8 (--live-windows)")
+    parser.add_argument("--live-api", action="store_true", help="Run Gate 9: 5-minute real Gemini Live endurance soak")
+    parser.add_argument("--tier4", action="store_true", help="Run Gate 10: Tier 4 real-world hardening suite")
+    parser.add_argument("--full-ship", action="store_true", help="Run all 10 gates (--rebuild-frontend --live-tools --live-windows --repeat 5 --live-api --tier4)")
+    parsed = parser.parse_args(argv)
+    if parsed.full_ship:
+        parsed.rebuild_frontend = True
+        parsed.live_tools = True
+        parsed.live_windows = True
+        parsed.repeat = 5
+        parsed.live_api = True
+        parsed.tier4 = True
+    return parsed
 
 
 def _print_summary(results: List[GateResult]) -> None:
@@ -133,7 +164,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Gate 3 — Full Headless Regression Suite
     t0 = time.perf_counter()
-    p3 = _run_cmd([py, *build_pytest_suite_args(include_gui_e2e=args.include_gui_e2e, include_live_windows=args.live_windows)])
+    p3 = _run_cmd([
+        py,
+        *build_pytest_suite_args(
+            include_gui_e2e=args.include_gui_e2e,
+            include_live_tools=False,
+            include_live_windows=False,
+            include_live_api=False,
+        ),
+    ])
     last_line = next((ln.strip() for ln in reversed((p3.stdout or "").splitlines()) if ln.strip()), "")
     if p3.returncode != 0:
         return fail_out(GateResult("3. Full Headless Regression Suite", False, time.perf_counter() - t0, last_line), p3)
@@ -181,6 +220,48 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not all(checks):
         return fail_out(GateResult("6. Frozen Binary Verification", False, time.perf_counter() - t0, "--selftest contract failed"), p_self)
     results.append(GateResult("6. Frozen Binary Verification", True, time.perf_counter() - t0, "--help & --selftest PASS"))
+
+    # Gate 7 — All 12 Canonical Tools Live Integration (optional)
+    if args.live_tools:
+        t0 = time.perf_counter()
+        p7 = _run_cmd([py, "-m", "pytest", LIVE_TOOLS_TEST, "-v"])
+        last7 = next((ln.strip() for ln in reversed((p7.stdout or "").splitlines()) if ln.strip()), "")
+        if p7.returncode != 0:
+            return fail_out(GateResult("7. All 12 Tools Live Integration", False, time.perf_counter() - t0, last7 or "failed"), p7)
+        results.append(GateResult("7. All 12 Tools Live Integration", True, time.perf_counter() - t0, last7 or "PASS"))
+
+    # Gate 8 — Unmocked Live Windows 11 OS, UWP/DPI & .exe Gauntlet (optional)
+    if args.live_windows:
+        t0 = time.perf_counter()
+        repeats = max(1, int(args.repeat or 1))
+        last8 = ""
+        for idx in range(1, repeats + 1):
+            p8 = _run_cmd([py, "-m", "pytest", LIVE_WINDOWS_E2E_TEST, CHROME_GROUNDING_E2E_TEST, "-v"])
+            last8 = next((ln.strip() for ln in reversed((p8.stdout or "").splitlines()) if ln.strip()), "")
+            if p8.returncode != 0:
+                return fail_out(
+                    GateResult(f"8. Live Windows 11 Gauntlet (x{repeats})", False, time.perf_counter() - t0, f"run {idx}/{repeats} failed: {last8}"),
+                    p8,
+                )
+        results.append(GateResult(f"8. Live Windows 11 Gauntlet (x{repeats})", True, time.perf_counter() - t0, f"{repeats}x PASS ({last8})"))
+
+    # Gate 9 — 5-Minute Real Gemini Live Endurance Soak (optional)
+    if args.live_api:
+        t0 = time.perf_counter()
+        p9 = _run_cmd([py, "-m", "pytest", LIVE_API_SOAK_TEST, "-v", "-s"])
+        last9 = next((ln.strip() for ln in reversed((p9.stdout or "").splitlines()) if ln.strip()), "")
+        if p9.returncode != 0:
+            return fail_out(GateResult("9. Gemini Live 5-Min Endurance Soak", False, time.perf_counter() - t0, last9 or "failed"), p9)
+        results.append(GateResult("9. Gemini Live 5-Min Endurance Soak", True, time.perf_counter() - t0, last9 or "PASS"))
+
+    # Gate 10 — Tier 4 Real-World Hardening (optional)
+    if args.tier4:
+        t0 = time.perf_counter()
+        p10 = _run_cmd([py, "-m", "pytest", TIER4_TEST, "-v"])
+        last10 = next((ln.strip() for ln in reversed((p10.stdout or "").splitlines()) if ln.strip()), "")
+        if p10.returncode != 0:
+            return fail_out(GateResult("10. Tier 4 Real-World Hardening", False, time.perf_counter() - t0, last10 or "failed"), p10)
+        results.append(GateResult("10. Tier 4 Real-World Hardening", True, time.perf_counter() - t0, last10 or "PASS"))
 
     _print_summary(results)
     return 0

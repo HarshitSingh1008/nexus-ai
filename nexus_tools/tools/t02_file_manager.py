@@ -192,8 +192,11 @@ def file_manager(
                 })
             
             try:
+                from nexus_tools.security_guard import detect_prompt_injection
+
                 text = p.read_text(encoding=encoding)
-                return json.dumps({
+                inj = detect_prompt_injection(text)
+                payload = {
                     "success": True,
                     "result": text,
                     "error": None,
@@ -203,8 +206,12 @@ def file_manager(
                         "size_bytes": file_size,
                         "encoding": encoding,
                         "lines": text.count("\n") + 1,
-                    }
-                })
+                    },
+                }
+                if inj:
+                    payload["untrusted_source"] = True
+                    payload["injection_warning"] = inj
+                return json.dumps(payload)
             except UnicodeDecodeError:
                 # Try with different encoding
                 try:

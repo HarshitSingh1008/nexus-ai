@@ -233,6 +233,21 @@ def _tool_json_schema(name: str) -> Dict[str, Any]:
     if name == "device_control":
         properties["level"] = {"type": "integer", "default": 50}
         properties["confirm"] = {"type": "boolean", "default": False}
+    if name == "desktop_automation":
+        if "coord_space" in properties:
+            cs_schema = dict(properties["coord_space"] or {})
+            cs_schema["enum"] = ["normalized_1000", "pixels"]
+            cs_schema["default"] = "normalized_1000"
+            cs_schema["description"] = "Coordinate space for x/y. Defaults to 'normalized_1000' (0..999) in Gemini Live."
+            properties["coord_space"] = cs_schema
+        for axis, desc in (
+            ("x", "Normalized horizontal coordinate in [0, 999] across screen width when coord_space='normalized_1000' (Live default)."),
+            ("y", "Normalized vertical coordinate in [0, 999] across screen height when coord_space='normalized_1000' (Live default)."),
+        ):
+            if axis in properties:
+                ax_schema = dict(properties[axis] or {})
+                ax_schema["description"] = desc
+                properties[axis] = ax_schema
     enum_vals = _tool_action_enum(name)
     if enum_vals:
         prop_key = "operation" if "operation" in properties else ("action" if "action" in properties else None)
@@ -258,10 +273,10 @@ def _build_screen_coordinate_policy() -> str:
         pass
     return (
         f"PHYSICAL DESKTOP RESOLUTION: {vw}x{vh} (origin {vx}, {vy})\n"
-        f"- Raw (x, y) coordinates passed to `desktop_automation` MUST be in full physical screen pixels "
-        f"({vx}..{vx + vw - 1}, {vy}..{vy + vh - 1}), NOT the downscaled 1024px vision preview size.\n"
-        "- For maximum click accuracy, prefer `screen_probe(action='set_of_mark')` + `click_mark`, "
-        "`click_control`, or `screen_probe(action='find_text')` before guessing raw (x, y) pixels."
+        f"- Raw pixel (x, y) coordinates span ({vx}..{vx + vw - 1}, {vy}..{vy + vh - 1}), NOT the 1024px preview size.\n"
+        "- Prefer `screen_probe(action='set_of_mark')` + `click_mark` or `click_control` for all named buttons, tabs, "
+        "chat inputs, links, and cards. Whenever using raw (x, y) from `EYE`, ALWAYS pass `coord_space='normalized_1000'` "
+        "(`0` to `999` across screen width/height)."
     )
 
 
@@ -315,6 +330,8 @@ def build_system_instruction() -> str:
             "explicitly returned `uipi_blocked` (elevated Admin/UAC window) or the user explicitly disabled EYE / enabled private mode.\n"
             "- STRICT TRUTHFULNESS & EXECUTION RULE: NEVER claim you opened, closed, clicked, dragged, typed, or modified "
             "anything unless you actually called the tool in this turn AND received `success: true` in the tool response. "
+            "NEVER tell the user a click, message send, or tab close succeeded unless `post_state` (`clicked_element`, "
+            "`focused_after`, `title_after`) or your next `EYE` frame confirms the intended target changed. "
             "If a tool returns `success: false`, tell the user what failed or immediately try an alternate tool/method (e.g., `screen_probe` + `desktop_automation`).\n"
             "- Always complete multi-step GUI workflows end-to-end: observe screen -> execute click/drag/type/copy/paste -> verify."
         ),
@@ -485,7 +502,10 @@ class LiveToolMixin:
             else:
                 from nexus_tools.registry import get_tool_registry
 
-                result = await get_tool_registry().execute(name, args)
+                exec_args = dict(args)
+                if name == "desktop_automation" and exec_args.get("coord_space") is None:
+                    exec_args["coord_space"] = "normalized_1000"
+                result = await get_tool_registry().execute(name, exec_args)
             if isinstance(result, str):
                 try:
                     result = json.loads(result)

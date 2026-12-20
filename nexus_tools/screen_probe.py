@@ -18,9 +18,12 @@ import sys
 from typing import Any, Dict, List, Optional
 
 from nexus_tools.uia_worker import (
+    uia_element_from_point,
     uia_find_control,
+    uia_get_focused_element,
     uia_get_foreground_window,
     uia_invoke_control,
+    uia_invoke_element,
     uia_list_controls,
     uia_set_value,
 )
@@ -42,11 +45,15 @@ from nexus_tools.win_driver.vision import (
     is_mark_fresh,
     push_som_to_live_session,
     set_active_live_session,
+    update_mark_cache_from_controls,
 )
 
 __all__ = [
+    "uia_element_from_point",
     "uia_find_control",
+    "uia_get_focused_element",
     "uia_invoke_control",
+    "uia_invoke_element",
     "uia_set_value",
     "UIPIBlockedError",
     "win32_click_at",
@@ -63,6 +70,7 @@ __all__ = [
     "is_mark_fresh",
     "push_som_to_live_session",
     "set_active_live_session",
+    "update_mark_cache_from_controls",
 ]
 
 _SENSITIVE_RE = re.compile(
@@ -505,6 +513,13 @@ def focus_window_handle(hwnd: int) -> bool:
         return True
 
     me = kernel32.GetCurrentThreadId()
+    try:
+        import ctypes.wintypes as _wmsg
+
+        _msg = _wmsg.MSG()
+        user32.PeekMessageW(ctypes.byref(_msg), None, 0, 0, 0)
+    except Exception:
+        pass
     fg_thread = user32.GetWindowThreadProcessId(fg, None) if fg else 0
     target_thread = user32.GetWindowThreadProcessId(hwnd, None)
     attached = [t for t in {fg_thread, target_thread} if t and t != me]
@@ -513,18 +528,66 @@ def focus_window_handle(hwnd: int) -> bool:
     try:
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
-        user32.SetFocus(hwnd)
     finally:
         for t in attached:
             user32.AttachThreadInput(me, t, False)
 
     time.sleep(0.12)
     if user32.GetForegroundWindow() != hwnd:
-        user32.keybd_event(0x12, 0, 0, 0)
-        user32.keybd_event(0x12, 0, 2, 0)
+        user32.keybd_event(0x12, 0, 0, 0)  # Alt down (unlocks SetForegroundWindow)
+        user32.keybd_event(0x10, 0, 0, 0)  # Shift down (prevents SC_KEYMENU menu-bar mode)
+        user32.keybd_event(0x12, 0, 2, 0)  # Alt up
+        user32.keybd_event(0x10, 0, 2, 0)  # Shift up
         user32.SetForegroundWindow(hwnd)
         time.sleep(0.12)
-    return user32.GetForegroundWindow() == hwnd
+
+    if user32.GetForegroundWindow() == hwnd:
+        # On Windows 11 WinUI 3 apps (e.g. Notepad), ensure the visible RichEditD2DPT/Edit
+        # child actually holds keyboard focus after foreground activation (and after Alt-tap).
+        try:
+            import ctypes.wintypes as _w
+
+            u32 = ctypes.WinDLL("user32")
+            u32.GetClassNameW.argtypes = [_w.HWND, _w.LPWSTR, ctypes.c_int]
+            u32.GetClassNameW.restype = ctypes.c_int
+            u32.IsWindowVisible.argtypes = [_w.HWND]
+            u32.IsWindowVisible.restype = _w.BOOL
+            u32.SetFocus.argtypes = [_w.HWND]
+            u32.SetFocus.restype = _w.HWND
+            u32.SendMessageW.argtypes = [_w.HWND, _w.UINT, _w.WPARAM, _w.LPARAM]
+            u32.SendMessageW.restype = _w.LPARAM
+
+            cls_buf = ctypes.create_unicode_buffer(64)
+            edit_children = []
+
+            @ctypes.WINFUNCTYPE(_w.BOOL, _w.HWND, _w.LPARAM)
+            def _find_edit_cb(ch, _lp):
+                if u32.IsWindowVisible(ch) and u32.GetClassNameW(ch, cls_buf, 64):
+                    if cls_buf.value in ("RichEditD2DPT", "Edit"):
+                        edit_children.append(int(ch))
+                        return False
+                return True
+
+            u32.EnumChildWindows(_w.HWND(int(hwnd)), _find_edit_cb, 0)
+            if edit_children:
+                time.sleep(0.04)
+                child_tid = user32.GetWindowThreadProcessId(edit_children[0], None)
+                need_attach = bool(child_tid and child_tid != me)
+                if need_attach:
+                    user32.AttachThreadInput(me, child_tid, True)
+                try:
+                    u32.SetFocus(_w.HWND(edit_children[0]))
+                    u32.SendMessageW(_w.HWND(edit_children[0]), 0x0007, 0, 0)  # WM_SETFOCUS
+                    u32.SendMessageW(_w.HWND(edit_children[0]), 0x0201, 0x0001, 0x00050005)  # WM_LBUTTONDOWN
+                    u32.SendMessageW(_w.HWND(edit_children[0]), 0x0202, 0x0000, 0x00050005)  # WM_LBUTTONUP
+                    time.sleep(0.05)
+                finally:
+                    if need_attach:
+                        user32.AttachThreadInput(me, child_tid, False)
+        except Exception:
+            pass
+        return True
+    return False
 
 
 def find_window_by_app(app: str) -> Optional[int]:

@@ -111,3 +111,109 @@ def test_single_instance_mutex_already_exists_and_release_gate_cli():
     assert "--ignore=tests/test_e2e_windows_gauntlet.py" in release_gate.build_pytest_suite_args(
         include_gui_e2e=args.include_gui_e2e
     )
+
+
+def test_webview_user32_does_not_pollute_global_setwindowpos_argtypes():
+    from nexus_ui.webview_app import _get_user32
+
+    if hasattr(ctypes, "windll"):
+        ctypes.windll.user32.SetWindowPos.argtypes = None
+        priv = _get_user32()
+        assert priv is not ctypes.windll.user32
+        assert ctypes.windll.user32.SetWindowPos.argtypes is None
+
+
+def test_normalized_1000_coord_mapping_and_multimonitor_offsets():
+    from nexus_tools.win_driver.errors import resolve_screen_coords
+
+    bounds = (-1920, 100, 3840, 1080)
+    assert resolve_screen_coords(0, 0, "normalized_1000", bounds=bounds) == (-1920, 100)
+    assert resolve_screen_coords(999, 999, "normalized_1000", bounds=bounds) == (1919, 1179)
+    mid_x, mid_y = resolve_screen_coords(500, 500, "normalized_1000", bounds=bounds)
+    assert -5 <= mid_x <= 5
+    assert 635 <= mid_y <= 645
+    assert resolve_screen_coords(250, 350, "pixels", bounds=bounds) == (250, 350)
+
+
+def test_click_control_json_parsing_mark_id_routing_and_invoke_fallback():
+    from nexus_tools.win_driver.uia_actions import _parse_control_target, handle_click_control
+
+    parsed = _parse_control_target('{"AutomationId": "view_20", "Name": "YouTube Mock", "Role": "TabItem"}')
+    assert parsed == {"automation_id": "view_20", "name": "YouTube Mock", "role": "TabItem"}
+
+    parsed_client = _parse_control_target('{"Name": "Send", "Role": "client"}')
+    assert parsed_client["role"] == ""
+
+    with patch("nexus_tools.win_driver.uia_actions.handle_click_mark", return_value={"success": True, "routed": True}) as mock_mark:
+        res = handle_click_control(None, None, "drive", 1, "left", mark_id=7)
+    assert res["routed"] is True
+    mock_mark.assert_called_once_with(7, "drive", 1, "left", app=None)
+
+    fake_ctrl = {"name": "Send", "type": "Button", "automationId": "send_btn", "cx": 300, "cy": 400}
+    with (
+        patch("nexus_tools.win_driver.uia_actions._find_control_smart", return_value=fake_ctrl),
+        patch("nexus_tools.screen_probe.get_foreground_window", return_value={"hwnd": 1, "title": "App"}),
+        patch("nexus_tools.screen_probe.uia_invoke_element", return_value={"success": False, "error": "unsupported"}),
+        patch("nexus_tools.win_driver.uia_actions._drive_click_guarded", return_value=None) as mock_drive,
+        patch("nexus_tools.win_driver.uia_actions.collect_post_action_state", return_value={"foreground": {"hwnd": 1}, "active_controls": []}),
+    ):
+        out = handle_click_control("Send", None, "drive", 1, "left")
+    assert out["success"] is True
+    mock_drive.assert_called_once_with(300, 400, clicks=1, button="left")
+
+
+def test_stale_target_refusal_and_non_editable_pre_type_honesty():
+    from nexus_tools.win_driver.uia_actions import check_editable_focus, handle_click_mark
+
+    cached_mark = {"id": 4, "name": "Close Gemini", "control_type": "Button", "cx": 500, "cy": 40}
+    live_other = {"name": "Close YouTube", "role": "Button"}
+    with (
+        patch("nexus_tools.screen_probe.find_mark_by_id", return_value=cached_mark),
+        patch("nexus_tools.screen_probe.uia_element_from_point", return_value=live_other),
+        patch("nexus_tools.screen_probe.get_foreground_window", return_value={"hwnd": 1, "title": "Chrome"}),
+        patch("nexus_tools.win_driver.uia_actions._compact_active_controls", return_value=[{"mark_id": 1, "name": "YouTube"}]),
+    ):
+        res = handle_click_mark(4, "drive", 1, "left")
+    assert res["success"] is False
+    assert res["stale_target"] is True
+    assert res["verified"] is False
+    assert "Close YouTube" in res["error"]
+
+    with (
+        patch("nexus_tools.screen_probe.uia_get_focused_element", return_value={"name": "YouTube", "role": "TabItem"}),
+        patch("nexus_tools.screen_probe.get_foreground_window", return_value={"hwnd": 1, "process": "chrome.exe"}),
+    ):
+        ok, focused, warn = check_editable_focus()
+    assert ok is False
+    assert focused["role"] == "TabItem"
+    assert "not an editable" in (warn or "").lower()
+
+
+def test_mouse_takeover_detection_and_browser_reflexes():
+    from nexus_brain.reflex_router import ReflexRouter
+    from nexus_tools.automation_guard import AutomationGuard
+    from nexus_tools.win_driver.errors import clear_input_cancel, clear_last_synthetic_cursor, is_input_cancelled, set_last_synthetic_cursor
+
+    guard = AutomationGuard()
+    clear_input_cancel()
+    guard.arm()
+    try:
+        set_last_synthetic_cursor(200, 200)
+        with patch.object(guard, "get_cursor_pos", return_value=(210, 210)):
+            assert guard.check_user_takeover() is False
+        with patch.object(guard, "get_cursor_pos", return_value=(300, 300)):
+            assert guard.check_user_takeover() is True
+            assert is_input_cancelled() is True
+    finally:
+        clear_input_cancel()
+        clear_last_synthetic_cursor()
+        guard.disarm()
+
+    router = ReflexRouter()
+    with patch("nexus_brain.reflex_router._is_browser_foreground", return_value=True):
+        assert router.match_clause("next tab").tool_args["text"] == "ctrl+tab"
+        assert router.match_clause("previous tab").tool_args["text"] == "ctrl+shift+tab"
+        assert router.match_clause("reopen closed tab").tool_args["text"] == "ctrl+shift+t"
+        assert router.match_clause("scroll down").tool_name == "desktop_automation"
+        assert router.match_clause("scroll up").tool_name == "desktop_automation"
+        assert router.match_clause("close gemini tab") is None

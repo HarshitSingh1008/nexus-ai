@@ -54,20 +54,36 @@ async def web_tools(
     if operation == "search":
         if not query.strip():
             return _missing("query", ("action", "query", "max_results", "search_type"))
+        from nexus_tools.security_guard import tag_untrusted_payload
         from nexus_tools.tools.t03_web_search import web_search
 
-        return await asyncio.to_thread(
+        raw = await asyncio.to_thread(
             web_search,
             query=query,
             max_results=max_results,
             search_type=search_type,
         )
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return json.dumps(tag_untrusted_payload(parsed, raw, f"web_search:{query}"))
+        except Exception:
+            pass
+        return raw
     if operation == "fetch":
         if not url.strip():
             return _missing("url", ("action", "url", "extract_links", "max_length"))
+        from nexus_tools.security_guard import tag_untrusted_payload
         from nexus_tools.tools.t04_web_fetch import web_fetch
 
-        return await asyncio.to_thread(web_fetch, url=url, extract_links=extract_links, max_length=max_length)
+        raw = await asyncio.to_thread(web_fetch, url=url, extract_links=extract_links, max_length=max_length)
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return json.dumps(tag_untrusted_payload(parsed, raw, f"web_fetch:{url}"))
+        except Exception:
+            pass
+        return raw
     if operation == "http_request":
         if not url.strip():
             return _missing("url", ("action", "url", "method", "headers", "body", "timeout"))
@@ -80,7 +96,16 @@ async def web_tools(
             return _missing("location", ("action", "location", "query"))
         from nexus_tools.tools.t03_web_search import get_weather
 
-        return await asyncio.to_thread(get_weather, location=place)
+        wx = await asyncio.to_thread(get_weather, location=place)
+        if isinstance(wx, str):
+            return wx
+        ok = isinstance(wx, dict) and "error" not in wx
+        return json.dumps({
+            "success": ok,
+            "result": wx if ok else None,
+            "error": wx.get("error") if isinstance(wx, dict) else "Invalid weather response",
+            "source": "open-meteo",
+        })
     if operation == "cdp_status":
         from nexus_tools.tools.t05_browser_ghost import browser_ghost
         return await asyncio.to_thread(browser_ghost, action="cdp_status")
@@ -220,11 +245,13 @@ async def personal_ops(
     if operation == "undo":
         from nexus_brain.action_policy import journal_undo
         result = await asyncio.to_thread(journal_undo, steps=steps)
-        return json.dumps(result)
+        if isinstance(result, dict) and "success" in result:
+            return json.dumps(result)
+        return json.dumps({"success": True, "result": result, "error": None})
     if operation == "undo_history":
         from nexus_brain.action_policy import journal_history
         result = await asyncio.to_thread(journal_history, limit=limit)
-        return json.dumps(result)
+        return json.dumps({"success": True, "result": result, "error": None})
     
     from nexus_tools.tools.t40_approval_guard import approval_guard
 

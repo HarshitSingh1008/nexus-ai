@@ -110,6 +110,8 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
         self._started: bool = False
         self._demote_timer: Optional[threading.Timer] = None
         self._demote_lock = threading.Lock()
+        self._echo_cooldown_until: float = 0.0
+        self._was_wake_busy: bool = False
         self._hud_sm = HudStateMachine(self._broadcast_hud_state)
 
     async def _broadcast_hud_state(self, payload: dict) -> None:
@@ -476,15 +478,24 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
         original_callback = self._wake_word_daemon._callback
 
         def _is_wake_busy() -> bool:
-            if self._current_state != "idle" or self._hold_active:
-                return True
             live = self._live_session
-            if live is not None and (
-                live._state != "idle" or live.activity_active or live.is_playing()
+            live_playing = bool(live is not None and live.is_playing())
+            tts_playing = bool(self._tts_engine is not None and self._tts_engine.is_speaking())
+            if live_playing or tts_playing:
+                self._echo_cooldown_until = time.monotonic() + 0.6
+                self._was_wake_busy = True
+                return True
+            if self._current_state != "idle" or self._hold_active or (
+                live is not None and (live._state != "idle" or live.activity_active)
             ):
+                self._was_wake_busy = True
                 return True
-            if self._tts_engine is not None and self._tts_engine.is_speaking():
+            if time.monotonic() < getattr(self, "_echo_cooldown_until", 0.0):
                 return True
+            if getattr(self, "_was_wake_busy", False):
+                self._was_wake_busy = False
+                if hasattr(self._wake_word_daemon, "flush_buffer"):
+                    self._wake_word_daemon.flush_buffer()
             return False
 
         if hasattr(self._wake_word_daemon, "set_busy_callback"):

@@ -9,8 +9,13 @@ from typing import Optional
 from nexus_tools.win_driver.errors import (
     WIN_INPUT_LOCK,
     UIPIBlockedError,
+    UserTakeoverError,
+    cancel_active_input,
+    clear_input_cancel,
+    clear_last_synthetic_cursor,
     get_virtual_screen_bounds,
     is_input_cancelled,
+    set_last_synthetic_cursor,
     to_absolute_mouse_coords,
 )
 
@@ -63,6 +68,7 @@ def win32_click_at(
     down, up = (0x0008, 0x0010) if right else (0x0002, 0x0004)
 
     with WIN_INPUT_LOCK:
+        set_last_synthetic_cursor(int(x), int(y))
         user32.SetCursorPos(int(x), int(y))
         time.sleep(0.01)
 
@@ -77,7 +83,9 @@ def win32_click_at(
             time.sleep(0.01)
 
         if restore_cursor and orig_pos:
+            set_last_synthetic_cursor(orig_pos[0], orig_pos[1])
             user32.SetCursorPos(orig_pos[0], orig_pos[1])
+        clear_last_synthetic_cursor()
 
 
 def win32_drag(
@@ -114,21 +122,35 @@ def win32_drag(
             raise UIPIBlockedError("uipi_blocked: SendInput dropped mouse drag input")
 
     with WIN_INPUT_LOCK:
+        clear_input_cancel()
+        set_last_synthetic_cursor(int(start_x), int(start_y))
         _send(sx, sy, MOUSEEVENTF_MOVE)
         time.sleep(0.02)
         _send(sx, sy, down_flag)
         steps = 20
         step_sleep = max(0.005, (max(50, int(duration_ms)) / 1000.0) / steps)
         ix, iy = sx, sy
-        for i in range(1, steps + 1):
-            if is_input_cancelled():
-                _send(ix, iy, up_flag)
-                return
-            ix = int(sx + (ex - sx) * (i / steps))
-            iy = int(sy + (ey - sy) * (i / steps))
-            _send(ix, iy, MOUSEEVENTF_MOVE)
-            time.sleep(step_sleep)
-        _send(ex, ey, up_flag)
+        try:
+            from nexus_tools.automation_guard import guard_check_user_takeover
+
+            for i in range(1, steps + 1):
+                if is_input_cancelled():
+                    _send(ix, iy, up_flag)
+                    return
+                if guard_check_user_takeover():
+                    _send(ix, iy, up_flag)
+                    cancel_active_input()
+                    raise UserTakeoverError("Paused: user moved mouse manually")
+                px_step = int(int(start_x) + (int(end_x) - int(start_x)) * (i / steps))
+                py_step = int(int(start_y) + (int(end_y) - int(start_y)) * (i / steps))
+                ix = int(sx + (ex - sx) * (i / steps))
+                iy = int(sy + (ey - sy) * (i / steps))
+                set_last_synthetic_cursor(px_step, py_step)
+                _send(ix, iy, MOUSEEVENTF_MOVE)
+                time.sleep(step_sleep)
+            _send(ex, ey, up_flag)
+        finally:
+            clear_last_synthetic_cursor()
 
 
 def win32_move(x: int, y: int, duration: float = 0.2) -> None:

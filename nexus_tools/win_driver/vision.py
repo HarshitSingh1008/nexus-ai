@@ -208,6 +208,36 @@ def find_mark_by_id(mark_id: int) -> Optional[Dict[str, Any]]:
         return _MARK_CACHE.mark_map.get(mark_id)
 
 
+def update_mark_cache_from_controls(controls: List[Dict[str, Any]], hwnd: int = 0) -> List[Dict[str, Any]]:
+    """Refresh _MARK_CACHE from a compact UIA controls list (returns the new mark elements)."""
+    elements: List[Dict[str, Any]] = []
+    with _MARK_CACHE._lock:
+        for idx, ctrl in enumerate(controls, start=1):
+            if "cx" not in ctrl or "cy" not in ctrl:
+                continue
+            elements.append({
+                "id": idx,
+                "name": ctrl.get("name", ""),
+                "control_type": ctrl.get("type", ""),
+                "automation_id": ctrl.get("automationId", ""),
+                "cx": ctrl.get("cx"),
+                "cy": ctrl.get("cy"),
+                "rect": {
+                    "x": ctrl.get("x"),
+                    "y": ctrl.get("y"),
+                    "width": ctrl.get("width"),
+                    "height": ctrl.get("height"),
+                },
+                "source": "uia",
+            })
+        _MARK_CACHE.mark_map = {e["id"]: e for e in elements}
+        _MARK_CACHE.timestamp = time.time()
+        if hwnd:
+            _MARK_CACHE.foreground_hwnd = hwnd
+        _MARK_CACHE.uia_controls = list(controls)
+    return elements
+
+
 def is_mark_fresh(max_age_seconds: float = 30.0) -> bool:
     from nexus_tools.uia_worker import uia_get_foreground_window
 

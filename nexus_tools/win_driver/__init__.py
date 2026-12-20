@@ -10,6 +10,7 @@ from nexus_tools.win_driver.errors import (
     UIPIBlockedError,
     enable_dpi_awareness,
     get_virtual_screen_bounds,
+    resolve_screen_coords,
     to_absolute_mouse_coords,
 )
 from nexus_tools.win_driver.keyboard import (
@@ -31,6 +32,7 @@ __all__ = [
     "UIPIBlockedError",
     "enable_dpi_awareness",
     "get_virtual_screen_bounds",
+    "resolve_screen_coords",
     "to_absolute_mouse_coords",
     "win32_click_at",
     "win32_drag",

@@ -63,7 +63,7 @@ def approval_guard(
                 "error": None,
             })
 
-        if act == "list_pending":
+        if act in ("list_pending", "list"):
             store.expire_stale()
             items = store.list_pending()
             return json.dumps({

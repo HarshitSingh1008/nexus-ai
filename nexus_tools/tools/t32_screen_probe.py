@@ -74,9 +74,14 @@ def screen_probe(
             ok = "error" not in res
             return json.dumps({"success": ok, "result": res if ok else None, "error": res.get("error")})
         if act == "ocr":
+            from nexus_tools.security_guard import tag_untrusted_payload
+
             res = ocr_screen_image(image_path=image_path, with_words=with_words)
             ok = "error" not in res
-            return json.dumps({"success": ok, "result": res if ok else None, "error": res.get("error")})
+            payload = {"success": ok, "result": res if ok else None, "error": res.get("error")}
+            if ok and isinstance(res, dict):
+                payload = tag_untrusted_payload(payload, str(res.get("text") or ""), "screen_probe:ocr")
+            return json.dumps(payload)
         if act in ("find_text", "query", "search", "find"):
             if (query or "").strip():
                 res = find_text_on_screen(query=query, image_path=image_path)
@@ -99,16 +104,19 @@ def screen_probe(
             # Push annotated JPEG to active Live session if available
             elements = res.get("elements", [])
             push_som_to_live_session(elements)
-            
+            compact_marks = [
+                {"mark_id": e["id"], "role": e.get("control_type", ""), "name": e.get("name", "")}
+                for e in elements
+            ]
             return json.dumps({
-                "success": True, 
+                "success": True,
                 "result": {
-                    "elements": elements,
+                    "elements": compact_marks,
                     "count": res.get("count", 0),
                     "timestamp": res.get("timestamp"),
                     "foreground_hwnd": res.get("foreground_hwnd"),
-                }, 
-                "error": None
+                },
+                "error": None,
             })
         return json.dumps({"success": False, "result": None, "error": f"Unknown action '{action}'"})
     except Exception as e:

@@ -26,6 +26,7 @@ VK_ESCAPE = 0x1B
 # Guard configuration
 DOUBLE_ESCAPE_WINDOW_MS = 450
 MOUSE_YIELD_THRESHOLD_PX = 25
+MOUSE_TAKEOVER_THRESHOLD_PX = 45
 
 
 @dataclass
@@ -99,8 +100,8 @@ class AutomationGuard:
         import ctypes
         import ctypes.wintypes as w
         
-        self._user32 = ctypes.windll.user32
-        self._kernel32 = ctypes.windll.kernel32
+        self._user32 = getattr(ctypes.windll, "user32", None)
+        self._kernel32 = getattr(ctypes.windll, "kernel32", None)
         
         # GetAsyncKeyState(vKey) -> SHORT (high bit = currently down)
         self._GetAsyncKeyState = self._user32.GetAsyncKeyState
@@ -216,6 +217,43 @@ class AutomationGuard:
         
         return False
 
+    def check_user_takeover(
+        self,
+        expected_pos: Optional[Tuple[int, int]] = None,
+        threshold_px: int = MOUSE_TAKEOVER_THRESHOLD_PX,
+    ) -> bool:
+        """
+        Detect human physical mouse takeover (>45px from Nexus's last synthetic cursor
+        destination) during an armed automation sequence. Calls cancel_active_input() on trigger.
+        """
+        if not self._windows:
+            return False
+        with self._state_lock:
+            if not self._state.armed:
+                return False
+        if expected_pos is None:
+            from nexus_tools.win_driver.errors import get_last_synthetic_cursor
+            expected_pos = get_last_synthetic_cursor()
+        if not expected_pos:
+            return False
+        try:
+            pos = self.get_cursor_pos()
+            if pos is None:
+                return False
+            dx = pos[0] - expected_pos[0]
+            dy = pos[1] - expected_pos[1]
+            if (dx * dx + dy * dy) > (threshold_px * threshold_px):
+                from nexus_tools.win_driver.errors import cancel_active_input
+                cancel_active_input()
+                logger.warning(
+                    "AutomationGuard: User mouse takeover detected (%d,%d vs expected %s)",
+                    pos[0], pos[1], expected_pos,
+                )
+                return True
+        except Exception:
+            pass
+        return False
+
     def get_cursor_pos(self) -> Optional[Tuple[int, int]]:
         """Get the real Win32 cursor position."""
         if not self._windows:
@@ -325,6 +363,17 @@ def guard_check_yield(expected_x: Optional[int] = None, expected_y: Optional[int
     """Check if user moved mouse (Mouse Always Wins)."""
     pos = (expected_x, expected_y) if expected_x is not None and expected_y is not None else None
     return get_automation_guard().check_yield(pos)
+
+
+def guard_check_user_takeover(
+    expected_x: Optional[int] = None,
+    expected_y: Optional[int] = None,
+) -> bool:
+    """Check if user physically moved mouse >45px from Nexus's last synthetic cursor."""
+    if AutomationGuard._instance is None:
+        return False
+    pos = (expected_x, expected_y) if expected_x is not None and expected_y is not None else None
+    return AutomationGuard._instance.check_user_takeover(pos)
 
 
 def get_cursor_pos() -> Optional[Tuple[int, int]]:

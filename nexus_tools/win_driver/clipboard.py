@@ -68,7 +68,7 @@ def clipboard_write(text: str, *, snapshot_undo: bool = True) -> Dict[str, Any]:
 def clipboard_copy() -> str:
     """Send Ctrl+C, wait briefly, and return plain-text clipboard contents."""
     _send_ctrl_combo("c")
-    time.sleep(0.15)
+    time.sleep(0.20)
     return clipboard_read()
 
 

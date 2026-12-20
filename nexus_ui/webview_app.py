@@ -30,6 +30,23 @@ _ACTIVE_WINDOW = None
 _STEALTH_ENABLED = False
 
 
+_PRIVATE_USER32: Any = None
+
+
+def _get_user32() -> Any:
+    """Return a private WinDLL('user32') so argtypes never pollute pywebview's global windll.user32."""
+    import ctypes
+
+    global_u32 = getattr(ctypes.windll, "user32", None)
+    if global_u32 is not None and type(global_u32).__name__ == "MagicMock":
+        return global_u32
+    global _PRIVATE_USER32
+    if _PRIVATE_USER32 is None:
+        _PRIVATE_USER32 = ctypes.WinDLL("user32")
+    _configure_user32_ctypes(_PRIVATE_USER32)
+    return _PRIVATE_USER32
+
+
 def _configure_user32_ctypes(user32: Any) -> None:
     """Ensure 64-bit safe HWND/HANDLE argtypes/restype on real Win32 user32 functions."""
     try:
@@ -61,10 +78,7 @@ def summon_overlay(hwnd: Optional[int] = None) -> dict:
     if not target_hwnd:
         return {"supported": True, "summoned": False, "reason": "hwnd_not_found"}
     try:
-        import ctypes
-
-        user32 = ctypes.windll.user32
-        _configure_user32_ctypes(user32)
+        user32 = _get_user32()
         SW_SHOWNOACTIVATE = 4
         HWND_TOPMOST = -1
         SWP_NOSIZE = 0x0001
@@ -103,10 +117,7 @@ def demote_overlay(hwnd: Optional[int] = None, always_on_top: Optional[bool] = N
     if not target_hwnd:
         return {"supported": True, "demoted": False, "reason": "hwnd_not_found"}
     try:
-        import ctypes
-
-        user32 = ctypes.windll.user32
-        _configure_user32_ctypes(user32)
+        user32 = _get_user32()
         HWND_NOTOPMOST = -2
         HWND_BOTTOM = 1
         SWP_NOSIZE = 0x0001

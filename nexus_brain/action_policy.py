@@ -220,6 +220,7 @@ class ActionRiskClassifier:
             "status": RiskLevel.READ_ONLY,
             "recall": RiskLevel.READ_ONLY,
             "list_routines": RiskLevel.READ_ONLY,
+            "watch_screen": RiskLevel.READ_ONLY,
             "spawn": RiskLevel.REVERSIBLE_WRITE,
             "watch": RiskLevel.REVERSIBLE_WRITE,
             "pause": RiskLevel.REVERSIBLE_WRITE,

@@ -350,9 +350,53 @@ class LiveAudioMixin:
         except Exception as exc:
             logger.warning("Live PCM output unavailable: %s", exc)
 
+    async def check_sleep_wake_jump(
+        self,
+        now_mono: Optional[float] = None,
+        now_wall: Optional[float] = None,
+    ) -> bool:
+        """Detect OS sleep/hibernate wake jumps and force clean reconnect + audio re-probe."""
+        cur_mono = time.monotonic() if now_mono is None else float(now_mono)
+        cur_wall = time.time() if now_wall is None else float(now_wall)
+        mono_delta = cur_mono - getattr(self, "_last_mono_tick", cur_mono)
+        wall_delta = cur_wall - getattr(self, "_last_wall_tick", cur_wall)
+        self._last_mono_tick = cur_mono
+        self._last_wall_tick = cur_wall
+        if (wall_delta - mono_delta) > 15.0:
+            logger.warning(
+                "Sleep/hibernate wake jump detected (%.1fs); reconnecting Live session & audio",
+                wall_delta - mono_delta,
+            )
+            await self._handle_disconnect(RuntimeError("sleep_wake_jump"))
+            self._reopen_output_stream()
+            self._activity_active = False
+            await self.start()
+            return True
+        return False
+
+    def _reopen_output_stream(self) -> bool:
+        """Close dead/disconnected output stream and re-probe default output device."""
+        if not self._owns_output_stream:
+            return False
+        self._stop_output_stream()
+        self._ensure_output_stream()
+        if self._output_stream is None:
+            with self._buf_lock:
+                self._callback_active_audio = False
+                self._pcm_buf.clear()
+            if getattr(self, "_state", None) == "speaking":
+                self._set_state("idle")
+                self._emit_status()
+            return False
+        return True
+
     def enqueue_audio(self, pcm: bytes) -> None:
         if not pcm:
             return
+        if self._owns_output_stream:
+            stream = self._output_stream
+            if stream is None or getattr(stream, "active", True) is False:
+                self._reopen_output_stream()
         data = bytes(pcm)
         if len(data) % 2:
             data = data[:-1]
@@ -481,6 +525,8 @@ class LiveAudioMixin:
             with self._buf_lock:
                 self._callback_active_audio = False
                 finished = self._turn_audio_done and not self._pcm_buf
+            if "portaudio" in str(exc).lower() or "device" in str(exc).lower() or not getattr(self._output_stream, "active", True):
+                self._reopen_output_stream()
             if finished:
                 self._set_state("idle")
                 self._emit_status()

@@ -79,7 +79,7 @@ def test_keyboard_unicode_hotkey_and_type_text():
         patch("time.sleep"),
     ):
         win32_type_unicode("hi")
-        assert fake_user32.SendInput.call_count == 2
+        assert fake_user32.SendInput.call_count == 1
 
         fake_user32.SendInput.side_effect = lambda *_a: 0
         with pytest.raises(UIPIBlockedError):

@@ -29,7 +29,7 @@ async def test_real_thread_atomic_typing_no_interleaving():
     import pyautogui  # preload before patching SendInput
 
     assert pyautogui is not None
-    recorded_streams: list[str] = []
+    recorded_chunks: list[tuple[int, str]] = []
     stream_lock = __import__("threading").Lock()
 
     def fake_send_input(n_inputs, arr_ptr, cb_size):
@@ -41,8 +41,9 @@ async def test_real_thread_atomic_typing_no_interleaving():
             if ki.dwFlags == 0x0004 and ki.wScan:
                 chars.append(chr(ki.wScan))
         if chars:
+            tid = __import__("threading").get_ident()
             with stream_lock:
-                recorded_streams.append("".join(chars))
+                recorded_chunks.append((tid, "".join(chars)))
         return int(n_inputs)
 
     async def _run_one(idx: int) -> None:
@@ -68,14 +69,22 @@ async def test_real_thread_atomic_typing_no_interleaving():
         patch.object(da, "guard_arm", lambda: None),
         patch.object(da, "guard_disarm", lambda: None),
         patch.object(da, "guard_check_abort", lambda: False),
+        patch("nexus_tools.security_guard.log_action", lambda *a, **kw: None),
     ):
-        # Run 200 calls in batches of 10 concurrently to force real thread contention
-        for batch_start in range(0, 200, 10):
-            await asyncio.gather(*(_run_one(batch_start + j) for j in range(10)))
+        # Run 200 calls in batches of 4 concurrently to force real thread contention without starving the default executor
+        for batch_start in range(0, 200, 4):
+            await asyncio.gather(*(_run_one(batch_start + j) for j in range(4)))
 
-    assert len(recorded_streams) > 0
-    for chunk in recorded_streams:
-        assert SENTENCE.startswith(chunk), f"Interleaved or corrupted output: {chunk!r}"
+    assert len(recorded_chunks) > 0
+    # Reassemble contiguous calls: each call starts with SENTENCE[:8] and must never interleave
+    calls: list[str] = []
+    for _tid, chunk in recorded_chunks:
+        if not calls or len(calls[-1]) >= len(SENTENCE) or chunk == SENTENCE[: len(chunk)] and not SENTENCE.startswith(calls[-1] + chunk):
+            calls.append(chunk)
+        else:
+            calls[-1] += chunk
+    for full_call in calls:
+        assert SENTENCE.startswith(full_call), f"Interleaved or corrupted output: {full_call!r}"
     assert reg._ui_lock.locked() is False
 
 

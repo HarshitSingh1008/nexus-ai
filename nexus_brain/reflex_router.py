@@ -248,6 +248,22 @@ class ReflexDecision:
     clause: str
 
 
+_BROWSER_PROCS = frozenset(
+    {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "chrome", "msedge", "firefox", "brave"}
+)
+
+
+def _is_browser_foreground() -> bool:
+    """Return True when a desktop browser is currently the foreground window."""
+    try:
+        from nexus_tools.screen_probe import get_foreground_window
+
+        proc = str((get_foreground_window() or {}).get("process") or "").strip().lower()
+        return proc in _BROWSER_PROCS
+    except Exception:
+        return False
+
+
 class ReflexRouter:
     """Zero-LLM instant router for local reversible desktop actions."""
 
@@ -342,6 +358,18 @@ class ReflexRouter:
             return ReflexDecision("new_tab", "desktop_automation", {"action": "hotkey", "text": "ctrl+t"}, 0.95, c)
         if re.fullmatch(r"(?:please\s+)?close\s+(?:this\s+|the\s+|current\s+)?tab(?:\s+please)?", stripped):
             return ReflexDecision("close_tab", "desktop_automation", {"action": "hotkey", "text": "ctrl+w"}, 0.95, c)
+        # Browser-foreground 0-LLM tab & scroll reflexes (never hijack 'close <named> tab')
+        if _is_browser_foreground():
+            if re.fullmatch(r"(?:next|switch)\s+tab", stripped):
+                return ReflexDecision("next_tab", "desktop_automation", {"action": "hotkey", "text": "ctrl+tab"}, 0.95, c)
+            if re.fullmatch(r"(?:previous|prev|last)\s+tab", stripped):
+                return ReflexDecision("prev_tab", "desktop_automation", {"action": "hotkey", "text": "ctrl+shift+tab"}, 0.95, c)
+            if re.fullmatch(r"(?:reopen(?:\s+closed)?|undo\s+close)\s+tab", stripped):
+                return ReflexDecision("reopen_tab", "desktop_automation", {"action": "hotkey", "text": "ctrl+shift+t"}, 0.95, c)
+            if re.fullmatch(r"scroll\s+down(?:\s+a\s+(?:bit|little))?", stripped):
+                return ReflexDecision("scroll_down", "desktop_automation", {"action": "scroll_down", "scroll_amount": -5}, 0.94, c)
+            if re.fullmatch(r"scroll\s+up(?:\s+a\s+(?:bit|little))?", stripped):
+                return ReflexDecision("scroll_up", "desktop_automation", {"action": "scroll_up", "scroll_amount": 5}, 0.94, c)
         if re.fullmatch(r"(?:please\s+)?(?:switch|next|change)\s+(?:window|app|application)", stripped):
             return ReflexDecision("switch_window", "desktop_automation", {"action": "hotkey", "text": "alt+tab"}, 0.94, c)
 

@@ -111,8 +111,12 @@ def _find_window(window_title: str):
 
         cleaned = raw.lstrip("*• \t").strip()
         candidates = [raw]
+        if raw.lower().endswith(".exe"):
+            candidates.append(raw[:-4])
         if cleaned and cleaned != raw:
             candidates.append(cleaned)
+            if cleaned.lower().endswith(".exe"):
+                candidates.append(cleaned[:-4])
         for sep in (" - ", " — "):
             if sep in cleaned:
                 tail = cleaned.rsplit(sep, 1)[-1].strip()
@@ -125,6 +129,27 @@ def _find_window(window_title: str):
             for w in all_wins:
                 try:
                     if cand_low in (w.title or "").lower():
+                        return w
+                except Exception:
+                    continue
+
+        # Process-name fallback (e.g. 'chrome.exe' or 'notepad.exe' -> matching PID exe)
+        if sys.platform == "win32":
+            import ctypes
+            import ctypes.wintypes as wt
+            import psutil
+
+            want_base = raw.lower().removesuffix(".exe")
+            user32 = ctypes.windll.user32
+            for w in all_wins:
+                try:
+                    hwnd = getattr(w, "_hWnd", None)
+                    if not hwnd or not (w.title or "").strip():
+                        continue
+                    pid = wt.DWORD()
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    pname = psutil.Process(pid.value).name().lower()
+                    if pname == raw.lower() or pname.removesuffix(".exe") == want_base:
                         return w
                 except Exception:
                     continue
@@ -379,7 +404,7 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                     "success": closed_ok,
                     "result": "Window closed" if closed_ok else None,
                     "error": None if closed_ok else (
-                        f"Window '{title}' stayed open (likely an unsaved-changes Save/Don't Save dialog "
+                        f"Window '{title}' did not close — stayed open (likely an unsaved-changes Save/Don't Save dialog "
                         "is blocking close — click 'Don't save' or press Alt+N/Enter to dismiss it)"
                     ),
                     "verified": closed_ok,

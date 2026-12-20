@@ -120,7 +120,7 @@ def win32_type_unicode(text: str) -> None:
     if not events:
         return
 
-    chunk_size = 128  # max 128 INPUT events (64 chars) per SendInput call
+    chunk_size = 16  # max 16 INPUT events (8 chars) per SendInput call so Win11 WinUI3 TSF never drops/coalesces
     with WIN_INPUT_LOCK:
         for i in range(0, len(events), chunk_size):
             if is_input_cancelled():
@@ -133,7 +133,7 @@ def win32_type_unicode(text: str) -> None:
                     "uipi_blocked: SendInput dropped synthetic input (target window may be elevated or UIPI-protected)"
                 )
             if i + chunk_size < len(events):
-                time.sleep(0.002)
+                time.sleep(0.004)
 
 
 def win32_hotkey(keys: List[str]) -> None:

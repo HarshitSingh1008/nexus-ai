@@ -127,6 +127,24 @@ def task_runner(
             tid = kernel.spawn_layer(title or kind, resource_type, workers[kind], metadata=params)
             return json.dumps({"success": True, "task_id": tid, "status": "QUEUED"})
 
+        if action == "watch_screen":
+            from nexus_brain import watchers
+
+            kind = (watch_type or params.get("watch_type") or "stable").strip().lower()
+            fn = watchers.watch_screen_text if kind in ("text", "screen_text") else watchers.watch_screen_stable
+            if params.get("sync", False):
+                coro_params = {k: v for k, v in params.items() if k not in ("sync", "watch_type")}
+                res = asyncio.run(fn(**coro_params))
+                return json.dumps({"success": True, "watch_type": kind, "result": res, "read_only": True})
+
+            async def screen_watcher(meta, cancel_event=None, pause_event=None, task_id=None):
+                coro_params = {k: v for k, v in meta.items() if k not in ("sync", "watch_type")}
+                res = await fn(**coro_params, cancel_event=cancel_event, pause_event=pause_event)
+                return {"summary": f"watch_screen({kind}) satisfied", "watch_result": res, "read_only": True}
+
+            tid = kernel.spawn_layer(title or f"watch_screen:{kind}", resource_type, screen_watcher, metadata=params)
+            return json.dumps({"success": True, "task_id": tid, "status": "WATCHING", "read_only": True})
+
         if action == "watch":
             from nexus_brain import watchers
             kind = (watch_type or "").strip().lower()
@@ -138,6 +156,8 @@ def task_runner(
                 "uia_condition": watchers.watch_uia_condition,
                 "dom_condition": watchers.watch_dom_condition,
                 "screen_region_settle": watchers.watch_screen_region_settle,
+                "screen_stable": watchers.watch_screen_stable,
+                "screen_text": watchers.watch_screen_text,
             }
             if kind not in methods:
                 return json.dumps({"success": False, "error": f"Unknown watch_type: {watch_type}"})

@@ -125,6 +125,9 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
         self._output_turn_started = False
         self._last_input_transcript = ""
         self._memory_tasks: set[asyncio.Task] = set()
+        self._offline = False
+        self._last_mono_tick = time.monotonic()
+        self._last_wall_tick = time.time()
 
     # ── Small callback helpers ─────────────────────────────────────────────────
 
@@ -221,6 +224,7 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
             "vision_enabled": self.config.vision_enabled,
             "vision_watch": self._vision_watch and bool(self._session),
             "active": self._activity_active,
+            "offline": self._offline,
             "barge_in_ms": round(self._last_barge_ms, 1),
         }
 
@@ -304,6 +308,8 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
             self._client = self._create_client()
             self._session, self._connect_cm = await self._connect_with_fallback()
         except Exception as exc:
+            self._offline = True
+            self._activity_active = False
             error_text = str(exc)
             if self._is_invalid_resumption_error(exc):
                 self._resumption_handle = None
@@ -324,6 +330,7 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
 
         # __aenter__ completes the SDK setup handshake before it returns.
         self._setup_ready.set()
+        self._offline = False
         self._running = True
         self._ensure_output_stream()
         self._receive_task = asyncio.create_task(self._receive_loop(), name="nexus-live-receive")

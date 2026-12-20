@@ -60,7 +60,7 @@ CANONICAL_LLM_TOOLS: Tuple[str, ...] = (
 )
 _VALID_TOOL_ACTIONS: Dict[str, Tuple[str, ...]] = {
     "task_runner": (
-        "spawn", "watch", "status", "pause", "resume", "cancel", "recall",
+        "spawn", "watch", "watch_screen", "status", "pause", "resume", "cancel", "recall",
         "list_routines", "compile_routine", "run_routine", "delete_routine",
         "sandbox_start", "sandbox_stop",
     ),
@@ -174,18 +174,22 @@ class SharedUILock:
         if depth > 0:
             _ASYNC_UI_LOCK_DEPTH.set(depth + 1)
             return True
-        fut = asyncio.ensure_future(asyncio.to_thread(self._raw.acquire, True, timeout))
-        try:
-            ok = await asyncio.shield(fut)
-        except BaseException:
-            def _release_if_acquired(done_fut) -> None:
-                try:
-                    if not done_fut.cancelled() and done_fut.exception() is None and done_fut.result():
-                        self._raw.release()
-                except Exception:
-                    pass
+        if self._raw.acquire(False):
+            _ASYNC_UI_LOCK_DEPTH.set(1)
+            return True
+        cancelled = threading.Event()
 
-            fut.add_done_callback(_release_if_acquired)
+        def _acquire_in_thread() -> bool:
+            ok = self._raw.acquire(True, timeout)
+            if ok and cancelled.is_set():
+                self._raw.release()
+                return False
+            return ok
+
+        try:
+            ok = await asyncio.to_thread(_acquire_in_thread)
+        except BaseException:
+            cancelled.set()
             raise
         if ok:
             _ASYNC_UI_LOCK_DEPTH.set(1)
@@ -829,6 +833,9 @@ class ToolRegistry(ServiceBase):
                 )
             
             duration_ms = (time.perf_counter() - start) * 1000
+
+            if isinstance(result, dict):
+                result = json.dumps(result, default=str)
 
             # Redact leaked API keys / tokens / OTPs / cards from tool output before returning
             if isinstance(result, str):

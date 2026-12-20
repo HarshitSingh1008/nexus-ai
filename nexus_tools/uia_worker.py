@@ -262,6 +262,18 @@ class UIAWorker:
     def find_control(self, name: str, app: str = "", max_items: int = 120) -> Optional[Dict[str, Any]]:
         """Find a control by name in the specified app window."""
         return self._submit("find_control", name, app, max_items)
+
+    def element_from_point(self, x: int, y: int) -> Optional[Dict[str, Any]]:
+        """Inspect the live UIA element at physical screen coordinates (x, y)."""
+        return self._submit("element_from_point", int(x), int(y))
+
+    def get_focused_element(self) -> Optional[Dict[str, Any]]:
+        """Return the live UIA element currently holding keyboard focus."""
+        return self._submit("get_focused_element")
+
+    def invoke_element(self, ctrl: Dict[str, Any], hwnd: Optional[int] = None) -> Dict[str, Any]:
+        """Directly invoke a control dict via UIA InvokePattern/SelectionItemPattern."""
+        return self._submit("invoke_element", ctrl, hwnd)
     
     # ─── Worker-thread implementations (run on COM STA) ───────────────────────
     
@@ -354,19 +366,21 @@ class UIAWorker:
         for cond in conditions[1:]:
             final_cond = self._iu.CreateOrCondition(final_cond, cond)
         
-        # Find all descendants
+        # Find all descendants (bounded by wall-clock budget for heavy browser DOMs)
+        t_start = time.perf_counter()
+        deadline = t_start + 2.5
         elements = root.FindAll(self._mod.TreeScope_Descendants, final_cond)
-        
-        # UIA_ElementArrayLength
         length = elements.Length
-        count = min(length, max_items)
-        
+        walker = self._iu.ControlViewWalker
+
         controls = []
-        for i in range(count):
+        for i in range(length):
+            if len(controls) >= max_items or time.perf_counter() >= deadline:
+                break
             el = elements.GetElement(i)
             if not el:
                 continue
-            
+
             try:
                 # Read current properties (avoid CacheRequest - known to fail)
                 ctype_id = el.CurrentControlType
@@ -375,7 +389,7 @@ class UIAWorker:
                 is_pwd = el.CurrentIsPassword
                 is_offscreen = el.CurrentIsOffscreen
                 proc_id = el.CurrentProcessId
-                
+
                 # Bounding rectangle
                 rect = el.CurrentBoundingRectangle
                 x = y = w = h = cx = cy = 0
@@ -388,21 +402,33 @@ class UIAWorker:
                     cx = x + w // 2
                     cy = y + h // 2
                     has_rect = w > 0 and h > 0
-                
+
                 # Control type name
                 ctype_name = self._control_type_name(ctype_id)
-                
+
                 # Filter: must have name or automationId, not offscreen, has rect
                 if not (name or auto_id) or is_offscreen or not has_rect:
                     continue
-                
+
                 # Skip password fields
                 if is_pwd:
                     continue
-                
+
+                # Annotate browser tab Close buttons with parent TabItem title
+                display_name = name
+                if ctype_id == self._mod.UIA_ButtonControlTypeId and name.strip().lower() in ("close", "close tab"):
+                    try:
+                        parent = walker.GetParentElement(el)
+                        if parent and parent.CurrentControlType == self._mod.UIA_TabItemControlTypeId:
+                            tab_title = (parent.CurrentName or "").strip()
+                            if tab_title:
+                                display_name = f"Close {tab_title}"
+                    except Exception:
+                        pass
+
                 item = {
                     "type": ctype_name,
-                    "name": name,
+                    "name": display_name,
                     "automationId": auto_id,
                     "isPassword": is_pwd,
                     "x": x, "y": y, "width": w, "height": h,
@@ -535,6 +561,131 @@ class UIAWorker:
                 partial = el
         
         return exact or partial
+
+    def _annotate_element_name(self, el, name: str, ctype_id: int) -> str:
+        """Annotate browser tab Close buttons with their parent TabItem title."""
+        if ctype_id == self._mod.UIA_ButtonControlTypeId and name.strip().lower() in ("close", "close tab"):
+            try:
+                walker = self._iu.ControlViewWalker
+                parent = walker.GetParentElement(el)
+                if parent and parent.CurrentControlType == self._mod.UIA_TabItemControlTypeId:
+                    tab_title = (parent.CurrentName or "").strip()
+                    if tab_title:
+                        return f"Close {tab_title}"
+            except Exception:
+                pass
+        return name
+
+    def _do_element_from_point(self, x: int, y: int) -> Optional[Dict[str, Any]]:
+        """Inspect live UIA element at physical screen coordinates (x, y)."""
+        import ctypes.wintypes as w
+
+        pt = w.POINT(int(x), int(y))
+        el = self._iu.ElementFromPoint(pt)
+        if not el:
+            return None
+        try:
+            ctype_id = el.CurrentControlType
+            raw_name = el.CurrentName or ""
+            name = self._annotate_element_name(el, raw_name, ctype_id)
+            return {
+                "name": name,
+                "role": self._control_type_name(ctype_id),
+                "automationId": el.CurrentAutomationId or "",
+                "isPassword": bool(el.CurrentIsPassword),
+            }
+        except Exception:
+            return None
+
+    def _do_get_focused_element(self) -> Optional[Dict[str, Any]]:
+        """Return the UIA element currently holding keyboard focus, with editable metadata."""
+        el = self._iu.GetFocusedElement()
+        if not el:
+            return None
+        try:
+            ctype_id = el.CurrentControlType
+            raw_name = el.CurrentName or ""
+            name = self._annotate_element_name(el, raw_name, ctype_id)
+            aria_role = ""
+            try:
+                aria_role = str(getattr(el, "CurrentAriaRole", "") or "").strip()
+            except Exception:
+                aria_role = ""
+            is_editable = ctype_id in (self._mod.UIA_EditControlTypeId, self._mod.UIA_ComboBoxControlTypeId)
+            if not is_editable and aria_role.lower() in ("textbox", "searchbox", "combobox"):
+                is_editable = True
+            if not is_editable and ctype_id not in (
+                self._mod.UIA_DocumentControlTypeId,
+                self._mod.UIA_WindowControlTypeId,
+                self._mod.UIA_PaneControlTypeId,
+                self._mod.UIA_TabItemControlTypeId,
+                self._mod.UIA_ButtonControlTypeId,
+            ):
+                try:
+                    vp_obj = el.GetCurrentPattern(self._mod.UIA_ValuePatternId)
+                    if vp_obj:
+                        vp = vp_obj.QueryInterface(self._mod.IUIAutomationValuePattern)
+                        if not vp.CurrentIsReadOnly:
+                            is_editable = True
+                except Exception:
+                    pass
+            return {
+                "name": name,
+                "role": self._control_type_name(ctype_id),
+                "ariaRole": aria_role,
+                "editable": bool(is_editable),
+                "automationId": el.CurrentAutomationId or "",
+                "isPassword": bool(el.CurrentIsPassword),
+            }
+        except Exception:
+            return None
+
+    def _do_invoke_element(self, ctrl: Dict[str, Any], hwnd: Optional[int] = None) -> Dict[str, Any]:
+        """Directly invoke a control dict via UIA InvokePattern or SelectionItemPattern."""
+        import ctypes.wintypes as w
+
+        el = None
+        if hwnd is None:
+            hwnd = self._find_window_for_control(ctrl)
+        if hwnd:
+            root = self._iu.ElementFromHandle(hwnd)
+            if root:
+                el = self._find_element_by_identity(root, ctrl)
+        if not el and "cx" in ctrl and "cy" in ctrl:
+            try:
+                el = self._iu.ElementFromPoint(w.POINT(int(ctrl["cx"]), int(ctrl["cy"])))
+            except Exception:
+                el = None
+        if not el:
+            return {"success": False, "error": "Could not locate UIA element for direct invoke"}
+
+        role = str(ctrl.get("type") or ctrl.get("control_type") or "").lower()
+        if role == "tabitem":
+            try:
+                pattern_obj = el.GetCurrentPattern(self._mod.UIA_SelectionItemPatternId)
+                if pattern_obj:
+                    sip = pattern_obj.QueryInterface(self._mod.IUIAutomationSelectionItemPattern)
+                    sip.Select()
+                    return {"success": True, "pattern": "SelectionItemPattern", "result": f"Selected '{ctrl.get('name', '')}'"}
+            except Exception:
+                pass
+        try:
+            pattern_obj = el.GetCurrentPattern(self._mod.UIA_InvokePatternId)
+            if pattern_obj:
+                ip = pattern_obj.QueryInterface(self._mod.IUIAutomationInvokePattern)
+                ip.Invoke()
+                return {"success": True, "pattern": "InvokePattern", "result": f"Invoked '{ctrl.get('name', '')}'"}
+        except Exception:
+            pass
+        try:
+            pattern_obj = el.GetCurrentPattern(self._mod.UIA_SelectionItemPatternId)
+            if pattern_obj:
+                sip = pattern_obj.QueryInterface(self._mod.IUIAutomationSelectionItemPattern)
+                sip.Select()
+                return {"success": True, "pattern": "SelectionItemPattern", "result": f"Selected '{ctrl.get('name', '')}'"}
+        except Exception:
+            pass
+        return {"success": False, "error": "Control does not support InvokePattern or SelectionItemPattern"}
     
     # ─── Helpers (run on worker thread) ──────────────────────────────────────
     
@@ -683,22 +834,30 @@ class UIAWorker:
         return best[0] if best else None
     
     def _find_element_by_identity(self, root, ctrl: Dict[str, Any]):
-        """Find UIA element by automationId or name within root."""
+        """Find UIA element by automationId + name (or name alone) within root."""
         auto_id = ctrl.get("automationId")
         name = ctrl.get("name")
-        
-        if auto_id:
+
+        if auto_id and name:
+            cond_aid = self._iu.CreatePropertyCondition(self._mod.UIA_AutomationIdPropertyId, auto_id)
+            cond_name = self._iu.CreatePropertyCondition(self._mod.UIA_NamePropertyId, name)
+            cond = self._iu.CreateAndCondition(cond_aid, cond_name)
+            elements = root.FindAll(self._mod.TreeScope_Descendants, cond)
+            if elements.Length > 0:
+                return elements.GetElement(0)
+
+        if auto_id and not name:
             cond = self._iu.CreatePropertyCondition(self._mod.UIA_AutomationIdPropertyId, auto_id)
             elements = root.FindAll(self._mod.TreeScope_Descendants, cond)
             if elements.Length > 0:
                 return elements.GetElement(0)
-        
+
         if name:
             cond = self._iu.CreatePropertyCondition(self._mod.UIA_NamePropertyId, name)
             elements = root.FindAll(self._mod.TreeScope_Descendants, cond)
             if elements.Length > 0:
                 return elements.GetElement(0)
-        
+
         return None
 
 
@@ -754,3 +913,30 @@ def uia_find_control(name: str, app: str = "", max_items: int = 120) -> Optional
     except Exception as e:
         logger.warning(f"UIAWorker find_control failed: {e}")
         return None
+
+
+def uia_element_from_point(x: int, y: int) -> Optional[Dict[str, Any]]:
+    """Inspect live UIA element at physical coordinates (x, y) via UIA worker."""
+    try:
+        return get_uia_worker().element_from_point(x, y)
+    except Exception as e:
+        logger.debug(f"UIAWorker element_from_point failed: {e}")
+        return None
+
+
+def uia_get_focused_element() -> Optional[Dict[str, Any]]:
+    """Return currently focused UIA element via UIA worker."""
+    try:
+        return get_uia_worker().get_focused_element()
+    except Exception as e:
+        logger.debug(f"UIAWorker get_focused_element failed: {e}")
+        return None
+
+
+def uia_invoke_element(ctrl: Dict[str, Any], hwnd: Optional[int] = None) -> Dict[str, Any]:
+    """Directly invoke a control dict via UIA InvokePattern/SelectionItemPattern."""
+    try:
+        return get_uia_worker().invoke_element(ctrl, hwnd)
+    except Exception as e:
+        logger.debug(f"UIAWorker invoke_element failed: {e}")
+        return {"success": False, "error": f"UIA invoke_element failed: {e}"}

@@ -148,6 +148,7 @@ class WakeWordDaemon(ServiceBase):
         self._thread: Optional[threading.Thread] = None
         self._is_busy_callback: Optional[Callable[[], bool]] = None
         self._last_wake_hit_at: float = 0.0
+        self._flush_requested: bool = False
 
         # Current state
         self._state = WakeWordState.DISABLED
@@ -175,6 +176,19 @@ class WakeWordDaemon(ServiceBase):
         else:
             self._state = WakeWordState.IDLE
     
+    def flush_buffer(self) -> None:
+        """Flush any rolling wake-word audio buffer (e.g. after speaker playback ends)."""
+        self._flush_requested = True
+        self._kws_ring.clear()
+        try:
+            from nexus_audio.capture import get_audio_capture
+
+            cap = get_audio_capture()
+            while not cap._frame_queue.empty():
+                cap._frame_queue.get_nowait()
+        except Exception:
+            pass
+
     def set_callback(self, callback: Callable[[WakeWordEvent], None]) -> None:
         """
         Set the callback for transcription results.
@@ -304,6 +318,10 @@ class WakeWordDaemon(ServiceBase):
         self._set_state(WakeWordState.IDLE)
         while self._running:
             try:
+                if getattr(self, "_flush_requested", False):
+                    pcm_chunks.clear()
+                    buffered_bytes = 0
+                    self._flush_requested = False
                 if self._is_busy(capture, tts):
                     pcm_chunks.clear()
                     buffered_bytes = 0

@@ -163,6 +163,10 @@ class AudioCapture(ServiceBase):
         # Device info & last failure diagnostics
         self._device_info: Optional[Dict] = None
         self.last_error: Optional[str] = None
+        self._last_callback_at: float = 0.0
+        self._stream_started_at: float = 0.0
+        self._reopen_failures: int = 0
+        self.audio_device_lost: bool = False
 
     def set_barge_in_handler(
         self,
@@ -345,6 +349,7 @@ class AudioCapture(ServiceBase):
 
         # Start stream
         def audio_callback(indata, frames, time_info, status):
+            self._last_callback_at = time.monotonic()
             if status:
                 logger.debug(f"Audio callback status: {status}")
             if self._running:
@@ -380,6 +385,11 @@ class AudioCapture(ServiceBase):
 
         self._stream.start()
         self._running = True
+        now_m = time.monotonic()
+        self._stream_started_at = now_m
+        self._last_callback_at = now_m
+        self._reopen_failures = 0
+        self.audio_device_lost = False
         logger.info(f"Audio stream started on device {device_idx} ({stream_sr}Hz -> {target_sr}Hz)")
     
     def _stop_stream(self) -> None:
@@ -403,11 +413,52 @@ class AudioCapture(ServiceBase):
     # ── Public API ──────────────────────────────────────────────────────────
     
     def get_frame(self, timeout: float = 1.0) -> Optional[bytes]:
-        """Get next audio frame (blocking with timeout)."""
+        """Get next audio frame (blocking with timeout; auto-heals dead/stalled streams)."""
         try:
             return self._frame_queue.get(timeout=timeout)
         except queue.Empty:
+            if self._running and self._stream is not None:
+                stalled = (time.monotonic() - max(self._last_callback_at, self._stream_started_at)) > 3.0
+                inactive = not getattr(self._stream, "active", True)
+                if stalled or inactive:
+                    self.check_stream_health_and_heal()
             return None
+
+    def check_stream_health_and_heal(self, stall_timeout_s: float = 3.0) -> bool:
+        """Detect dead/stalled PortAudio input stream and reopen on current default device (max 3 retries)."""
+        with self._stream_start_lock:
+            if not self._running:
+                return False
+            stream = self._stream
+            inactive = stream is None or not getattr(stream, "active", True)
+            stalled = (time.monotonic() - max(self._last_callback_at, self._stream_started_at)) > stall_timeout_s
+            if not inactive and not stalled:
+                return True
+            if stream is not None:
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                self._stream = None
+            for attempt in range(1, 4):
+                try:
+                    self._start_stream()
+                    self._reopen_failures = 0
+                    self.audio_device_lost = False
+                    logger.info("AudioCapture stream healed on attempt %d", attempt)
+                    return True
+                except Exception as exc:
+                    self._reopen_failures = attempt
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+            self.audio_device_lost = True
+            self.last_error = "audio_device_lost"
+            self._running = False
+            logger.error("AudioCapture failed to reopen after 3 retries: audio_device_lost")
+            return False
     
     def get_frames_generator(self):
         """Generator yielding audio frames."""
@@ -471,7 +522,15 @@ class AudioCapture(ServiceBase):
         with self._stream_start_lock:
             self.last_error = None
             if self._running and self._stream is not None:
-                return True
+                if getattr(self._stream, "active", True):
+                    return True
+                # Dead stream detected; close and fall through to reopen
+                try:
+                    self._stream.close()
+                except Exception:
+                    pass
+                self._stream = None
+                self._running = False
             try:
                 self._start_stream()
                 return True
