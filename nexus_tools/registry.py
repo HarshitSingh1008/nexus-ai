@@ -68,7 +68,7 @@ _VALID_TOOL_ACTIONS: Dict[str, Tuple[str, ...]] = {
         "read", "write", "copy", "move", "delete", "list", "search",
         "mkdir", "exists", "info", "apply_patch", "undo", "undo_history",
     ),
-    "web_tools": ("search", "fetch", "http_request", "weather", "browser_ghost", "cdp_status", "launch_debug_browser"),
+    "web_tools": ("search", "fetch", "http_request", "weather", "browser_ghost", "cdp_status", "launch_debug_browser", "watch_video"),
     "personal_ops": ("remind", "reminder", "minutes", "schedule", "chief_of_staff", "focus_guard", "email", "calendar", "approval", "undo", "undo_history"),
     "device_control": (
         "media", "brightness", "lock_pc", "app_usage", "startup_apps",
@@ -700,6 +700,13 @@ class ToolRegistry(ServiceBase):
         validation_error = self._validate_tool_input(tool_name, tool_func, tool_input)
         if validation_error is not None:
             return json.dumps(validation_error)
+
+        from nexus_tools.loop_guard import get_loop_guard
+
+        loop_guard = get_loop_guard()
+        loop_blocked = loop_guard.check_before_execute(tool_name, tool_input)
+        if loop_blocked is not None:
+            return json.dumps(loop_blocked)
         
         metadata = self.get_metadata(tool_name)
         requires_confirm = metadata and metadata.requires_confirmation
@@ -853,6 +860,7 @@ class ToolRegistry(ServiceBase):
                     )
 
             ok_out, out_err = is_tool_output_success(result)
+            loop_guard.record_result(tool_name, tool_input, result)
             parsed_verified = False
             try:
                 parsed = json.loads(result) if isinstance(result, str) else result

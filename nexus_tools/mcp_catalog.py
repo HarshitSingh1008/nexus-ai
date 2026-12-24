@@ -1,0 +1,164 @@
+"""8-Server Lazy-Loaded MCP Catalog (zero subprocesses spawned at boot)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+_ENV_RE = re.compile(r"\$\{([A-Za-z0-9_]+)\}")
+
+DEFAULT_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
+    "github": {
+        "transport": "http",
+        "url": "https://api.githubcopilot.com/mcp/",
+        "headers": {"Authorization": "Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}"},
+        "required_env": ["GITHUB_PERSONAL_ACCESS_TOKEN"],
+        "category": "dev",
+        "description": "GitHub Copilot MCP (repos, issues, PRs, code search).",
+    },
+    "context7": {
+        "transport": "http",
+        "url": "https://mcp.context7.com/mcp",
+        "headers": {"Authorization": "Bearer ${CONTEXT7_API_KEY}"},
+        "required_env": [],
+        "category": "docs",
+        "description": "Up-to-date library & API documentation lookup.",
+    },
+    "notion": {
+        "transport": "http",
+        "url": "https://mcp.notion.com/mcp",
+        "headers": {},
+        "required_env": [],
+        "category": "workspace",
+        "description": "Notion pages, databases, and workspace search.",
+    },
+    "google_workspace": {
+        "transport": "stdio",
+        "command": "uvx",
+        "args": ["workspace-mcp"],
+        "required_env": [],
+        "category": "workspace",
+        "description": "Google Drive, Docs, Sheets, Calendar, and Gmail MCP.",
+    },
+    "serena": {
+        "transport": "stdio",
+        "command": "uvx",
+        "args": ["--from", "git+https://github.com/oraios/serena", "serena", "start-mcp-server", "--context", "ide-assistant"],
+        "required_env": [],
+        "category": "code",
+        "description": "Semantic codebase symbol navigation and refactoring.",
+    },
+    "blender": {
+        "transport": "stdio",
+        "command": "uvx",
+        "args": ["mcp-for-blender"],
+        "required_env": [],
+        "category": "3d",
+        "description": "Blender 3D scene construction, modeling, and rendering.",
+    },
+    "sqlite": {
+        "transport": "stdio",
+        "command": "uvx",
+        "args": ["mcp-server-sqlite", "--db-path", "${SQLITE_DB_PATH}"],
+        "required_env": [],
+        "category": "data",
+        "description": "Local SQLite database inspection and SQL queries.",
+    },
+    "postgres": {
+        "transport": "stdio",
+        "command": "uvx",
+        "args": ["postgres-mcp", "--access-mode=restricted"],
+        "required_env": ["DATABASE_URI"],
+        "category": "data",
+        "description": "Restricted read/explain Postgres database MCP.",
+    },
+}
+
+
+def get_catalog_path() -> Path:
+    return Path.home() / ".nexus_ai" / "mcp_servers.json"
+
+
+def resolve_env_placeholders(val: Any) -> Any:
+    """Resolve ${ENV_VAR} placeholders dynamically from os.environ (never stored in code)."""
+    if isinstance(val, str):
+        return _ENV_RE.sub(lambda m: os.environ.get(m.group(1), ""), val)
+    if isinstance(val, list):
+        return [resolve_env_placeholders(x) for x in val]
+    if isinstance(val, dict):
+        out: Dict[str, Any] = {}
+        for k, v in val.items():
+            resolved = resolve_env_placeholders(v)
+            if isinstance(v, str) and "${" in v and not str(resolved).replace("Bearer ", "").strip():
+                continue
+            out[k] = resolved
+        return out
+    return val
+
+
+def load_catalog(extra_servers: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Dict[str, Any]]:
+    """Load default 8 servers merged with ~/.nexus_ai/mcp_servers.json (auto-seeding if missing)."""
+    catalog: Dict[str, Dict[str, Any]] = {k: dict(v) for k, v in DEFAULT_MCP_SERVERS.items()}
+    cfg_path = get_catalog_path()
+    try:
+        if not cfg_path.exists():
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(json.dumps({"servers": DEFAULT_MCP_SERVERS}, indent=2), encoding="utf-8")
+        else:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            user_servers = raw.get("servers", raw) if isinstance(raw, dict) else {}
+            if isinstance(user_servers, dict):
+                for name, spec in user_servers.items():
+                    if isinstance(spec, dict):
+                        catalog[str(name)] = dict(spec)
+    except Exception:
+        pass
+    if extra_servers:
+        for name, spec in extra_servers.items():
+            catalog[str(name)] = dict(spec)
+    return catalog
+
+
+def inspect_server_status(
+    name: str,
+    spec: Dict[str, Any],
+    *,
+    running_servers: Optional[set[str]] = None,
+) -> Dict[str, Any]:
+    """Check server readiness (ready / needs_auth / missing_runtime / running) with zero subprocesses."""
+    if running_servers and name in running_servers:
+        status = "running"
+    else:
+        req_env = [str(e) for e in (spec.get("required_env") or [])]
+        missing_env = [e for e in req_env if not os.environ.get(e, "").strip()]
+        transport = str(spec.get("transport") or "stdio").lower()
+        if transport == "stdio":
+            cmd = str(spec.get("command") or "").strip()
+            has_cmd = bool(cmd and (Path(cmd).exists() or shutil.which(cmd)))
+            if not has_cmd:
+                status = "missing_runtime"
+            elif missing_env:
+                status = "needs_auth"
+            else:
+                status = "ready"
+        else:
+            status = "needs_auth" if missing_env else "ready"
+    return {
+        "name": name,
+        "transport": str(spec.get("transport") or "stdio").lower(),
+        "category": str(spec.get("category") or "general"),
+        "status": status,
+        "description": str(spec.get("description") or ""),
+    }
+
+
+def list_catalog_statuses(
+    catalog: Dict[str, Dict[str, Any]],
+    *,
+    running_servers: Optional[set[str]] = None,
+) -> List[Dict[str, Any]]:
+    return [inspect_server_status(k, v, running_servers=running_servers) for k, v in catalog.items()]

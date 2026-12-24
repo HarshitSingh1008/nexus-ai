@@ -494,14 +494,7 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
                 await self._handle_disconnect(reason)
 
     async def _receive_messages(self) -> None:
-        """
-        Keep consuming messages across every turn.
-
-        `turn_complete` only ends *one* model turn — it must never end the
-        receive task. A `go_away` frame or a dropped WebSocket closes the dead
-        session and clears `self._session`; the next voice turn transparently
-        reconnects with `self._resumption_handle`.
-        """
+        """Consume messages across turns until disconnect or go_away."""
         empty_receives = 0
         while self._running and self._session is not None:
             session = self._session
@@ -596,6 +589,7 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
         self._last_server_message_at = time.monotonic()
         if getattr(message, "setup_complete", None):
             self._setup_ready.set()
+            self._video_session_started_at = time.monotonic()
             self._set_state("idle")
 
         cancellation = getattr(message, "tool_call_cancellation", None)
@@ -616,9 +610,6 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
 
         content = getattr(message, "server_content", None)
         if not content:
-            if getattr(message, "setup_complete", None):
-                self._setup_ready.set()
-                self._set_state("idle")
             return
 
         if getattr(content, "interrupted", False):
@@ -654,6 +645,9 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
         tx = input_tx or interim_tx
         text = str(getattr(tx, "text", "") or "")
         if text and text != self._last_input_transcript:
+            if not self._user_text:
+                from nexus_tools.loop_guard import get_loop_guard
+                get_loop_guard().reset_turn()
             self._last_input_transcript = text
             if input_tx is not None:
                 self._user_text += text
@@ -731,6 +725,8 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
     async def send_text_turn(self, text: str) -> bool:
         if not text or self._session is None:
             return False
+        from nexus_tools.loop_guard import get_loop_guard
+        get_loop_guard().reset_turn()
         try:
             await self._session.send_client_content(
                 turns={"role": "user", "parts": [{"text": json.loads(json.dumps(text))}]},

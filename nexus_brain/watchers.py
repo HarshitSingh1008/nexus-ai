@@ -335,7 +335,22 @@ def _sample_shorts_red_progress(region=None) -> Optional[float]:
 
 
 def _probe_media_progress(region=None) -> Optional[float]:
-    """Read media progress [0.0..1.0] via UIA Slider/time text or Shorts red progress bar."""
+    """Read media progress [0.0..1.0] via Tier 1 CDP <video> telemetry or Tier 2 UIA/red-bar fallback."""
+    try:
+        from nexus_tools.browser_cdp import cdp_get_video_telemetry
+
+        tel = cdp_get_video_telemetry()
+        if isinstance(tel, dict) and tel.get("found"):
+            if tel.get("paused") and not tel.get("ended"):
+                return None
+            dur = float(tel.get("duration") or 0.0)
+            if dur <= 0.0:
+                return None
+            if tel.get("ended"):
+                return 1.0
+            return max(0.0, min(1.0, float(tel.get("currentTime") or 0.0) / dur))
+    except Exception:
+        pass
     try:
         from nexus_tools.screen_probe import list_foreground_controls
 
@@ -362,7 +377,7 @@ async def watch_and_advance_media(
     app: str = "",
     max_items: int = 20,
     poll_s: float = 0.4,
-    cooldown_s: float = 3.5,
+    cooldown_s: float = 3.0,
     min_elapsed_s: float = 3.0,
     timeout_s: Optional[float] = None,
     region=None,
@@ -372,7 +387,7 @@ async def watch_and_advance_media(
     advance_fn=None,
     fg_check_fn=None,
 ) -> int:
-    """Watch media playback progress and advance only at end-of-video (>=96% or loop wrap)."""
+    """Watch media playback progress and advance only at end-of-video (>=97% or loop wrap)."""
     started = time.monotonic()
     last_advance_at = started - cooldown_s  # first item must still wait >=min_elapsed_s unless progress already advanced
     first_seen_at = started
@@ -391,6 +406,13 @@ async def watch_and_advance_media(
             return True
 
     def _default_advance() -> None:
+        try:
+            from nexus_tools.browser_cdp import cdp_advance_video
+
+            if cdp_advance_video():
+                return
+        except Exception:
+            pass
         from nexus_tools.win_driver.keyboard import press_key
 
         press_key("down")
@@ -419,11 +441,11 @@ async def watch_and_advance_media(
             prog = max(0.0, min(1.0, float(prog)))
             since_last = now - last_advance_at
             since_start = now - first_seen_at
-            is_end = prog >= 0.96
-            is_loop_wrap = prev_max_progress >= 0.72 and prog <= 0.18
+            is_end = prog >= 0.97
+            is_loop_wrap = prev_max_progress >= 0.80 and prog <= 0.15
             if prog > prev_max_progress:
                 prev_max_progress = prog
-            if (is_end or is_loop_wrap) and since_last >= max(min_elapsed_s, cooldown_s) and since_start >= min_elapsed_s and prev_max_progress >= 0.72:
+            if (is_end or is_loop_wrap) and since_last >= max(min_elapsed_s, cooldown_s) and since_start >= min_elapsed_s and prev_max_progress >= 0.75:
                 if advance_fn is not None:
                     await asyncio.to_thread(advance_fn)
                 else:

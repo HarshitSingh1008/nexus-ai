@@ -336,6 +336,14 @@ def wrap_untrusted_content(text: str, source: str) -> str:
     return f"{header}<untrusted_content source=\"{source}\">\n{text}\n</untrusted_content>"
 
 
+def sanitize_untrusted_content(text: str, source: str = "external") -> str:
+    """Defuse delimiters/bidi chars and quarantine untrusted text when prompt-injection is detected."""
+    cleaned = defuse_untrusted(str(text or ""))
+    if detect_prompt_injection(cleaned):
+        return wrap_untrusted_content(cleaned, source=source)
+    return cleaned
+
+
 def tag_untrusted_payload(payload: Dict[str, Any], text: str, source: str) -> Dict[str, Any]:
     """Annotate a tool response dict with untrusted_source and injection_warning if triggered."""
     out = dict(payload)
@@ -737,3 +745,50 @@ def log_action(channel: str, tool: str, args: Any, result: str) -> None:
 def recent_actions(limit: int = 100) -> List[Dict[str, Any]]:
     """Return the most recent redacted tool execution records."""
     return _DEFAULT_ACTION_DB.recent(limit)
+
+
+_DEFAULT_ANTICHEAT_PROCS = frozenset({
+    "vgc.exe", "vgtray.exe", "easyanticheat.exe", "easyanticheat_eos.exe",
+    "beservice.exe", "marvel-win64-shipping.exe", "valorant-win64-shipping.exe",
+    "fortniteclient-win64-shipping.exe", "r5apex.exe", "cs2.exe",
+    "overwatch.exe", "cod.exe", "rainbowsix.exe",
+})
+
+
+def _get_anticheat_blocklist() -> FrozenSet[str]:
+    extra = os.environ.get("NEXUS_ANTICHEAT_BLOCKLIST", "").strip()
+    if not extra:
+        return _DEFAULT_ANTICHEAT_PROCS
+    tokens = {t.strip().lower() for t in extra.split(",") if t.strip()}
+    return _DEFAULT_ANTICHEAT_PROCS | tokens
+
+
+def check_anticheat_guard(app: Optional[str] = None, window_title: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Refuse synthetic desktop input on protected multiplayer/anti-cheat processes."""
+    blocklist = _get_anticheat_blocklist()
+    for candidate in (app, window_title):
+        c = str(candidate or "").strip().lower()
+        if c and (c in blocklist or f"{c}.exe" in blocklist):
+            return {
+                "success": False,
+                "verified": False,
+                "anticheat_blocked": True,
+                "unverified_claim_guard": True,
+                "error": f"Refused desktop automation on protected multiplayer/anti-cheat process '{c}' to protect your account from bans.",
+            }
+    try:
+        from nexus_tools.screen_probe import get_foreground_window
+
+        fg = get_foreground_window() or {}
+        proc = str(fg.get("process") or "").strip().lower()
+        if proc and (proc in blocklist or f"{proc}.exe" in blocklist):
+            return {
+                "success": False,
+                "verified": False,
+                "anticheat_blocked": True,
+                "unverified_claim_guard": True,
+                "error": f"Refused desktop automation on protected multiplayer/anti-cheat process '{proc}' to protect your account from bans.",
+            }
+    except Exception:
+        pass
+    return None

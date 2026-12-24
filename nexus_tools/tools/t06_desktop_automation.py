@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
-import ctypes.wintypes
 import json
 import logging
 import sys
@@ -11,10 +9,11 @@ import time
 from typing import Any, Dict, List, Optional
 
 from nexus_tools import screen_probe as _sp
-from nexus_tools.automation_guard import get_cursor_pos, guard_arm, guard_begin_action, guard_check_abort, guard_check_yield, guard_disarm, guard_end_action
+from nexus_tools.automation_guard import guard_arm, guard_check_abort, guard_check_yield, guard_disarm  # noqa: F401
 from nexus_tools.win_driver import UIPIBlockedError, clipboard_copy, clipboard_read, clipboard_write, hold_key, press_key, release_key, resolve_screen_coords, win32_move
 from nexus_tools.win_driver.errors import UserTakeoverError, check_target_uipi_elevated
-from nexus_tools.win_driver.uia_actions import _cursor_click, _verify_foreground_window, check_browser_hotkey_safety, collect_post_action_state, dispatch_window_action, ensure_target_window_focus, handle_click_control, handle_click_element, handle_click_mark, handle_dry_run, handle_elements, handle_paste_action, handle_scroll_action, handle_type_action, handle_type_element
+from nexus_tools.win_driver.creative_actions import handle_annotate, handle_batch_action, handle_draw_path, handle_key_hold, handle_physical_click, handle_set_overlay_style
+from nexus_tools.win_driver.uia_actions import _verify_foreground_window, build_da_response, check_browser_hotkey_safety, dispatch_window_action, ensure_target_window_focus, handle_click_control, handle_click_element, handle_click_mark, handle_dry_run, handle_elements, handle_paste_action, handle_scroll_action, handle_type_action, handle_type_element
 from nexus_tools.win_driver.vision import locate_on_screen, take_screenshot
 
 __all__ = ["desktop_automation", "_verify_foreground_window"]
@@ -42,60 +41,19 @@ _UIA_DIFF_ACTIONS = {"click_element", "click_mark", "click_control", "type_eleme
 _MUTATING_ACTIONS = {
     "click", "double_click", "right_click", "click_element", "click_mark",
     "click_control", "type", "type_element", "paste", "hotkey", "drag",
-    "scroll", "keypress", "key_press", "hold", "release",
+    "scroll", "keypress", "key_press", "hold", "release", "draw_path", "key_hold", "batch",
 }
 
 
 def _get_desktop_control_mode() -> str:
     try:
         from nexus_config.runtime_spec import load_runtime_spec
-
         return load_runtime_spec().agents.desktop_control_mode
     except Exception:
         return "drive"
 
-
 def _err(msg: str, **extra: Any) -> str:
     return json.dumps({"success": False, "result": None, "error": msg, "verified": False, "post_state": {}, **extra})
-
-
-def _handle_click(action: str, x: Optional[int], y: Optional[int], button: str, clicks: int, control_mode: str, allow_ungrounded: Optional[bool], coord_space: str = "pixels") -> Dict[str, Any]:
-    px, py = resolve_screen_coords(x, y, coord_space=coord_space) if (x is not None and y is not None) else (None, None)
-    strict_grounding = (allow_ungrounded is False) or (control_mode != "drive" and allow_ungrounded is not True)
-    grounded = _sp.find_grounded_target(px, py, GROUNDING_MAX_DISTANCE_PX, GROUNDING_MAX_AGE_SECONDS) if (px is not None and py is not None) else None
-    if px is not None and py is not None and strict_grounding and not grounded:
-        return {"success": False, "result": None, "verified": False, "post_state": {}, "error": f"Ungrounded click at ({px}, {py}) rejected. Call screen_probe(action='set_of_mark') to ground, or use click_control/click_mark, or set allow_ungrounded=true.", "hint": "Use click_mark(mark_id) or click_control(target) for grounded actions."}
-    if control_mode != "drive":
-        return {"success": False, "result": None, "verified": False, "post_state": {}, "error": f"Physical {action} requires 'drive' mode."}
-    if px is not None and py is not None:
-        cx, cy = px, py
-        orig_x, orig_y = get_cursor_pos() or (cx, cy)
-        label = f"{action.replace('_', ' ').title()} at ({cx}, {cy})"
-    else:
-        pt = ctypes.wintypes.POINT()
-        ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
-        cx, cy = pt.x, pt.y
-        orig_x, orig_y = cx, cy
-        label = f"{action.replace('_', ' ').title()} at current position ({cx}, {cy})"
-    title_before = str((_sp.get_foreground_window() or {}).get("title") or "")
-    guard_begin_action(orig_x, orig_y)
-    try:
-        _sp.win32_click_at(cx, cy, double=(action == "double_click" or clicks > 1), right=(action == "right_click" or button == "right"), restore_cursor=True)
-        if guard_check_yield(orig_x, orig_y):
-            return {"success": False, "yielded_to_user": True, "error": "Yielded control: user moved the mouse", "verified": False, "post_state": {}}
-    finally:
-        guard_end_action()
-    post_state = collect_post_action_state(title_before=title_before, px=cx, py=cy)
-    clicked_el = post_state.get("clicked_element") or {}
-    clicked_role = str(clicked_el.get("role") or "").strip().lower()
-    clicked_name = str(clicked_el.get("name") or "").strip()
-    is_generic_bg = clicked_role in ("", "window", "pane", "document", "group") and (not clicked_name or not grounded)
-    verified = bool("error" not in (post_state.get("foreground") or {}) and not (allow_ungrounded and is_generic_bg))
-    if not verified and is_generic_bg:
-        post_state["warning"] = f"Raw click landed on generic/background element: {clicked_el or 'none'}"
-        label = f"{label} ({post_state['warning']})"
-    _cursor_click(cx, cy, status="ok" if verified else "miss", label="" if verified else "MISS")
-    return {"success": True, "result": label, "verified": verified, "post_state": post_state, "active_controls": post_state.get("active_controls", [])}
 
 
 def desktop_automation(
@@ -109,6 +67,12 @@ def desktop_automation(
     preset: Optional[str] = None, start_x: Optional[int] = None, start_y: Optional[int] = None,
     end_x: Optional[int] = None, end_y: Optional[int] = None, x1: Optional[int] = None, y1: Optional[int] = None,
     x2: Optional[int] = None, y2: Optional[int] = None, duration_ms: int = 300, coord_space: str = "pixels",
+    steps: Optional[List[Dict[str, Any]]] = None, strokes: Optional[List[List[List[int]]]] = None,
+    shape: Optional[str] = None, radius: int = 32, label: Optional[str] = None, color: Optional[str] = None,
+    clip_to_rect: Optional[List[int]] = None, cursor_speed: Optional[str] = None,
+    text_color: Optional[str] = None, bg_color: Optional[str] = None, border_color: Optional[str] = None,
+    font_size: Optional[int] = None, active_border: Optional[bool] = None, key: Optional[str] = None,
+    step_ms: int = 5,
 ) -> str:
     """Control mouse, keyboard, clipboard, windows, and UIA controls on Windows."""
     start_time = time.perf_counter()
@@ -141,7 +105,11 @@ def desktop_automation(
 
         is_mutating = action in _MUTATING_ACTIONS
         if is_mutating:
-            if action in ("click", "double_click", "right_click", "drag", "type", "paste", "hotkey", "key_press", "keypress"):
+            from nexus_tools.security_guard import check_anticheat_guard
+            ac_err = check_anticheat_guard(app=app, window_title=window_title)
+            if ac_err:
+                return json.dumps(ac_err)
+            if action in ("click", "double_click", "right_click", "drag", "type", "paste", "hotkey", "key_press", "keypress", "draw_path", "key_hold"):
                 uipi_err = check_target_uipi_elevated()
                 if uipi_err:
                     return json.dumps(uipi_err)
@@ -157,15 +125,21 @@ def desktop_automation(
                 obs_differ = None
 
         try:
-            result: Any = None
-            verified = False
-            post_state: Dict[str, Any] = {}
-
+            result, verified, post_state = None, False, {}
             if action in ("type", "paste", "type_element", "hotkey", "key_press", "keypress", "copy") and (app or window_title):
                 focus_err = ensure_target_window_focus(action, app, window_title)
                 if focus_err:
-                    return _err(focus_err, focus_failed=True)
-
+                    return _err(focus_err, focus_failed=True, unverified_claim_guard=True)
+            if action == "batch":
+                return json.dumps(handle_batch_action(steps, app, window_title, control_mode))
+            if action == "annotate":
+                return json.dumps(handle_annotate(shape=shape or "circle", x=x, y=y, x2=end_x or x2, y2=end_y or y2, radius=radius, label=label or text or "", color=color or "#00E5FF", coord_space=coord_space, duration_s=float(duration or 12.0), target=target))
+            if action == "set_overlay_style":
+                return json.dumps(handle_set_overlay_style(cursor_speed=cursor_speed, text_color=text_color, bg_color=bg_color, border_color=border_color, font_size=font_size, active_border=active_border))
+            if action == "draw_path":
+                return json.dumps(handle_draw_path(strokes, coord_space=coord_space, window_title=window_title, app=app, step_ms=step_ms, clip_to_rect=clip_to_rect))
+            if action == "key_hold":
+                return json.dumps(handle_key_hold(key or text or target or "", duration_ms=duration_ms, window_title=window_title, app=app))
             if action == "elements":
                 result, verified, post_state = handle_elements(app)
             elif action in ("click_element", "click_mark", "click_control", "type_element", "click", "double_click", "right_click"):
@@ -178,7 +152,7 @@ def desktop_automation(
                 elif action == "type_element":
                     out = handle_type_element(target, text, app, control_mode, mark_id=mark_id)
                 else:
-                    out = _handle_click(action, x, y, button, clicks, control_mode, allow_ungrounded, coord_space=coord_space)
+                    out = handle_physical_click(action, x, y, button, clicks, control_mode, allow_ungrounded, coord_space=coord_space, max_dist_px=GROUNDING_MAX_DISTANCE_PX, max_age_s=GROUNDING_MAX_AGE_SECONDS)
                 if not out.get("success"):
                     return json.dumps(out)
                 result, verified, post_state = out["result"], bool(out.get("verified")), out.get("post_state", {})
@@ -224,34 +198,30 @@ def desktop_automation(
                     pyautogui.hotkey(*keys)
                 result, verified, post_state = f"Pressed: {'+'.join(keys)}", True, {"keys": keys}
             elif action in ("key_press", "keypress"):
-                key = (text or target or "").strip().lower()
-                if not key:
+                kp = (text or target or "").strip().lower()
+                if not kp:
                     return _err("Key name required for key_press")
-                kp_err = check_browser_hotkey_safety(key)
+                kp_err = check_browser_hotkey_safety(kp)
                 if kp_err:
                     return json.dumps(kp_err)
-                press_key(key)
-                result, verified, post_state = f"Pressed key: {key}", True, {"key": key}
+                press_key(kp)
+                result, verified, post_state = f"Pressed key: {kp}", True, {"key": kp}
             elif action in ("hold", "release"):
                 if not text:
                     return _err(f"Key name required for {action} action")
                 (hold_key if action == "hold" else release_key)(text)
                 result, verified, post_state = f"{'Holding' if action == 'hold' else 'Released'} key: {text}", True, {"key": text, "state": "down" if action == "hold" else "up"}
             elif action == "move":
-                if x is None or y is None:
-                    return _err("x and y required for move action")
-                if control_mode != "drive":
-                    return _err("Mouse move requires 'drive' mode")
+                if x is None or y is None or control_mode != "drive":
+                    return _err("x, y and drive mode required for move action")
                 mx, my = resolve_screen_coords(x, y, coord_space=coord_space)
                 win32_move(mx, my, duration=duration)
                 result, verified, post_state = f"Moved to ({mx}, {my})", True, {"x": mx, "y": my}
             elif action == "drag":
                 if control_mode != "drive":
                     return _err("Drag requires 'drive' mode")
-                sx = start_x if start_x is not None else x1
-                sy = start_y if start_y is not None else y1
-                ex = end_x if end_x is not None else x2
-                ey = end_y if end_y is not None else y2
+                sx, sy = (start_x if start_x is not None else x1), (start_y if start_y is not None else y1)
+                ex, ey = (end_x if end_x is not None else x2), (end_y if end_y is not None else y2)
                 if sx is not None and sy is not None and ex is not None and ey is not None:
                     sx, sy = resolve_screen_coords(sx, sy, coord_space=coord_space)
                     ex, ey = resolve_screen_coords(ex, ey, coord_space=coord_space)
@@ -290,7 +260,6 @@ def desktop_automation(
                 result, verified, post_state = {"x": pos.x, "y": pos.y}, True, {"x": pos.x, "y": pos.y}
             elif action in ("canvas_annotate", "canvas_mode", "canvas_clear"):
                 from nexus_ui.canvas_overlay import get_canvas_overlay
-
                 canvas = get_canvas_overlay()
                 res = canvas.annotate(shapes or []) if action == "canvas_annotate" else (canvas.set_mode((mode or target or "click_through").strip().lower(), preset=preset) if action == "canvas_mode" else canvas.clear())  # type: ignore[arg-type]
                 return json.dumps({"success": bool(res.get("success")), "result": res, "error": res.get("error"), "verified": bool(res.get("success")) if action == "canvas_mode" else True, "post_state": res})
@@ -305,7 +274,7 @@ def desktop_automation(
                     post_state["ui_diff"] = obs_differ.diff("desktop_automation", _sp.list_foreground_controls(max_items=80, include_text=True).get("controls", []))
                 except Exception:
                     pass
-            return json.dumps({"success": True, "result": result, "error": None, "verified": verified, "post_state": post_state, "duration_ms": int((time.perf_counter() - start_time) * 1000), "control_mode": control_mode})
+            return build_da_response(result, verified, post_state, action, control_mode, is_mutating, int((time.perf_counter() - start_time) * 1000), out=locals().get("out") if isinstance(locals().get("out"), dict) else None)
         finally:
             if is_mutating:
                 guard_disarm()

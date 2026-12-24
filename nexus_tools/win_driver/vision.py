@@ -122,9 +122,23 @@ def _sort_controls_row_major(controls: List[Dict[str, Any]]) -> List[Dict[str, A
 
 
 def build_set_of_mark(max_elements: int = 40) -> Dict[str, Any]:
-    """Build a Set-of-Mark (SoM) for the current foreground window."""
+    """Build a Set-of-Mark (SoM) for the current foreground window (CDP first for Chromium)."""
     if sys.platform != "win32":
         return {"error": "Set-of-Mark is Windows-only", "elements": [], "count": 0}
+    try:
+        from nexus_tools.browser_cdp import cdp_set_of_mark
+
+        cdp_som = cdp_set_of_mark(max_elements=max_elements)
+        if cdp_som is not None:
+            with _MARK_CACHE._lock:
+                _MARK_CACHE.mark_map = {e["id"]: e for e in cdp_som["elements"]}
+                _MARK_CACHE.timestamp = cdp_som["timestamp"]
+                _MARK_CACHE.foreground_hwnd = cdp_som["foreground_hwnd"]
+                _MARK_CACHE.uia_controls = cdp_som["elements"]
+                _MARK_CACHE.ocr_boxes = []
+            return cdp_som
+    except Exception:
+        pass
     from nexus_tools.screen_probe import ocr_screen_image
     from nexus_tools.uia_worker import uia_get_foreground_window, uia_list_controls
 
@@ -133,6 +147,7 @@ def build_set_of_mark(max_elements: int = 40) -> Dict[str, Any]:
         "button", "menuitem", "tabitem", "hyperlink", "edit", "combobox",
         "checkbox", "radiobutton", "listitem", "document", "text",
     }
+    t0 = time.perf_counter()
     with _MARK_CACHE._lock:
         uia_controls = uia_list_controls(hwnd=None, max_items=max_elements, include_text=False).get("controls", [])
         interactive_controls = [
@@ -159,7 +174,7 @@ def build_set_of_mark(max_elements: int = 40) -> Dict[str, Any]:
         interactive_controls = _sort_controls_row_major(interactive_controls)
         hwnd = uia_get_foreground_window().get("hwnd", 0)
         ocr_boxes = []
-        if len(interactive_controls) < 5:
+        if len(interactive_controls) < 5 and (time.perf_counter() - t0) < 1.2:
             try:
                 ocr = ocr_screen_image(with_words=True)
                 if "error" not in ocr:

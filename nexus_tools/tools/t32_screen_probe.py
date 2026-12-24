@@ -16,6 +16,9 @@ def screen_probe(
     include_text: bool = False,
     target_provider: str = "ollama",
     max_elements: int = 40,
+    target: str = "",
+    hint_x: int | None = None,
+    hint_y: int | None = None,
 ) -> str:
     """
     See the screen: inspect active window, UI controls with click coordinates, or Windows OCR text.
@@ -73,14 +76,23 @@ def screen_probe(
             res = list_foreground_controls(max_items=max_items, include_text=include_text)
             ok = "error" not in res
             return json.dumps({"success": ok, "result": res if ok else None, "error": res.get("error")})
-        if act == "ocr":
+        if act in ("ocr", "read_text"):
             from nexus_tools.security_guard import tag_untrusted_payload
 
-            res = ocr_screen_image(image_path=image_path, with_words=with_words)
+            res = None
+            if act == "read_text" or (not image_path and not with_words):
+                try:
+                    from nexus_tools.browser_cdp import cdp_read_text
+
+                    res = cdp_read_text(query=query)
+                except Exception:
+                    res = None
+            if res is None:
+                res = ocr_screen_image(image_path=image_path, with_words=with_words)
             ok = "error" not in res
             payload = {"success": ok, "result": res if ok else None, "error": res.get("error")}
             if ok and isinstance(res, dict):
-                payload = tag_untrusted_payload(payload, str(res.get("text") or ""), "screen_probe:ocr")
+                payload = tag_untrusted_payload(payload, str(res.get("text") or ""), f"screen_probe:{act}")
             return json.dumps(payload)
         if act in ("find_text", "query", "search", "find"):
             if (query or "").strip():
@@ -118,6 +130,11 @@ def screen_probe(
                 },
                 "error": None,
             })
+        if act == "zoom_ground":
+            from nexus_brain.precision_grounder import zoom_ground
+
+            res = zoom_ground(target=target or query, hint_x=hint_x, hint_y=hint_y)
+            return json.dumps({"success": bool(res.get("success")), "result": res, "error": res.get("error")})
         return json.dumps({"success": False, "result": None, "error": f"Unknown action '{action}'"})
     except Exception as e:
         return json.dumps({"success": False, "result": None, "error": str(e)})

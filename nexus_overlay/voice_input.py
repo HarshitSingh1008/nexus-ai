@@ -221,6 +221,7 @@ class OverlayVoiceMixin:
         """Poll global key state; on press start capture, on release finalize immediately."""
         primary_vk, mod_vk = self._hold_hotkey_vk(hotkey)
         was_down = False
+        alt_d_was_down = False
         time.sleep(0.5)
         while self._hold_running:
             try:
@@ -230,6 +231,13 @@ class OverlayVoiceMixin:
                 elif (not down) and was_down:
                     self._run_coro_threadsafe(self._handle_hold_to_talk("up"))
                 was_down = down
+
+                alt_d_down = self._is_vk_down(0x12) and self._is_vk_down(0x44)  # Alt+D
+                if alt_d_down and not alt_d_was_down:
+                    live = getattr(self, "_live_session", None)
+                    if live is not None and hasattr(live, "toggle_mic_mode"):
+                        live.toggle_mic_mode()
+                alt_d_was_down = alt_d_down
             except Exception as e:
                 logger.debug("Hold-to-talk loop error: %s", e)
             time.sleep(0.03)

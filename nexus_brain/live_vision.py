@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import logging
 import time
 from typing import Any, Dict, Tuple
@@ -43,28 +42,21 @@ class LiveVisionMixin:
 
     @staticmethod
     def _capture_screen_jpeg_and_thumbnail() -> Tuple[bytes, Any]:
-        """Capture screen as JPEG and 64x36 grayscale NumPy thumbnail for diffing."""
-        import numpy as np
+        """Capture screen as JPEG and 96x54 grayscale NumPy thumbnail via DesktopFrameBuffer."""
+        from nexus_brain.dxgi_capture import DesktopFrameBuffer, get_frame_buffer
+
+        buf = get_frame_buffer()
+        latest = buf.get_latest_frame()
+        if latest is not None and (time.monotonic() - latest[2]) < 0.25:
+            img, thumb, _ = latest
+            return DesktopFrameBuffer.encode_jpeg(img), thumb
         from PIL import ImageGrab
 
         image = ImageGrab.grab().convert("RGB")
-        try:
-            from nexus_tools.screen_probe import apply_privacy_masks
-
-            image = apply_privacy_masks(image)
-        except Exception:
-            pass
-        image_full = image.copy()
-        image_full.thumbnail((1024, 1024))
-        buffer = io.BytesIO()
-        image_full.save(buffer, format="JPEG", quality=72)
-        jpeg_bytes = buffer.getvalue()
-
-        thumb = image.copy()
-        thumb.thumbnail((64, 36))
-        thumb_gray = thumb.convert("L")
-        thumb_array = np.array(thumb_gray, dtype=np.float32)
-        return jpeg_bytes, thumb_array
+        buf.ingest_frame(image)
+        latest2 = buf.get_latest_frame()
+        thumb = latest2[1] if latest2 is not None else None
+        return DesktopFrameBuffer.encode_jpeg(image), thumb
 
     def push_video_frame_threadsafe(self, jpeg_bytes: bytes) -> bool:
         if not jpeg_bytes:
@@ -132,19 +124,18 @@ class LiveVisionMixin:
         return True
 
     async def _vision_watch_loop(self) -> None:
-        """EYE frame diffing + seamless rollover."""
-        import numpy as np
+        """Event-driven EYE feeder backed by 60 FPS DesktopFrameBuffer (0 idle spam)."""
+        from nexus_brain.dxgi_capture import get_frame_buffer
 
-        DIFF_THRESHOLD = 1.8
-        QUIET_HEARTBEAT = 15.0
         ROLLOVER_AT = 110.0
         ROLLOVER_GRACE = 15.0
-
+        buf = get_frame_buffer()
+        buf.start()
         last_sent_time = time.monotonic()
 
         try:
             while self._vision_watch_enabled and self._session is not None and not self._private_mode:
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(0.15)
                 if self._session is None or self._private_mode:
                     break
 
@@ -184,24 +175,13 @@ class LiveVisionMixin:
                             logger.error("EYE rollover reconnect failed: %s", e)
                         break
 
-                try:
-                    jpeg, thumb = await asyncio.to_thread(self._capture_screen_jpeg_and_thumbnail)
-                except Exception as e:
-                    logger.debug("Screen capture failed in watch loop: %s", e)
-                    continue
-
-                send_frame = True
-                if self._last_sent_thumbnail is not None and thumb.shape == self._last_sent_thumbnail.shape:
-                    diff = np.mean(
-                        np.abs(thumb.astype(np.float32) - self._last_sent_thumbnail.astype(np.float32))
-                    )
-                    if diff < DIFF_THRESHOLD:
-                        send_frame = False
-
-                if not send_frame and (time.monotonic() - last_sent_time >= QUIET_HEARTBEAT):
-                    send_frame = True
-
-                if send_frame:
+                should_send, jpeg, thumb = buf.should_push_cloud(
+                    self._last_sent_thumbnail,
+                    last_sent_time,
+                    change_threshold=1.8,
+                    quiet_heartbeat_s=0.0,
+                )
+                if should_send and jpeg is not None:
                     try:
                         await self._session.send_realtime_input(
                             video=types.Blob(data=jpeg, mime_type="image/jpeg")
@@ -215,3 +195,5 @@ class LiveVisionMixin:
             raise
         except Exception as e:
             logger.error("Vision watch loop error: %s", e)
+        finally:
+            buf.stop()

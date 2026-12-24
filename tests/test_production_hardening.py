@@ -279,70 +279,114 @@ def test_dev_whitelist_and_contenteditable_vs_rootwebarea():
     assert ok_ce is True
 
 
-def test_focus_hard_abort_already_focused_and_direct_snap():
+def test_focus_window_verified_short_circuit_hard_abort_and_snap():
     from nexus_tools.tools.t06_desktop_automation import desktop_automation
-    from nexus_tools.tools.t10_window_manager import window_manager
+    from nexus_tools.tools.t10_window_manager import focus_window_verified, snap_window, window_manager
 
-    # Hard-abort input on focus mismatch: zero SendInput calls
+    # Hard-abort input on focus mismatch: zero SendInput / handle_type_action calls
     with (
-        patch("nexus_tools.tools.t06_desktop_automation.ensure_target_window_focus", return_value="Aborted input: could not bring 'notepad.exe' to foreground (foreground is 'VS Code')."),
-        patch("nexus_tools.tools.t06_desktop_automation.handle_type_action") as mock_type,
+        patch("nexus_tools.tools.t10_window_manager.focus_window_verified", return_value={
+            "success": False, "focus_failed": True, "verified": False,
+            "unverified_claim_guard": True, "actual_title": "VS Code", "error": "focus failed",
+        }),
+        patch("nexus_tools.win_driver.uia_actions.handle_type_action") as mock_type,
         patch("nexus_tools.tools.t06_desktop_automation.check_target_uipi_elevated", return_value=None),
     ):
         out = json.loads(desktop_automation(action="type", app="notepad.exe", text="do not leak"))
     assert out["success"] is False
     assert out["focus_failed"] is True
+    assert out["unverified_claim_guard"] is True
     mock_type.assert_not_called()
 
     # already_focused short-circuit + focus_failed when foreground never switches
-    fake_win = MagicMock(_hWnd=777, title="Mock Notepad")
     fake_u32 = MagicMock()
-    fake_u32.GetForegroundWindow.return_value = 777
+    fake_u32.GetForegroundWindow.return_value = 555
     with (
-        patch("nexus_tools.tools.t10_window_manager._find_window", return_value=fake_win),
-        patch("ctypes.windll.user32", fake_u32),
+        patch("nexus_tools.tools.t10_window_manager.find_window", return_value={"win": None, "hwnd": 555, "title": "Notepad"}),
+        patch("nexus_tools.tools.t10_window_manager._get_win32_libs", return_value=(fake_u32, None, None)),
     ):
-        res_fast = json.loads(window_manager("focus", window_title="Mock Notepad"))
-    assert res_fast["success"] is True and res_fast.get("already_focused") is True
+        res = focus_window_verified("notepad.exe")
+    assert res["success"] is True
+    assert res["already_focused"] is True
+    assert res["evidence"]["foreground_verified"] is True
 
+    fake_win = MagicMock(_hWnd=777, title="Mock Notepad")
     fake_u32_other = MagicMock()
     fake_u32_other.GetForegroundWindow.return_value = 999
     fake_u32_other.GetWindowThreadProcessId.side_effect = lambda h, p: 0
     with (
         patch("nexus_tools.tools.t10_window_manager._find_window", return_value=fake_win),
-        patch("nexus_tools.screen_probe.focus_window_handle", return_value=False),
+        patch("nexus_tools.tools.t10_window_manager.focus_window_verified", return_value={
+            "success": False, "focus_failed": True, "verified": False, "actual_title": "Other", "error": "fail",
+        }),
+        patch("nexus_tools.tools.t10_window_manager._verify_window_state", return_value={"verified": False, "post_state": {}}),
         patch("ctypes.windll.user32", fake_u32_other),
     ):
         res_fail = json.loads(window_manager("focus", window_title="Mock Notepad"))
     assert res_fail["success"] is False and res_fail.get("focus_failed") is True
 
+    # Direct-rect snap verification
+    fake_snap_u32 = MagicMock()
+    fake_snap_u32.IsIconic.return_value = 0
+    fake_snap_u32.IsZoomed.return_value = 0
+    fake_snap_u32.MonitorFromWindow.return_value = 1
 
-def test_agent_cursor_10x_faulthandler_stress(monkeypatch):
-    import ctypes
+    def _fill_mon(_hm, ptr):
+        mi = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_long * 10)).contents
+        mi[5], mi[6], mi[7], mi[8] = 0, 0, 1920, 1040
+        return 1
+
+    def _fill_rect(_hw, ptr):
+        r = ctypes.cast(ptr, ctypes.POINTER(ctypes.wintypes.RECT)).contents
+        r.left, r.top, r.right, r.bottom = 960, 0, 1920, 1040
+        return 1
+
+    fake_snap_u32.GetMonitorInfoW.side_effect = _fill_mon
+    fake_snap_u32.GetWindowRect.side_effect = _fill_rect
+    with patch("nexus_tools.tools.t10_window_manager._get_win32_libs", return_value=(fake_snap_u32, None, None)):
+        snap_res = snap_window(777, "snap_right", title="Notepad")
+    assert snap_res["success"] is True
+    assert snap_res["verified"] is True
+    assert snap_res["evidence"]["rect_moved"] is True
+    assert snap_res["post_state"]["left"] == 960
+
+
+def test_agent_cursor_10x_win32_stress_and_no_global_windll_mutation(monkeypatch):
     import faulthandler
     import threading
     from nexus_ui.agent_cursor import AgentCursorOverlay
 
+    if sys.platform != "win32":
+        pytest.skip("Win32-only stress test")
+
     monkeypatch.delenv("NEXUS_AGENT_CURSOR", raising=False)
     faulthandler.enable()
     before_threads = {t.ident for t in threading.enumerate()}
-    orig_argtypes = getattr(ctypes.windll.user32.GetWindowRect, "argtypes", None)
+    orig_create = getattr(ctypes.windll.user32.CreateWindowExW, "argtypes", None)
+    orig_rect = getattr(ctypes.windll.user32.GetWindowRect, "argtypes", None)
 
     for cycle in range(10):
-        cur = AgentCursorOverlay()
-        for step in range(2):
-            cur.show_move(100 + cycle * 5 + step, 120 + step * 10)
-            cur.show_click(110 + cycle * 5, 130, status="ok")
-        cur.shutdown()
+        cursor = AgentCursorOverlay()
+        for i in range(20):
+            if i % 2 == 0:
+                cursor.show_move(100 + cycle * 5 + i * 3, 120 + i * 2)
+            else:
+                cursor.show_click(100 + cycle * 5 + i * 3, 120 + i * 2, status="ok", label=f"C{cycle}")
+        cursor.shutdown()
+        assert cursor._hwnd == 0
 
-    after_threads = [t for t in threading.enumerate() if t.name == "nexus-agent-cursor" and t.ident not in before_threads and t.is_alive()]
-    assert after_threads == []
-    assert getattr(ctypes.windll.user32.GetWindowRect, "argtypes", None) == orig_argtypes
+    assert getattr(ctypes.windll.user32.CreateWindowExW, "argtypes", None) == orig_create
+    assert getattr(ctypes.windll.user32.GetWindowRect, "argtypes", None) == orig_rect
+    leaked = [
+        t for t in threading.enumerate()
+        if t.ident not in before_threads and t.name == "nexus-agent-cursor" and t.is_alive()
+    ]
+    assert leaked == []
 
 
 def test_dpi_normalized_1000_som_row_sort_checkbox_and_scroll():
     from nexus_tools.win_driver.errors import resolve_screen_coords
-    from nexus_tools.win_driver.uia_actions import handle_scroll_action
+    from nexus_tools.win_driver.uia_actions import handle_click_mark, handle_scroll_action
     from nexus_tools.win_driver.vision import build_set_of_mark
 
     assert resolve_screen_coords(500, 500, "normalized_1000", bounds=(0, 0, 1920, 1080)) == (960, 540)
@@ -358,15 +402,29 @@ def test_dpi_normalized_1000_som_row_sort_checkbox_and_scroll():
     with (
         patch("nexus_tools.uia_worker.uia_list_controls", return_value={"controls": unsorted_ctrls}),
         patch("nexus_tools.uia_worker.uia_get_foreground_window", return_value={"hwnd": 1}),
+        patch("nexus_tools.screen_probe.ocr_screen_image", return_value={"words": []}),
     ):
         som = build_set_of_mark(20)
-    names = [e["name"] for e in som["elements"]]
-    assert names == ["Short 1", "Short 2", "Short 3", "Short 4", "Footer"]
+    assert [e["name"] for e in som["elements"]] == ["Short 1", "Short 2", "Short 3", "Short 4", "Footer"]
+
+    # CheckBox TogglePattern unchanged -> physical click fallback
+    with (
+        patch("nexus_tools.screen_probe.find_mark_by_id", return_value={"id": 1, "name": "Agree", "control_type": "CheckBox", "cx": 300, "cy": 400}),
+        patch("nexus_tools.screen_probe.uia_element_from_point", return_value=None),
+        patch("nexus_tools.screen_probe.get_foreground_window", return_value={"hwnd": 10, "title": "Form"}),
+        patch("nexus_tools.screen_probe.uia_invoke_element", return_value={"success": False, "error": "TogglePattern did not change CheckBox state"}),
+        patch("nexus_tools.win_driver.uia_actions._drive_click_guarded", return_value=None) as mock_click,
+        patch("nexus_tools.win_driver.uia_actions.collect_post_action_state", return_value={"foreground": {"hwnd": 10, "title": "Form"}}),
+    ):
+        res = handle_click_mark(1, "drive", 1, "left")
+    assert res["success"] is True
+    mock_click.assert_called_once_with(300, 400, clicks=1, button="left")
 
     # Viewport-centered scroll targeting (left + w//2, top + int(h*0.55))
     with (
         patch("nexus_tools.screen_probe.get_foreground_window", return_value={"title": "YouTube", "rect": {"left": 100, "top": 50, "right": 1100, "bottom": 1050}}),
         patch("nexus_tools.win_driver.win32_scroll", return_value=-12) as mock_scroll,
+        patch("time.sleep"),
     ):
         scr = handle_scroll_action(-1, None, None)
     assert scr["success"] is True
@@ -374,7 +432,7 @@ def test_dpi_normalized_1000_som_row_sort_checkbox_and_scroll():
 
 
 @pytest.mark.asyncio
-async def test_eye_rollover_timer_resets_on_reconnect():
+async def test_eye_rollover_timer_resets_on_reconnect_and_setup_complete():
     import time
     from unittest.mock import AsyncMock
     from nexus_brain.live_config import LiveRuntimeConfig
@@ -401,6 +459,12 @@ async def test_eye_rollover_timer_resets_on_reconnect():
         ok = await sess.start()
     assert ok is True
     assert sess._video_session_started_at is not None
+    assert (time.monotonic() - sess._video_session_started_at) < 2.0
+
+    sess._video_session_started_at = time.monotonic() - 200.0
+    msg = SimpleNamespace(setup_complete=True, tool_call=None, tool_call_cancellation=None, session_resumption_update=None, server_content=None)
+    with patch.object(sess, "_set_state"):
+        await sess._handle_message(msg)
     assert (time.monotonic() - sess._video_session_started_at) < 2.0
     await sess.stop()
 
@@ -447,3 +511,42 @@ async def test_watch_and_advance_media_state_machine_and_risk():
     )
     assert done_mid == 0
     assert adv_mid == []
+
+
+@pytest.mark.asyncio
+async def test_duplicate_failure_loop_breaker_blocks_and_resets():
+    from nexus_tools.loop_guard import get_loop_guard
+    from nexus_tools.registry import get_tool_registry
+
+    guard = get_loop_guard()
+    guard.reset_turn()
+    reg = get_tool_registry()
+    calls = []
+
+    def flaky_tool(**kwargs):
+        calls.append(kwargs)
+        return json.dumps({"success": False, "verified": False, "error": "miss"})
+
+    old_tool = reg._tools.get("desktop_automation")
+    try:
+        reg._tools["desktop_automation"] = flaky_tool
+        r1 = json.loads(await reg.execute("desktop_automation", {"action": "click", "x": 200, "y": 300, "allow_ungrounded": True}))
+        assert r1["success"] is False
+        assert r1.get("loop_blocked") is not True
+        assert len(calls) == 1
+
+        # 2nd identical failed click (even within 24px bucket) must be blocked before calling driver
+        r2 = json.loads(await reg.execute("desktop_automation", {"action": "click", "x": 205, "y": 305, "allow_ungrounded": True}))
+        assert r2["success"] is False
+        assert r2["loop_blocked"] is True
+        assert len(calls) == 1
+
+        # Resets cleanly on a new turn
+        guard.reset_turn()
+        r3 = json.loads(await reg.execute("desktop_automation", {"action": "click", "x": 200, "y": 300, "allow_ungrounded": True}))
+        assert r3.get("loop_blocked") is not True
+        assert len(calls) == 2
+    finally:
+        guard.reset_turn()
+        if old_tool is not None:
+            reg._tools["desktop_automation"] = old_tool

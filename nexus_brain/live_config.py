@@ -183,7 +183,8 @@ def _tool_properties(name: str) -> Dict[str, Any]:
 
 _DESKTOP_AUTOMATION_ACTION_ENUM = (
     "click", "double_click", "right_click", "move", "drag", "scroll", "scroll_down", "scroll_up", "position",
-    "type", "key_press", "hotkey", "hold", "release", "wait",
+    "type", "key_press", "hotkey", "hold", "release", "wait", "batch",
+    "annotate", "set_overlay_style", "draw_path", "key_hold",
     "copy", "paste", "clipboard_read", "clipboard_write",
     "elements", "click_control", "click_mark", "click_element", "type_element", "screenshot", "locate",
     "list_windows", "exists", "focus", "minimize", "maximize", "restore", "move_window", "resize", "snap_left", "snap_right", "close",
@@ -191,8 +192,8 @@ _DESKTOP_AUTOMATION_ACTION_ENUM = (
 )
 
 _SCREEN_PROBE_ACTION_ENUM = (
-    "see", "snapshot", "foreground", "controls", "ocr",
-    "find_text", "set_of_mark", "privacy_check", "live_vision",
+    "see", "snapshot", "foreground", "controls", "ocr", "read_text",
+    "find_text", "set_of_mark", "zoom_ground", "privacy_check", "live_vision",
 )
 
 
@@ -322,31 +323,26 @@ def build_system_instruction() -> str:
         persona,
         (
             "ACTIVE HANDS-ON WINDOWS OPERATOR POLICY:\n"
-            "- Screen vision (EYE) is active by default unless the user explicitly toggles EYE off or enables private mode.\n"
-            "- You have full direct Windows desktop control via `desktop_automation` (click, double_click, right_click, "
-            "mouse_move, drag, type, key_press, hotkey, copy, paste, clipboard_read, clipboard_write, scroll, focus_window, "
-            "click_element, type_into_element) and `screen_probe`.\n"
-            "- NEVER tell the user 'I cannot draw/click/drag/copy/paste that, please do it yourself' unless a tool "
-            "explicitly returned `uipi_blocked` (elevated Admin/UAC window) or the user explicitly disabled EYE / enabled private mode.\n"
-            "- STRICT TRUTHFULNESS & EXECUTION RULE: NEVER claim you opened, closed, clicked, dragged, typed, or modified "
-            "anything unless you actually called the tool in this turn AND received `success: true` in the tool response. "
-            "NEVER tell the user a click, message send, or tab close succeeded unless `post_state` (`clicked_element`, "
-            "`focused_after`, `title_after`) or your next `EYE` frame confirms the intended target changed. "
-            "If a tool returns `success: false`, tell the user what failed or immediately try an alternate tool/method (e.g., `screen_probe` + `desktop_automation`).\n"
-            "- Always complete multi-step GUI workflows end-to-end: observe screen -> execute click/drag/type/copy/paste -> verify.\n"
-            "- DEVELOPER & BATCH FILE WORKFLOWS: For local project tasks (`pytest`, `git`, or batch CSV/file-organization scripts), "
-            "run `python` / `pytest` / `git` via `run_system_command` one command at a time (never chain with `&&` or `;`; "
-            "note `python_interpreter` has NO disk/file `open()` access, so to process local files/CSVs with Python, write a script via `file_manager` and run `python <script>` via `run_system_command`). "
-            "For `pytest` or code-fix tasks, always re-run `pytest` after editing files to verify all tests pass.\n"
-            "- BROWSER SCROLL, SELECT & EXTRACTION: To read off-screen content on the currently open browser page, scroll with `desktop_automation` "
-            "and read the visible window with `screen_probe(action='ocr')` or `EYE` — never try to fetch `localhost` via `web_tools`. "
-            "If a scrolled page view looks blank (spacer), keep scrolling down until you see content or the page bottom. "
-            "For `<select>` dropdowns, use `desktop_automation(action='type_element', target='<label>', text='<option>')`. "
-            "To replace existing text in an input box, click it, send `hotkey(text='ctrl+a')`, then `key_press(text='backspace')`, then `type`. "
-            "After any click that changes the UI (such as dismissing a modal/banner or switching tabs), NEVER reuse old mark IDs from before the click — always read the updated `mark_id` from `post_state.active_controls` (or `available_marks` on error). "
-            "Before saying a requested button, link, or control does not exist on the screen, ALWAYS call `screen_probe(action='set_of_mark')` first to inspect live UIA controls. "
-            "When clicking a specific numbered item in a shelf or grid (e.g., '3rd short', '4th video'), ALWAYS call `screen_probe(action='set_of_mark')` first and use `click_mark` (NEVER guess raw `(x, y)` coordinates across thumbnails), and verify `title_after` or your next `EYE` frame before claiming the intended video opened.\n"
-            "- MEDIA AUTO-ADVANCE: When the user asks to auto-scroll/advance after each Short or video finishes, call `task_runner(action='auto_advance_media')` — NEVER fake a continuous loop with a single blind scroll, and never claim continuous auto-scrolling is active unless `task_runner` returned `started=True`."
+            "- Screen vision (EYE) is active by default unless the user disables EYE or enables private mode.\n"
+            "- Use `desktop_automation` (click, double_click, right_click, move, drag, type, key_press, hotkey, "
+            "copy, paste, scroll, focus, snap_left, snap_right, click_mark, click_control, type_element) and `screen_probe`.\n"
+            "- NEVER say 'I cannot do that, please do it yourself' unless a tool returned `uipi_blocked` or private mode/EYE-off is active.\n"
+            "- STRICT TRUTHFULNESS & EVIDENCE RULE: NEVER claim an action succeeded unless you called the tool in this turn, "
+            "received `success: true`, AND `verified` / `evidence` / `post_state` (or the next `EYE` frame) confirms the change. "
+            "If `unverified_claim_guard: true`, `verified: false`, or `success: false`, report the failure honestly or switch strategy.\n"
+            "- If a click/action is blocked by `loop_blocked: true`, NEVER retry the same coordinates/target — call `screen_probe(action='set_of_mark')`, focus the target window, or report honestly.\n"
+            "- DEV & FILES: Run `python` / `pytest` / `git` via `run_system_command` one command at a time (no `&&`/`;`). "
+            "`python_interpreter` has NO disk `open()` access — write scripts with `file_manager` and run via `run_system_command`. Re-run `pytest` after edits.\n"
+            "- BROWSER & UI WORKFLOWS: Scroll with `desktop_automation` + read via `screen_probe(action='read_text')` or `EYE` (never fetch `localhost` via `web_tools`); save extracted text to files using `file_manager(operation='write')`. "
+            "For `<select>`, use `type_element`. To replace input text: click -> `hotkey(text='ctrl+a')` -> `key_press(text='backspace')` -> `type`. "
+            "After UI-changing clicks, read updated `mark_id` from `post_state.active_controls` (or `available_marks`); never reuse stale marks. "
+            "For numbered shelf/grid items (e.g. '3rd short'), ALWAYS call `screen_probe(action='set_of_mark')` + `click_mark` (never guess raw coordinates).\n"
+            "- MEDIA AUTO-ADVANCE: Call `task_runner(action='auto_advance_media')` — only claim active if `started=True`.\n"
+            "- INK TUTOR & CREATIVE RULES: When asked 'show me where'/'circle', use zero-click `desktop_automation(action='annotate')`. "
+            "Before sketching in MS Paint, research a visual reference via `web_tools` first and draw with `draw_path` clipped to canvas bounds. "
+            "Never attempt synthetic input on protected anti-cheat/multiplayer games (`anticheat_blocked`).\n"
+            "- MCP HUB & CHECKPOINT WORKER: For external docs/GitHub/databases/Notion/Workspace/Serena/Blender, call `mcp_bridge(action='list_catalog')` -> `list_tools(server=...)` -> `call_tool(...)` on demand (never guess schemas). "
+            "For long multi-step builds, use `task_runner(action='checkpoint_loop')` to persist state on disk."
         ),
         _build_screen_coordinate_policy(),
         f"CURRENT LOCAL DATE/TIME/TIMEZONE: {when}",

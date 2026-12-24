@@ -69,6 +69,8 @@ async def test_real_thread_atomic_typing_no_interleaving():
         patch.object(da, "guard_arm", lambda: None),
         patch.object(da, "guard_disarm", lambda: None),
         patch.object(da, "guard_check_abort", lambda: False),
+        patch("nexus_tools.win_driver.uia_actions.check_editable_focus", return_value=(True, None, None)),
+        patch("nexus_tools.screen_probe.get_foreground_window", return_value={"title": "Test", "process": "test.exe", "hwnd": 1}),
         patch("nexus_tools.security_guard.log_action", lambda *a, **kw: None),
     ):
         # Run 200 calls in batches of 4 concurrently to force real thread contention without starving the default executor

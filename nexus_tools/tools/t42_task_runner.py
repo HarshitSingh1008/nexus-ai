@@ -145,6 +145,20 @@ def task_runner(
             tid = kernel.spawn_layer(title or f"watch_screen:{kind}", resource_type, screen_watcher, metadata=params)
             return json.dumps({"success": True, "task_id": tid, "status": "WATCHING", "read_only": True})
 
+        if action == "checkpoint_loop":
+            from nexus_brain.checkpoint_worker import run_checkpoint_loop
+
+            work_dir = str(params.get("work_dir") or query or ".")
+            res = run_checkpoint_loop(
+                work_dir,
+                goal=str(params.get("goal") or title or ""),
+                steps=steps or params.get("steps"),
+                reference_image=params.get("reference_image"),
+                viewport_image=params.get("viewport_image"),
+                max_iterations=int(params.get("max_iterations") or 20),
+            )
+            return json.dumps(res, ensure_ascii=False)
+
         if action == "auto_advance_media":
             from nexus_brain import watchers
 

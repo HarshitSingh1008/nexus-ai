@@ -92,19 +92,73 @@ def _parse_control_target(target: Any) -> Dict[str, str]:
     return {"automation_id": aid, "name": name, "role": role}
 
 
+def _build_evidence(
+    post_state: Optional[Dict[str, Any]] = None,
+    *,
+    foreground_verified: Optional[bool] = None,
+    toggle_changed: Optional[bool] = None,
+    text_entered: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Build a compact standardized evidence dict for mutating UI actions."""
+    ps = post_state or {}
+    fg = ps.get("foreground") or {}
+    ev: Dict[str, Any] = {
+        "foreground_verified": (
+            bool(foreground_verified)
+            if foreground_verified is not None
+            else ("error" not in fg if fg else None)
+        ),
+        "clicked_element": ps.get("clicked_element"),
+        "focused_after": ps.get("focused_after"),
+        "title_changed": ps.get("window_changed"),
+    }
+    if toggle_changed is not None:
+        ev["toggle_changed"] = bool(toggle_changed)
+    if text_entered is not None:
+        ev["text_entered"] = bool(text_entered)
+    return {k: v for k, v in ev.items() if v is not None}
+
+
+def build_da_response(
+    result: Any,
+    verified: bool,
+    post_state: Dict[str, Any],
+    action: str,
+    control_mode: str,
+    is_mutating: bool,
+    duration_ms: int,
+    out: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Build standardized JSON response for desktop_automation with evidence and claim guard."""
+    evidence = out.get("evidence") if isinstance(out, dict) else None
+    if is_mutating and evidence is None:
+        evidence = _build_evidence(
+            post_state,
+            text_entered=(True if action in ("type", "type_element", "paste") else None),
+        )
+    resp: Dict[str, Any] = {
+        "success": True,
+        "result": result,
+        "error": None,
+        "verified": verified,
+        "post_state": post_state,
+        "duration_ms": duration_ms,
+        "control_mode": control_mode,
+    }
+    if evidence is not None:
+        resp["evidence"] = evidence
+    if is_mutating and not verified:
+        resp["unverified_claim_guard"] = True
+    return json.dumps(resp)
+
+
 def _find_control_smart(parsed: Dict[str, str], app: str = "", max_items: int = 80) -> Optional[Dict[str, Any]]:
     """Find a UIA control using parsed AutomationId, Name, and/or Role."""
-    from nexus_tools.screen_probe import (
-        find_window_by_app,
-        focus_window_handle,
-        list_foreground_controls,
-        uia_find_control,
-    )
+    from nexus_tools.screen_probe import list_foreground_controls, uia_find_control
+    from nexus_tools.tools.t10_window_manager import focus_window_verified
 
     if app:
-        hwnd = find_window_by_app(app)
-        if hwnd:
-            focus_window_handle(hwnd)
+        focus_window_verified(app)
     controls = list_foreground_controls(max_items=max_items, include_text=True).get("controls", [])
     aid = parsed.get("automation_id", "").lower()
     want_name = parsed.get("name", "").lower()
@@ -213,21 +267,22 @@ def collect_post_action_state(
     py: Optional[int] = None,
     wait_s: float = 0.10,
 ) -> Dict[str, Any]:
-    """Wait briefly after action and return truthful post_state + updated active_controls."""
+    """Wait briefly after action and return truthful post_state + updated active_controls (<=350ms)."""
     from nexus_tools.screen_probe import (
         get_foreground_window,
         uia_element_from_point,
         uia_get_focused_element,
     )
 
+    t0 = time.perf_counter()
     if wait_s > 0:
         time.sleep(wait_s)
     fg = get_foreground_window()
     title_after = str(fg.get("title") or "")
     hwnd = int(fg.get("hwnd") or 0)
     clicked_element = uia_element_from_point(px, py) if (px is not None and py is not None) else None
-    focused_after = uia_get_focused_element()
-    active_controls = _compact_active_controls(max_items=25, hwnd=hwnd)
+    focused_after = uia_get_focused_element() if (time.perf_counter() - t0) < 0.28 else None
+    active_controls = _compact_active_controls(max_items=25, hwnd=hwnd) if (time.perf_counter() - t0) < 0.35 else []
     return {
         "clicked_element": clicked_element,
         "focused_after": focused_after,
@@ -298,6 +353,16 @@ def handle_type_action(
     """Type or paste text with pre-type editable-focus hard refusal and post-action snapshot."""
     from nexus_tools import screen_probe as _sp
     from nexus_tools.win_driver import UIPIBlockedError, clipboard_paste
+
+    try:
+        from nexus_tools.browser_cdp import cdp_available_for_foreground, cdp_type
+
+        if not app and not window_title and cdp_available_for_foreground():
+            cdp_res = cdp_type(str(text), clear_first=False)
+            if cdp_res is not None:
+                return cdp_res
+    except Exception:
+        pass
 
     is_editable, focused_el, focus_warn = check_editable_focus() if not app else (True, None, None)
     if not is_editable:
@@ -468,6 +533,91 @@ def handle_click_element(
     }
 
 
+def _execute_control_click(
+    ctrl_spec: Dict[str, Any],
+    *,
+    ctrl_name: str,
+    ctrl_role: str,
+    cx: int,
+    cy: int,
+    control_mode: str,
+    clicks: int,
+    button: str,
+    app: Optional[str],
+    text: Optional[str],
+    hwnd_before: int,
+    title_before: str,
+    result_label: str,
+) -> Dict[str, Any]:
+    """Single authoritative execution path for click_mark and click_control."""
+    from nexus_tools.screen_probe import uia_invoke_control, uia_invoke_element, uia_set_value
+
+    invoked_directly = False
+    toggle_changed: Optional[bool] = None
+    if clicks == 1 and button == "left" and ctrl_role.lower() in _INVOKE_ROLES:
+        inv = uia_invoke_element(ctrl_spec, hwnd=hwnd_before or None)
+        invoked_directly = bool(inv.get("success"))
+        if ctrl_role.lower() == "checkbox":
+            toggle_changed = invoked_directly
+
+    if not invoked_directly:
+        if control_mode == "drive":
+            yielded = _drive_click_guarded(cx, cy, clicks=clicks, button=button)
+            if yielded:
+                return yielded
+            if ctrl_role.lower() == "checkbox":
+                toggle_changed = True
+            if text:
+                if ctrl_role.lower() == "combobox":
+                    import pyautogui
+                    from nexus_tools.win_driver.keyboard import press_key
+                    time.sleep(0.15)
+                    pyautogui.write(str(text), interval=0.03)
+                    time.sleep(0.05)
+                    press_key("enter")
+                else:
+                    time.sleep(0.15)
+                    typed_out = handle_type_action(str(text), 0.02, app, None)
+                    if not typed_out.get("success"):
+                        return typed_out
+        else:
+            uia_result = uia_invoke_control(ctrl_name, app=app or "")
+            if not uia_result.get("success"):
+                return {
+                    "success": False,
+                    "verified": False,
+                    "unverified_claim_guard": True,
+                    "post_state": {},
+                    "error": "Background cursor-free UIA invoke failed; this action requires mode='drive'",
+                }
+            if text:
+                set_result = uia_set_value(ctrl_name, str(text), app=app or "")
+                if not set_result.get("success"):
+                    return {
+                        "success": False,
+                        "verified": False,
+                        "unverified_claim_guard": True,
+                        "post_state": {},
+                        "error": "Could not type text after focusing/invoking control",
+                    }
+    _cursor_click(cx, cy, status="ok")
+    post_state = collect_post_action_state(title_before=title_before, px=cx, py=cy)
+    if ctrl_role.lower() == "combobox" and not text:
+        post_state["hint"] = "ComboBox clicked; to select an option use desktop_automation(action='type_element', target='<label>', text='<option>')."
+    fg_ok = "error" not in (post_state.get("foreground") or {})
+    out: Dict[str, Any] = {
+        "success": True,
+        "result": result_label,
+        "verified": bool(fg_ok),
+        "post_state": post_state,
+        "active_controls": post_state.get("active_controls", []),
+        "evidence": _build_evidence(post_state, foreground_verified=fg_ok, toggle_changed=toggle_changed, text_entered=bool(text) if text else None),
+    }
+    if not fg_ok:
+        out["unverified_claim_guard"] = True
+    return out
+
+
 def handle_click_mark(
     mark_id: Optional[int],
     control_mode: str,
@@ -476,24 +626,27 @@ def handle_click_mark(
     app: Optional[str] = None,
     text: Optional[str] = None,
 ) -> Dict[str, Any]:
-    from nexus_tools.screen_probe import (
-        find_mark_by_id,
-        get_foreground_window,
-        uia_element_from_point,
-        uia_invoke_control,
-        uia_invoke_element,
-        uia_set_value,
-    )
+    from nexus_tools.screen_probe import find_mark_by_id, get_foreground_window, uia_element_from_point
 
     if mark_id is None:
-        return {"success": False, "result": None, "error": "mark_id required for click_mark"}
+        return {"success": False, "result": None, "verified": False, "unverified_claim_guard": True, "error": "mark_id required for click_mark"}
     ctrl = find_mark_by_id(mark_id)
+    if ctrl and ctrl.get("source") == "cdp":
+        try:
+            from nexus_tools.browser_cdp import cdp_click
+
+            cdp_res = cdp_click(mark_id=mark_id, clicks=clicks, button=button, text=text)
+            if cdp_res is not None:
+                return cdp_res
+        except Exception:
+            pass
     if not ctrl or "cx" not in ctrl or "cy" not in ctrl:
         available = _compact_active_controls(max_items=15, update_cache=False)
         return {
             "success": False,
             "result": None,
             "verified": False,
+            "unverified_claim_guard": True,
             "error": f"Mark #{mark_id} not found or invalid. Use one of the valid mark_id values in available_marks.",
             "available_marks": [
                 {"mark_id": c["mark_id"], "role": c.get("role", ""), "name": c.get("name", "")}
@@ -515,6 +668,7 @@ def handle_click_mark(
             "success": False,
             "stale_target": True,
             "verified": False,
+            "unverified_claim_guard": True,
             "error": (
                 f"UI shifted: mark {mark_id} expected '{expected_name}' "
                 f"but '{actual_name}' is now at that spot. Re-check updated controls and retry."
@@ -524,74 +678,21 @@ def handle_click_mark(
         }
 
     fg_before = get_foreground_window()
-    title_before = str(fg_before.get("title") or "")
-    invoked_directly = False
-    is_tab_close = expected_name.lower().startswith("close ") and expected_role.lower() == "button"
-    if clicks == 1 and button == "left" and expected_role.lower() in _INVOKE_ROLES and not is_tab_close:
-        inv = uia_invoke_element(
-            {
-                "name": expected_name,
-                "type": expected_role,
-                "automationId": ctrl.get("automation_id", ""),
-                "cx": cx,
-                "cy": cy,
-            },
-            hwnd=int(fg_before.get("hwnd") or 0) or None,
-        )
-        invoked_directly = bool(inv.get("success"))
-        if invoked_directly and expected_role.lower() == "tabitem" and expected_name:
-            time.sleep(0.08)
-            if expected_name.lower() not in str((get_foreground_window() or {}).get("title") or "").lower():
-                invoked_directly = False
-
-    if not invoked_directly:
-        if control_mode == "drive":
-            yielded = _drive_click_guarded(cx, cy, clicks=clicks, button=button)
-            if yielded:
-                return yielded
-            if text:
-                if expected_role.lower() == "combobox":
-                    import pyautogui
-                    from nexus_tools.win_driver.keyboard import press_key
-                    time.sleep(0.15)
-                    pyautogui.write(str(text), interval=0.03)
-                    time.sleep(0.05)
-                    press_key("enter")
-                else:
-                    time.sleep(0.15)
-                    typed_out = handle_type_action(str(text), 0.02, app, None)
-                    if not typed_out.get("success"):
-                        return typed_out
-        else:
-            uia_result = uia_invoke_control(expected_name, app=app or "")
-            if not uia_result.get("success"):
-                return {
-                    "success": False,
-                    "verified": False,
-                    "post_state": {},
-                    "error": "Background cursor-free UIA invoke failed; this action requires mode='drive'",
-                }
-            if text:
-                set_result = uia_set_value(expected_name, str(text), app=app or "")
-                if not set_result.get("success"):
-                    return {
-                        "success": False,
-                        "verified": False,
-                        "post_state": {},
-                        "error": "Could not type text after focusing/invoking click mark",
-                    }
-    _cursor_click(cx, cy, status="ok")
-    post_state = collect_post_action_state(title_before=title_before, px=cx, py=cy)
-    if expected_role.lower() == "combobox" and not text:
-        post_state["hint"] = "ComboBox clicked; to select an option use desktop_automation(action='type_element', target='<label>', text='<option>')."
-    fg_ok = "error" not in (post_state.get("foreground") or {})
-    return {
-        "success": True,
-        "result": f"Clicked mark #{mark_id} '{expected_name}' at ({cx}, {cy})",
-        "verified": bool(fg_ok),
-        "post_state": post_state,
-        "active_controls": post_state.get("active_controls", []),
-    }
+    return _execute_control_click(
+        {"name": expected_name, "type": expected_role, "automationId": ctrl.get("automation_id", ""), "cx": cx, "cy": cy},
+        ctrl_name=expected_name,
+        ctrl_role=expected_role,
+        cx=cx,
+        cy=cy,
+        control_mode=control_mode,
+        clicks=clicks,
+        button=button,
+        app=app,
+        text=text,
+        hwnd_before=int(fg_before.get("hwnd") or 0),
+        title_before=str(fg_before.get("title") or ""),
+        result_label=f"Clicked mark #{mark_id} '{expected_name}' at ({cx}, {cy})",
+    )
 
 
 def handle_click_control(
@@ -603,7 +704,7 @@ def handle_click_control(
     mark_id: Optional[int] = None,
     text: Optional[str] = None,
 ) -> Dict[str, Any]:
-    from nexus_tools.screen_probe import get_foreground_window, uia_invoke_control, uia_invoke_element
+    from nexus_tools.screen_probe import get_foreground_window
 
     if not target and mark_id is not None:
         if text is not None:
@@ -615,6 +716,7 @@ def handle_click_control(
             "success": False,
             "result": None,
             "verified": False,
+            "unverified_claim_guard": True,
             "error": "target or mark_id required for click_control. Pass target='Name' or mark_id from available_marks.",
             "available_marks": [
                 {"mark_id": c["mark_id"], "role": c.get("role", ""), "name": c.get("name", "")}
@@ -623,68 +725,52 @@ def handle_click_control(
         }
 
     parsed = _parse_control_target(target)
+    try:
+        from nexus_tools.browser_cdp import cdp_available_for_foreground, cdp_click, cdp_close_tab, cdp_switch_tab
+
+        if not app and cdp_available_for_foreground():
+            t_str = str(parsed.get("name") or target).strip()
+            if t_str.lower().startswith("close "):
+                tab_res = cdp_close_tab(t_str[6:].strip())
+                if tab_res is not None and tab_res.get("success"):
+                    return tab_res
+            cdp_res = cdp_click(target=t_str, clicks=clicks, button=button, text=text)
+            if cdp_res is not None:
+                return cdp_res
+            if not t_str.lower().startswith("close "):
+                tab_res = cdp_switch_tab(t_str)
+                if tab_res is not None and tab_res.get("success"):
+                    return tab_res
+    except Exception:
+        pass
     ctrl = _find_control_smart(parsed, app=app or "", max_items=80)
     if not ctrl or "cx" not in ctrl or "cy" not in ctrl:
         return {
             "success": False,
             "result": None,
+            "verified": False,
+            "unverified_claim_guard": True,
             "error": f"Control '{target}' not found in {app or 'active window'}. Call screen_probe(action='set_of_mark') first.",
         }
     cx, cy = int(ctrl["cx"]), int(ctrl["cy"])
     ctrl_name = str(ctrl.get("name") or parsed.get("name") or target)
     ctrl_role = str(ctrl.get("type") or parsed.get("role") or "")
     fg_before = get_foreground_window()
-    title_before = str(fg_before.get("title") or "")
-
-    invoked_directly = False
-    is_tab_close = ctrl_name.lower().startswith("close ") and ctrl_role.lower() == "button"
-    if clicks == 1 and button == "left" and ctrl_role.lower() in _INVOKE_ROLES and not is_tab_close:
-        inv = uia_invoke_element(ctrl, hwnd=int(fg_before.get("hwnd") or 0) or None)
-        invoked_directly = bool(inv.get("success"))
-        if invoked_directly and ctrl_role.lower() == "tabitem" and ctrl_name:
-            time.sleep(0.08)
-            if ctrl_name.lower() not in str((get_foreground_window() or {}).get("title") or "").lower():
-                invoked_directly = False
-
-    if not invoked_directly:
-        if control_mode == "drive":
-            yielded = _drive_click_guarded(cx, cy, clicks=clicks, button=button)
-            if yielded:
-                return yielded
-            if text:
-                if ctrl_role.lower() == "combobox":
-                    import pyautogui
-                    from nexus_tools.win_driver.keyboard import press_key
-                    time.sleep(0.15)
-                    pyautogui.write(str(text), interval=0.03)
-                    time.sleep(0.05)
-                    press_key("enter")
-                else:
-                    time.sleep(0.15)
-                    typed_out = handle_type_action(str(text), 0.02, app, None)
-                    if not typed_out.get("success"):
-                        return typed_out
-        else:
-            uia_result = uia_invoke_control(ctrl_name, app=app or "")
-            if not uia_result.get("success"):
-                return {
-                    "success": False,
-                    "verified": False,
-                    "post_state": {},
-                    "error": "Background cursor-free UIA invoke failed; this action requires mode='drive'",
-                }
-    _cursor_click(cx, cy, status="ok")
-    post_state = collect_post_action_state(title_before=title_before, px=cx, py=cy)
-    if ctrl_role.lower() == "combobox":
-        post_state["hint"] = "ComboBox clicked; to select an option use desktop_automation(action='type_element', target='<label>', text='<option>')."
-    fg_ok = "error" not in (post_state.get("foreground") or {})
-    return {
-        "success": True,
-        "result": f"Clicked control '{ctrl_name}' at ({cx}, {cy})",
-        "verified": bool(fg_ok),
-        "post_state": post_state,
-        "active_controls": post_state.get("active_controls", []),
-    }
+    return _execute_control_click(
+        ctrl,
+        ctrl_name=ctrl_name,
+        ctrl_role=ctrl_role,
+        cx=cx,
+        cy=cy,
+        control_mode=control_mode,
+        clicks=clicks,
+        button=button,
+        app=app,
+        text=text,
+        hwnd_before=int(fg_before.get("hwnd") or 0),
+        title_before=str(fg_before.get("title") or ""),
+        result_label=f"Clicked control '{ctrl_name}' at ({cx}, {cy})",
+    )
 
 
 def handle_type_element(
@@ -714,6 +800,18 @@ def handle_type_element(
             "result": None,
             "error": "Refused: cannot type into password/PIN/OTP/card fields.",
         }
+    try:
+        from nexus_tools.browser_cdp import cdp_available_for_foreground, cdp_select_option, cdp_type
+
+        if not app and cdp_available_for_foreground():
+            sel_res = cdp_select_option(target=field_name, mark_id=mark_id, text=str(text))
+            if sel_res is not None and (sel_res.get("success") or sel_res.get("is_select")):
+                return sel_res
+            cdp_res = cdp_type(str(text), target=field_name, mark_id=mark_id, clear_first=True)
+            if cdp_res is not None:
+                return cdp_res
+    except Exception:
+        pass
     ctrl = _find_control_smart(_parse_control_target(field_name), app=app or "", max_items=80) or find_control_by_name(field_name, app=app or "")
     if not ctrl or "cx" not in ctrl or "cy" not in ctrl:
         return {"success": False, "result": None, "error": f"Field '{field_name}' not found"}
@@ -777,6 +875,15 @@ def handle_scroll_action(
     from nexus_tools.win_driver import resolve_screen_coords, win32_scroll
 
     sx, sy = resolve_screen_coords(x, y, coord_space=coord_space) if (x is not None and y is not None) else (None, None)
+    if sx is None and sy is None:
+        try:
+            from nexus_tools.browser_cdp import cdp_scroll
+
+            cdp_res = cdp_scroll(scroll_amount)
+            if cdp_res is not None:
+                return cdp_res
+        except Exception:
+            pass
     fg = get_foreground_window() or {}
     if sx is None or sy is None:
         rect = fg.get("rect") or {}
@@ -878,41 +985,13 @@ def ensure_target_window_focus(
     window_title: Optional[str],
 ) -> Optional[str]:
     """Focus and verify target app/window before keyboard/clipboard actions; return error msg on failure."""
-    import time
-    from nexus_tools import screen_probe as _sp
-    from nexus_tools.tools.t10_window_manager import _find_window
+    from nexus_tools.tools.t10_window_manager import focus_window_verified
 
     target_label = str(app or window_title)
-    target_hwnd = _sp.find_window_by_app(str(app)) if app else None
-    if not target_hwnd and window_title:
-        win_obj = _find_window(str(window_title))
-        target_hwnd = getattr(win_obj, "_hWnd", None) if win_obj is not None else None
-        if not target_hwnd:
-            target_hwnd = _sp.find_window_by_app(str(window_title))
-    if not target_hwnd:
-        return f"Could not focus target app '{target_label}' before {action}"
-    fg_info = _verify_foreground_window().get("foreground") or {}
-    fg_before = fg_info.get("hwnd")
-    if fg_before is None or int(fg_before) != int(target_hwnd):
-        focused_ok = _sp.focus_window_handle(int(target_hwnd))
-        time.sleep(0.18)
-        fg_now = _verify_foreground_window()
-        fg_info = fg_now.get("foreground") or {}
-        fg_hwnd = fg_info.get("hwnd")
-        same_pid = False
-        if fg_hwnd is not None and int(fg_hwnd) != int(target_hwnd):
-            try:
-                import ctypes
-                u32 = ctypes.WinDLL("user32")
-                p1, p2 = ctypes.c_ulong(), ctypes.c_ulong()
-                u32.GetWindowThreadProcessId(int(fg_hwnd), ctypes.byref(p1))
-                u32.GetWindowThreadProcessId(int(target_hwnd), ctypes.byref(p2))
-                same_pid = bool(p1.value and p1.value == p2.value)
-            except Exception:
-                same_pid = False
-        if not same_pid and ((not focused_ok and fg_hwnd != int(target_hwnd)) or (
-            fg_hwnd is not None and int(fg_hwnd) != int(target_hwnd)
-        )):
-            actual_title = str(fg_info.get("title") or "unknown")
-            return f"Aborted input: could not bring '{target_label}' to foreground (foreground is '{actual_title}')."
+    res = focus_window_verified(target_label)
+    if not res.get("success") and app and window_title and str(app) != str(window_title):
+        res = focus_window_verified(str(window_title))
+    if not res.get("success"):
+        actual_title = str(res.get("actual_title") or "unknown")
+        return f"Aborted input: could not focus '{target_label}' (foreground is '{actual_title}')."
     return None

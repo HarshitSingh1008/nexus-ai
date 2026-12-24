@@ -63,9 +63,15 @@ def test_t06_uipi_sendinput_drop_returns_error():
     from nexus_tools.screen_probe import UIPIBlockedError
     from nexus_tools.tools.t06_desktop_automation import desktop_automation
 
-    with patch(
-        "nexus_tools.screen_probe.win32_type_unicode",
-        side_effect=UIPIBlockedError("uipi_blocked: SendInput dropped synthetic input"),
+    with (
+        patch(
+            "nexus_tools.win_driver.uia_actions.check_editable_focus",
+            return_value=(True, {"name": "Editor", "role": "Edit", "editable": True}, None),
+        ),
+        patch(
+            "nexus_tools.screen_probe.win32_type_unicode",
+            side_effect=UIPIBlockedError("uipi_blocked: SendInput dropped synthetic input"),
+        ),
     ):
         res = json.loads(desktop_automation(action="type", text="hello"))
 
@@ -79,6 +85,10 @@ def test_t06_multiline_paste_delay_and_nontext_clipboard():
 
     sleep_calls: list[float] = []
     with (
+        patch(
+            "nexus_tools.win_driver.uia_actions.check_editable_focus",
+            return_value=(True, {"name": "Editor", "role": "Edit", "editable": True}, None),
+        ),
         patch("time.sleep", side_effect=lambda s: sleep_calls.append(s)),
         patch("pyautogui.hotkey"),
         patch("pyperclip.copy"),

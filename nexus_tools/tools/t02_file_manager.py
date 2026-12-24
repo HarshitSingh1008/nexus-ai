@@ -92,6 +92,7 @@ def file_manager(
     encoding: str = "utf-8",
     recursive: bool = False,
     patch_text: Optional[str] = None,
+    text: Optional[str] = None,
 ) -> str:
     """
     Perform file and directory operations with safety validation.
@@ -237,8 +238,10 @@ def file_manager(
         
         # ── WRITE ────────────────────────────────────────────────────────────
         elif operation == "write":
-            if content is None:
+            effective_content = content if content is not None else text
+            if effective_content is None:
                 return json.dumps({"success": False, "result": None, "error": "No content provided for write operation", "verified": False, "post_state": {}})
+            content = effective_content
             
             # Snapshot before write (for undo)
             created = not p.exists()

@@ -430,9 +430,16 @@ class _LiveRunner:
 
 
 def _launch_browser(exe: str, urls: List[str], user_dir: str) -> subprocess.Popen[bytes]:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        cdp_port = int(s.getsockname()[1])
+    os.environ["NEXUS_CDP_PORT"] = str(cdp_port)
     return subprocess.Popen(
         [
             exe,
+            f"--remote-debugging-port={cdp_port}",
             f"--user-data-dir={user_dir}",
             "--no-first-run",
             "--no-default-browser-check",
@@ -463,6 +470,7 @@ async def test_osworld_win_15_task_baseline():
     srv = _BaselineServer()
     results: List[Dict[str, Any]] = []
     bench_t0 = time.perf_counter()
+    _prev_cdp_port = os.environ.get("NEXUS_CDP_PORT")
 
     try:
         # ── CATEGORY A: Chrome / Web Apps ──────────────────────────────────────
@@ -921,6 +929,10 @@ async def test_osworld_win_15_task_baseline():
                 shutil.rmtree(d15, ignore_errors=True)
 
     finally:
+        if _prev_cdp_port is None:
+            os.environ.pop("NEXUS_CDP_PORT", None)
+        else:
+            os.environ["NEXUS_CDP_PORT"] = _prev_cdp_port
         await runner.stop()
         srv.close()
         k32.SetThreadExecutionState(0x80000000)

@@ -129,6 +129,7 @@ class UIAWorker:
             pass
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
+        self._thread = None
         self._iu = None
         self._mod = None
         self._coinitialized = False
@@ -184,30 +185,31 @@ class UIAWorker:
             self._ready_event.set()
             return
         
-        # Main request processing loop
-        while self._running:
-            try:
-                req = self._request_queue.get(timeout=0.5)
-                if req is None:  # Sentinel
-                    break
-                self._process_request(req)
-            except queue.Empty:
-                continue
-            except Exception as e:
-                logger.error(f"UIAWorker loop error: {e}", exc_info=True)
-        
-        # Cleanup COM (release COM pointers BEFORE CoUninitialize to prevent foreign-thread Release() AV)
-        self._iu = None
-        self._mod = None
+        # Main request processing loop (wrapped in try/finally so COM always cleans up on STA thread)
         try:
-            import gc
-            gc.collect()
-            if self._coinitialized:
-                import comtypes
-                comtypes.CoUninitialize()
-                self._coinitialized = False
-        except Exception:
-            pass
+            while self._running:
+                try:
+                    req = self._request_queue.get(timeout=0.5)
+                    if req is None:  # Sentinel
+                        break
+                    self._process_request(req)
+                except queue.Empty:
+                    continue
+                except Exception as e:
+                    logger.error(f"UIAWorker loop error: {e}", exc_info=True)
+        finally:
+            # Cleanup COM (release COM pointers BEFORE CoUninitialize to prevent foreign-thread Release() AV)
+            self._iu = None
+            self._mod = None
+            try:
+                import gc
+                gc.collect()
+                if self._coinitialized:
+                    import comtypes
+                    comtypes.CoUninitialize()
+                    self._coinitialized = False
+            except Exception:
+                pass
     
     def _process_request(self, req: UIARequest) -> None:
         """Process a single request on the worker thread."""

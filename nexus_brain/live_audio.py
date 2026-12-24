@@ -6,7 +6,7 @@ import asyncio
 import logging
 import queue
 import time
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 from websockets.exceptions import ConnectionClosed
 
@@ -175,6 +175,8 @@ class LiveAudioMixin:
                 session = self._session
                 if generation != self._activity_generation or not self._activity_active:
                     continue
+                if getattr(self, "_mic_muted", False):
+                    continue
                 self._push_mic_frame(bytes(frame))
                 if session is None or types is None:
                     continue
@@ -272,6 +274,21 @@ class LiveAudioMixin:
         else:
             await self.hold_activity("down", auto_stop=True)
         return self._activity_active
+
+    def set_mic_muted(self, muted: bool) -> Dict[str, Any]:
+        """Mute/unmute outbound mic audio without dropping the Live WebSocket or EYE."""
+        self._mic_muted = bool(muted)
+        try:
+            from nexus_ui.agent_cursor import get_agent_cursor
+
+            get_agent_cursor().show_thought_pill("Mic Muted — Text Mode" if self._mic_muted else "Voice Active", duration_s=2.5)
+        except Exception:
+            pass
+        return {"connected": self.connected, "mic_muted": self._mic_muted}
+
+    def toggle_mic_mode(self) -> Dict[str, Any]:
+        """Alt+D voice <-> text toggle without dropping Gemini Live."""
+        return self.set_mic_muted(not bool(getattr(self, "_mic_muted", False)))
 
     def _stop_output_stream(self) -> None:
         stream = self._output_stream

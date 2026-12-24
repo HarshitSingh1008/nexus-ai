@@ -7,7 +7,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 
-_WEB_ACTIONS = ("search", "fetch", "http_request", "weather", "browser_ghost", "cdp_status", "launch_debug_browser")
+_WEB_ACTIONS = ("search", "fetch", "http_request", "weather", "browser_ghost", "cdp_status", "launch_debug_browser", "watch_video")
 _PERSONAL_ACTIONS = (
     "reminder",
     "chief_of_staff",
@@ -45,6 +45,7 @@ async def web_tools(
     files: Optional[List[str]] = None,
     max_depth: int = 10,
     use_real_browser: bool = True,
+    goal: str = "",
 ) -> str:
     """Search, fetch safely, make HTTP requests, check weather, or control a browser."""
     operation = (action or "").strip().lower()
@@ -112,6 +113,13 @@ async def web_tools(
     if operation == "launch_debug_browser":
         from nexus_tools.tools.t05_browser_ghost import browser_ghost
         return await asyncio.to_thread(browser_ghost, action="launch_debug_browser")
+    if operation == "watch_video":
+        if not url.strip():
+            return _missing("url", ("action", "url", "goal", "query"))
+        from nexus_brain.video_learner import watch_video
+
+        res = await asyncio.to_thread(watch_video, url=url, goal=goal or query)
+        return json.dumps(res)
     
     from nexus_tools.tools.t05_browser_ghost import browser_ghost
 

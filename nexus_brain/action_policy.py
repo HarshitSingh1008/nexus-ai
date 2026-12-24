@@ -70,6 +70,7 @@ class ActionRiskClassifier:
             "browser_ghost": RiskLevel.DESTRUCTIVE_OR_EXTERNAL,  # Browser automation = external
             "cdp_status": RiskLevel.READ_ONLY,
             "launch_debug_browser": RiskLevel.REVERSIBLE_WRITE,
+            "watch_video": RiskLevel.READ_ONLY,
         },
         "personal_ops": {
             "reminder": RiskLevel.REVERSIBLE_WRITE,
@@ -123,12 +124,14 @@ class ActionRiskClassifier:
             "foreground": RiskLevel.READ_ONLY,
             "controls": RiskLevel.READ_ONLY,
             "ocr": RiskLevel.READ_ONLY,
+            "read_text": RiskLevel.READ_ONLY,
             "find_text": RiskLevel.READ_ONLY,
             "query": RiskLevel.READ_ONLY,
             "search": RiskLevel.READ_ONLY,
             "find": RiskLevel.READ_ONLY,
             "privacy_check": RiskLevel.READ_ONLY,
             "set_of_mark": RiskLevel.READ_ONLY,
+            "zoom_ground": RiskLevel.READ_ONLY,
             "live_vision": RiskLevel.READ_ONLY,
         },
         "desktop_automation": {
@@ -148,6 +151,11 @@ class ActionRiskClassifier:
             "write": RiskLevel.REVERSIBLE_WRITE,
             "paste": RiskLevel.REVERSIBLE_WRITE,
             "wait": RiskLevel.READ_ONLY,
+            "batch": RiskLevel.REVERSIBLE_WRITE,
+            "annotate": RiskLevel.READ_ONLY,
+            "set_overlay_style": RiskLevel.READ_ONLY,
+            "draw_path": RiskLevel.REVERSIBLE_WRITE,
+            "key_hold": RiskLevel.REVERSIBLE_WRITE,
             "hotkey": RiskLevel.REVERSIBLE_WRITE,
             "send_keys": RiskLevel.REVERSIBLE_WRITE,
             "press_key": RiskLevel.REVERSIBLE_WRITE,
@@ -222,6 +230,7 @@ class ActionRiskClassifier:
             "list_routines": RiskLevel.READ_ONLY,
             "watch_screen": RiskLevel.READ_ONLY,
             "auto_advance_media": RiskLevel.REVERSIBLE_WRITE,
+            "checkpoint_loop": RiskLevel.REVERSIBLE_WRITE,
             "spawn": RiskLevel.REVERSIBLE_WRITE,
             "watch": RiskLevel.REVERSIBLE_WRITE,
             "pause": RiskLevel.REVERSIBLE_WRITE,
@@ -235,10 +244,15 @@ class ActionRiskClassifier:
         },
         "mcp_bridge": {
             "call": RiskLevel.DESTRUCTIVE_OR_EXTERNAL,
+            "call_tool": RiskLevel.DESTRUCTIVE_OR_EXTERNAL,
             "connect": RiskLevel.REVERSIBLE_WRITE,
+            "register_server": RiskLevel.REVERSIBLE_WRITE,
             "disconnect": RiskLevel.REVERSIBLE_WRITE,
+            "disconnect_all": RiskLevel.REVERSIBLE_WRITE,
             "health": RiskLevel.READ_ONLY,
             "list": RiskLevel.READ_ONLY,
+            "list_catalog": RiskLevel.READ_ONLY,
+            "list_tools": RiskLevel.READ_ONLY,
         },
     }
     

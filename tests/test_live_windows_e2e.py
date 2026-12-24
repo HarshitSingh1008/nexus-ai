@@ -31,13 +31,13 @@ def _close_all_notepad_cleanly() -> None:
             return
         focus_window_handle(int(hwnd))
         time.sleep(0.1)
+        desktop_automation(action="click_control", target="Don't save")
         desktop_automation(action="hotkey", text="ctrl+a")
         desktop_automation(action="key_press", text="delete")
         time.sleep(0.05)
-        res = json.loads(desktop_automation(action="close", app="notepad"))
-        if res.get("success"):
-            return
-        desktop_automation(action="hotkey", text="alt+n")
+        desktop_automation(action="close", app="notepad")
+        time.sleep(0.15)
+        desktop_automation(action="click_control", target="Don't save")
         time.sleep(0.2)
 
 

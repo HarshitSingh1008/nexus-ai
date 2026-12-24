@@ -702,6 +702,24 @@ def open_application(name: str, args: Optional[List[str]] = None) -> str:
         
         # Strategy 2: Known absolute paths
         if not launch_success:
+            if name_lower in ("chrome", "edge") and not any("--remote-debugging-port" in a for a in launch_args):
+                try:
+                    from nexus_tools.browser_cdp import get_cdp_port, list_tabs
+                    cfg_p = Path(os.path.expanduser("~")) / ".nexus_ai" / "overlay_config.json"
+                    auto_cdp = True
+                    if cfg_p.exists():
+                        auto_cdp = json.loads(cfg_p.read_text(encoding="utf-8")).get("browser_cdp_auto_launch", True) is not False
+                    if auto_cdp and list_tabs() is None:
+                        prof_dir = Path(os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))) / "NexusAI" / ("EdgeProfile" if name_lower == "edge" else "ChromeProfile")
+                        prof_dir.mkdir(parents=True, exist_ok=True)
+                        launch_args = [
+                            *launch_args,
+                            f"--remote-debugging-port={get_cdp_port()}",
+                            f"--user-data-dir={prof_dir}",
+                            "--no-first-run",
+                        ]
+                except Exception:
+                    pass
             for exe in alias.get("executables", []):
                 for path in KNOWN_PATHS.get(exe, []):
                     if Path(path).exists():

@@ -18,10 +18,13 @@ GUI_E2E_TEST = "tests/test_e2e_windows_gauntlet.py"
 LIVE_TOOLS_TEST = "tests/test_all_12_tools_live.py"
 LIVE_WINDOWS_E2E_TEST = "tests/test_live_windows_e2e.py"
 CHROME_GROUNDING_E2E_TEST = "tests/test_chrome_grounding_e2e.py"
+PHASE3_GAUNTLET_TEST = "tests/test_phase3_gauntlet.py"
+PHASE4_GAUNTLET_TEST = "tests/test_phase4_gauntlet.py"
 LIVE_API_SOAK_TEST = "tests/test_live_api_soak.py"
 TIER4_TEST = "tests/test_tier4_real_world.py"
 OVERNIGHT_60_TEST = "tests/test_overnight_60_live.py"
 BASELINE_15_TEST = "tests/test_osworld_win_baseline_15.py"
+APEX_8_TEST = "tests/test_apex_8_live.py"
 
 
 @dataclass
@@ -48,12 +51,15 @@ def build_pytest_suite_args(
     if not include_live_windows:
         args.append(f"--ignore={LIVE_WINDOWS_E2E_TEST}")
         args.append(f"--ignore={CHROME_GROUNDING_E2E_TEST}")
+        args.append(f"--ignore={PHASE3_GAUNTLET_TEST}")
+        args.append(f"--ignore={PHASE4_GAUNTLET_TEST}")
     if not include_live_api:
         args.append(f"--ignore={LIVE_API_SOAK_TEST}")
     if not include_tier4:
         args.append(f"--ignore={TIER4_TEST}")
     args.append(f"--ignore={OVERNIGHT_60_TEST}")
     args.append(f"--ignore={BASELINE_15_TEST}")
+    args.append(f"--ignore={APEX_8_TEST}")
     return args
 
 
@@ -105,6 +111,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--live-api", action="store_true", help="Run Gate 9: 5-minute real Gemini Live endurance soak")
     parser.add_argument("--tier4", action="store_true", help="Run Gate 10: Tier 4 real-world hardening suite")
     parser.add_argument("--overnight-60", action="store_true", help="Run Gate 11: 60-scenario real Gemini Live mastery suite")
+    parser.add_argument("--apex-8", action="store_true", help="Run Apex 8 end-to-end live suite")
     parser.add_argument("--full-ship", action="store_true", help="Run all 10 gates (--rebuild-frontend --live-tools --live-windows --repeat 5 --live-api --tier4)")
     parsed = parser.parse_args(argv)
     if parsed.full_ship:
@@ -276,6 +283,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if p11.returncode != 0:
             return fail_out(GateResult("11. Overnight 60-Scenario Live", False, time.perf_counter() - t0, last11 or "failed"), p11)
         results.append(GateResult("11. Overnight 60-Scenario Live", True, time.perf_counter() - t0, last11 or "PASS"))
+
+    if args.apex_8:
+        t0 = time.perf_counter()
+        p12 = _run_cmd([py, "-m", "pytest", APEX_8_TEST, "-v", "-s"])
+        last12 = next((ln.strip() for ln in reversed((p12.stdout or "").splitlines()) if ln.strip()), "")
+        if p12.returncode != 0:
+            return fail_out(GateResult("Apex 8 Live Suite", False, time.perf_counter() - t0, last12 or "failed"), p12)
+        results.append(GateResult("Apex 8 Live Suite", True, time.perf_counter() - t0, last12 or "PASS"))
 
     _print_summary(results)
     return 0

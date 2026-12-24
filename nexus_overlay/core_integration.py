@@ -331,10 +331,17 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
             set_task_kernel_broadcast_enabled(True)
         except Exception:
             pass
+        try:
+            from nexus_overlay.phone_remote import start_if_enabled
+            self._phone_remote = start_if_enabled()
+        except Exception:
+            self._phone_remote = None
         return success
 
     def stop(self) -> None:
         """Stop all overlay services."""
+        if getattr(self, "_phone_remote", None) is not None:
+            self._phone_remote.stop()
         try:
             from nexus_brain.task_kernel import set_task_kernel_broadcast_enabled
             set_task_kernel_broadcast_enabled(False)
