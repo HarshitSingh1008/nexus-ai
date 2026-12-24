@@ -217,3 +217,233 @@ def test_mouse_takeover_detection_and_browser_reflexes():
         assert router.match_clause("scroll down").tool_name == "desktop_automation"
         assert router.match_clause("scroll up").tool_name == "desktop_automation"
         assert router.match_clause("close gemini tab") is None
+
+
+def test_agent_cursor_isolation_noop_and_show_click(monkeypatch):
+    from nexus_ui.agent_cursor import AgentCursor
+    from nexus_tools.win_driver.uia_actions import handle_click_control
+
+    if hasattr(ctypes, "windll"):
+        ctypes.windll.user32.DefWindowProcW.argtypes = None
+        ctypes.windll.user32.DefWindowProcW.restype = ctypes.c_long
+
+    monkeypatch.setenv("NEXUS_AGENT_CURSOR", "0")
+    cur = AgentCursor()
+    cur.show_move(10, 20)
+    cur.show_click(300, 400, status="ok")
+    assert cur.last_click_px == (300, 400)
+    assert cur._thread is None  # no-op thread when NEXUS_AGENT_CURSOR=0
+    if hasattr(ctypes, "windll"):
+        assert ctypes.windll.user32.DefWindowProcW.argtypes is None
+
+    fake_ctrl = {"name": "OK", "type": "Button", "automationId": "ok_btn", "cx": 420, "cy": 520}
+    with (
+        patch("nexus_tools.win_driver.uia_actions._find_control_smart", return_value=fake_ctrl),
+        patch("nexus_tools.screen_probe.get_foreground_window", return_value={"hwnd": 1, "title": "App"}),
+        patch("nexus_tools.screen_probe.uia_invoke_element", return_value={"success": True}),
+        patch("nexus_tools.win_driver.uia_actions.collect_post_action_state", return_value={"foreground": {"hwnd": 1}, "active_controls": []}),
+        patch("nexus_tools.win_driver.uia_actions._cursor_click") as mock_cur,
+    ):
+        out = handle_click_control("OK", None, "drive", 1, "left")
+    assert out["success"] is True
+    mock_cur.assert_called_once_with(420, 520, status="ok")
+
+
+def test_dev_whitelist_and_contenteditable_vs_rootwebarea():
+    from nexus_brain.action_policy import ActionRiskClassifier
+    from nexus_tools.tools.t01_system_command import run_system_command
+    from nexus_tools.win_driver.uia_actions import check_editable_focus
+
+    # Safe python & git allowed; destructive git/shell blocked
+    py_ok = json.loads(run_system_command("python", ["-c", "print(21 * 2)"]))
+    assert py_ok["success"] is True
+    assert "42" in py_ok["result"]
+
+    git_bad = json.loads(run_system_command("git", ["push", "--force", "origin", "main"]))
+    assert git_bad["success"] is False
+    assert ActionRiskClassifier.requires_approval("run_system_command", "run", tool_input={"command": "git push --force"}, approval_mode="delete_only") is True
+
+    # RootWebArea Document rejected; contenteditable Document accepted
+    with (
+        patch("nexus_tools.screen_probe.uia_get_focused_element", return_value={"name": "Draft Editor", "role": "Document", "editable": False, "automationId": "RootWebArea"}),
+        patch("nexus_tools.screen_probe.get_foreground_window", return_value={"hwnd": 1, "process": "chrome.exe"}),
+    ):
+        ok_root, _, _ = check_editable_focus()
+    assert ok_root is False
+
+    with (
+        patch("nexus_tools.screen_probe.uia_get_focused_element", return_value={"name": "Message Box", "role": "Document", "ariaRole": "textbox", "editable": True, "automationId": ""}),
+        patch("nexus_tools.screen_probe.get_foreground_window", return_value={"hwnd": 1, "process": "chrome.exe"}),
+    ):
+        ok_ce, _, _ = check_editable_focus()
+    assert ok_ce is True
+
+
+def test_focus_hard_abort_already_focused_and_direct_snap():
+    from nexus_tools.tools.t06_desktop_automation import desktop_automation
+    from nexus_tools.tools.t10_window_manager import window_manager
+
+    # Hard-abort input on focus mismatch: zero SendInput calls
+    with (
+        patch("nexus_tools.tools.t06_desktop_automation.ensure_target_window_focus", return_value="Aborted input: could not bring 'notepad.exe' to foreground (foreground is 'VS Code')."),
+        patch("nexus_tools.tools.t06_desktop_automation.handle_type_action") as mock_type,
+        patch("nexus_tools.tools.t06_desktop_automation.check_target_uipi_elevated", return_value=None),
+    ):
+        out = json.loads(desktop_automation(action="type", app="notepad.exe", text="do not leak"))
+    assert out["success"] is False
+    assert out["focus_failed"] is True
+    mock_type.assert_not_called()
+
+    # already_focused short-circuit + focus_failed when foreground never switches
+    fake_win = MagicMock(_hWnd=777, title="Mock Notepad")
+    fake_u32 = MagicMock()
+    fake_u32.GetForegroundWindow.return_value = 777
+    with (
+        patch("nexus_tools.tools.t10_window_manager._find_window", return_value=fake_win),
+        patch("ctypes.windll.user32", fake_u32),
+    ):
+        res_fast = json.loads(window_manager("focus", window_title="Mock Notepad"))
+    assert res_fast["success"] is True and res_fast.get("already_focused") is True
+
+    fake_u32_other = MagicMock()
+    fake_u32_other.GetForegroundWindow.return_value = 999
+    fake_u32_other.GetWindowThreadProcessId.side_effect = lambda h, p: 0
+    with (
+        patch("nexus_tools.tools.t10_window_manager._find_window", return_value=fake_win),
+        patch("nexus_tools.screen_probe.focus_window_handle", return_value=False),
+        patch("ctypes.windll.user32", fake_u32_other),
+    ):
+        res_fail = json.loads(window_manager("focus", window_title="Mock Notepad"))
+    assert res_fail["success"] is False and res_fail.get("focus_failed") is True
+
+
+def test_agent_cursor_10x_faulthandler_stress(monkeypatch):
+    import ctypes
+    import faulthandler
+    import threading
+    from nexus_ui.agent_cursor import AgentCursorOverlay
+
+    monkeypatch.delenv("NEXUS_AGENT_CURSOR", raising=False)
+    faulthandler.enable()
+    before_threads = {t.ident for t in threading.enumerate()}
+    orig_argtypes = getattr(ctypes.windll.user32.GetWindowRect, "argtypes", None)
+
+    for cycle in range(10):
+        cur = AgentCursorOverlay()
+        for step in range(2):
+            cur.show_move(100 + cycle * 5 + step, 120 + step * 10)
+            cur.show_click(110 + cycle * 5, 130, status="ok")
+        cur.shutdown()
+
+    after_threads = [t for t in threading.enumerate() if t.name == "nexus-agent-cursor" and t.ident not in before_threads and t.is_alive()]
+    assert after_threads == []
+    assert getattr(ctypes.windll.user32.GetWindowRect, "argtypes", None) == orig_argtypes
+
+
+def test_dpi_normalized_1000_som_row_sort_checkbox_and_scroll():
+    from nexus_tools.win_driver.errors import resolve_screen_coords
+    from nexus_tools.win_driver.uia_actions import handle_scroll_action
+    from nexus_tools.win_driver.vision import build_set_of_mark
+
+    assert resolve_screen_coords(500, 500, "normalized_1000", bounds=(0, 0, 1920, 1080)) == (960, 540)
+
+    # Row-major left-to-right sorting in 40px vertical bands
+    unsorted_ctrls = [
+        {"type": "Button", "name": "Short 3", "cx": 600, "cy": 310, "width": 100, "height": 150, "x": 550, "y": 235},
+        {"type": "Button", "name": "Short 1", "cx": 200, "cy": 300, "width": 100, "height": 150, "x": 150, "y": 225},
+        {"type": "Button", "name": "Short 2", "cx": 400, "cy": 315, "width": 100, "height": 150, "x": 350, "y": 240},
+        {"type": "Button", "name": "Short 4", "cx": 800, "cy": 305, "width": 100, "height": 150, "x": 750, "y": 230},
+        {"type": "Button", "name": "Footer", "cx": 300, "cy": 500, "width": 100, "height": 40, "x": 250, "y": 480},
+    ]
+    with (
+        patch("nexus_tools.uia_worker.uia_list_controls", return_value={"controls": unsorted_ctrls}),
+        patch("nexus_tools.uia_worker.uia_get_foreground_window", return_value={"hwnd": 1}),
+    ):
+        som = build_set_of_mark(20)
+    names = [e["name"] for e in som["elements"]]
+    assert names == ["Short 1", "Short 2", "Short 3", "Short 4", "Footer"]
+
+    # Viewport-centered scroll targeting (left + w//2, top + int(h*0.55))
+    with (
+        patch("nexus_tools.screen_probe.get_foreground_window", return_value={"title": "YouTube", "rect": {"left": 100, "top": 50, "right": 1100, "bottom": 1050}}),
+        patch("nexus_tools.win_driver.win32_scroll", return_value=-12) as mock_scroll,
+    ):
+        scr = handle_scroll_action(-1, None, None)
+    assert scr["success"] is True
+    mock_scroll.assert_called_once_with(-12, x=600, y=600)
+
+
+@pytest.mark.asyncio
+async def test_eye_rollover_timer_resets_on_reconnect():
+    import time
+    from unittest.mock import AsyncMock
+    from nexus_brain.live_config import LiveRuntimeConfig
+    from nexus_brain.live_session import GeminiLiveSession
+
+    fake_client = type("C", (), {"aio": type("A", (), {"live": type("L", (), {"connect": lambda _s, model, config: _FakeCM()})()})()})()
+    cfg = LiveRuntimeConfig(enabled=True, model="gemini-4-live", api_key="test-key")
+    sess = GeminiLiveSession(config=cfg, client_factory=lambda **kw: fake_client)
+    sess._video_session_started_at = time.monotonic() - 114.0
+
+    class _FakeCM:
+        async def __aenter__(self):
+            return AsyncMock()
+
+        async def __aexit__(self, *a):
+            return False
+    with (
+        patch("nexus_brain.live_session.build_live_connect_config", return_value={}),
+        patch.object(sess, "_ensure_output_stream", return_value=None),
+        patch.object(sess, "_receive_loop", new=AsyncMock()),
+        patch.object(sess, "_audio_pump_loop", new=AsyncMock()),
+        patch.object(sess, "set_vision_watch", new=AsyncMock()),
+    ):
+        ok = await sess.start()
+    assert ok is True
+    assert sess._video_session_started_at is not None
+    assert (time.monotonic() - sess._video_session_started_at) < 2.0
+    await sess.stop()
+
+
+@pytest.mark.asyncio
+async def test_watch_and_advance_media_state_machine_and_risk():
+    from nexus_brain.action_policy import ActionRiskClassifier, RiskLevel
+    from nexus_brain.watchers import watch_and_advance_media
+
+    assert ActionRiskClassifier.classify("task_runner", "auto_advance_media") == RiskLevel.REVERSIBLE_WRITE
+    assert ActionRiskClassifier.classify("task_runner", "watch_screen") == RiskLevel.READ_ONLY
+
+    # Sequence: 0.2 -> 0.5 (MUST NOT trigger) -> 0.97 (trigger #1) -> 0.82 -> 0.08 wrap (trigger #2)
+    seq = iter([0.20, 0.50, 0.50, 0.97, 0.40, 0.82, 0.08])
+    advances = []
+
+    def _prog(_r):
+        return next(seq, None)
+
+    done = await watch_and_advance_media(
+        max_items=2,
+        poll_s=0.05,
+        cooldown_s=0.06,
+        min_elapsed_s=0.06,
+        timeout_s=2.0,
+        progress_fn=_prog,
+        advance_fn=lambda: advances.append(1),
+        fg_check_fn=lambda: True,
+    )
+    assert done == 2
+    assert len(advances) == 2
+
+    # Ensure mid-video (50%) alone NEVER triggers
+    adv_mid = []
+    done_mid = await watch_and_advance_media(
+        max_items=1,
+        poll_s=0.02,
+        cooldown_s=0.02,
+        min_elapsed_s=0.02,
+        timeout_s=0.15,
+        progress_fn=lambda _r: 0.50,
+        advance_fn=lambda: adv_mid.append(1),
+        fg_check_fn=lambda: True,
+    )
+    assert done_mid == 0
+    assert adv_mid == []

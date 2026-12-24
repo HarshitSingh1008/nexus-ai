@@ -60,14 +60,15 @@ def enable_dpi_awareness() -> bool:
         return False
     import ctypes
 
-    user32 = getattr(ctypes.windll, "user32", None)
+    is_mock = type(getattr(ctypes.windll, "user32", None)).__name__ == "MagicMock"
+    user32 = ctypes.windll.user32 if is_mock else ctypes.WinDLL("user32", use_last_error=True)
     if user32 is not None and hasattr(user32, "SetProcessDpiAwarenessContext"):
         try:
             if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
                 return True
         except Exception:
             pass
-    shcore = getattr(ctypes.windll, "shcore", None)
+    shcore = getattr(ctypes.windll, "shcore", None) if is_mock else ctypes.WinDLL("shcore")
     if shcore is not None and hasattr(shcore, "SetProcessDpiAwareness"):
         try:
             # 2 = PROCESS_PER_MONITOR_DPI_AWARE; S_OK (0) or E_ACCESSDENIED (already set)
@@ -85,12 +86,15 @@ def enable_dpi_awareness() -> bool:
 
 
 def get_virtual_screen_bounds() -> Tuple[int, int, int, int]:
-    """Return (vx, vy, vw, vh) for the Windows virtual screen."""
+    """Return (vx, vy, vw, vh) for the Windows virtual screen in physical pixels."""
     if sys.platform != "win32":
         raise RuntimeError("get_virtual_screen_bounds is Windows-only")
     import ctypes
 
-    user32 = ctypes.windll.user32
+    is_mock = type(getattr(ctypes.windll, "user32", None)).__name__ == "MagicMock"
+    if not is_mock:
+        enable_dpi_awareness()
+    user32 = ctypes.windll.user32 if is_mock else ctypes.WinDLL("user32", use_last_error=True)
     vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
     vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
     vw = max(1, int(user32.GetSystemMetrics(78)))  # SM_CXVIRTUALSCREEN

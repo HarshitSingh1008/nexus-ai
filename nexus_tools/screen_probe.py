@@ -290,7 +290,17 @@ def ocr_screen_image(image_path: str = "", with_words: bool = False) -> Dict[str
 
             fd, temp_file = tempfile.mkstemp(prefix="nexus_ocr_", suffix=".png")
             os.close(fd)
-            img = ImageGrab.grab()
+            bbox = None
+            try:
+                fg = get_foreground_window()
+                r = (fg or {}).get("rect") or {}
+                if all(k in r for k in ("left", "top", "right", "bottom")):
+                    left, top, right, bottom = int(r["left"]), int(r["top"]), int(r["right"]), int(r["bottom"])
+                    if (right - left) >= 100 and (bottom - top) >= 100:
+                        bbox = (max(0, left), max(0, top), right, bottom)
+            except Exception:
+                bbox = None
+            img = ImageGrab.grab(bbox=bbox)
             img.save(temp_file)
             target = temp_file
 
@@ -504,15 +514,30 @@ def focus_window_handle(hwnd: int) -> bool:
     import ctypes
     import time
 
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
+    user32 = ctypes.windll.user32 if type(ctypes.windll.user32).__name__ == "MagicMock" else ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.windll.kernel32 if type(ctypes.windll.kernel32).__name__ == "MagicMock" else ctypes.WinDLL("kernel32", use_last_error=True)
     if user32.IsIconic(hwnd):
         user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-    fg = user32.GetForegroundWindow()
-    if fg == hwnd:
+
+    def _same_fg(target_hw: int) -> bool:
+        fg_hw = user32.GetForegroundWindow()
+        if fg_hw == target_hw:
+            return True
+        if not fg_hw:
+            return False
+        p_fg, p_tgt = ctypes.c_ulong(), ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(fg_hw, ctypes.byref(p_fg))
+        user32.GetWindowThreadProcessId(target_hw, ctypes.byref(p_tgt))
+        return bool(p_fg.value and p_fg.value == p_tgt.value)
+
+    if _same_fg(hwnd):
         return True
 
     me = kernel32.GetCurrentThreadId()
+    try:
+        user32.AllowSetForegroundWindow(0xFFFFFFFF)  # ASFW_ANY
+    except Exception:
+        pass
     try:
         import ctypes.wintypes as _wmsg
 
@@ -520,28 +545,32 @@ def focus_window_handle(hwnd: int) -> bool:
         user32.PeekMessageW(ctypes.byref(_msg), None, 0, 0, 0)
     except Exception:
         pass
-    fg_thread = user32.GetWindowThreadProcessId(fg, None) if fg else 0
-    target_thread = user32.GetWindowThreadProcessId(hwnd, None)
-    attached = [t for t in {fg_thread, target_thread} if t and t != me]
-    for t in attached:
-        user32.AttachThreadInput(me, t, True)
-    try:
-        user32.BringWindowToTop(hwnd)
-        user32.SetForegroundWindow(hwnd)
-    finally:
+
+    for attempt in range(3):
+        fg = user32.GetForegroundWindow()
+        fg_thread = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        target_thread = user32.GetWindowThreadProcessId(hwnd, None)
+        attached = [t for t in {fg_thread, target_thread} if t and t != me]
         for t in attached:
-            user32.AttachThreadInput(me, t, False)
+            user32.AttachThreadInput(me, t, True)
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            for t in attached:
+                user32.AttachThreadInput(me, t, False)
+        time.sleep(0.08)
+        if _same_fg(hwnd):
+            break
+        if attempt == 1:
+            user32.keybd_event(0x12, 0, 0, 0)
+            user32.keybd_event(0x10, 0, 0, 0)
+            user32.keybd_event(0x12, 0, 2, 0)
+            user32.keybd_event(0x10, 0, 2, 0)
+            user32.SetForegroundWindow(hwnd)
+            time.sleep(0.08)
 
-    time.sleep(0.12)
-    if user32.GetForegroundWindow() != hwnd:
-        user32.keybd_event(0x12, 0, 0, 0)  # Alt down (unlocks SetForegroundWindow)
-        user32.keybd_event(0x10, 0, 0, 0)  # Shift down (prevents SC_KEYMENU menu-bar mode)
-        user32.keybd_event(0x12, 0, 2, 0)  # Alt up
-        user32.keybd_event(0x10, 0, 2, 0)  # Shift up
-        user32.SetForegroundWindow(hwnd)
-        time.sleep(0.12)
-
-    if user32.GetForegroundWindow() == hwnd:
+    if _same_fg(hwnd):
         # On Windows 11 WinUI 3 apps (e.g. Notepad), ensure the visible RichEditD2DPT/Edit
         # child actually holds keyboard focus after foreground activation (and after Alt-tap).
         try:

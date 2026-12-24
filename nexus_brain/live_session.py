@@ -320,9 +320,7 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
                 )
             elif "1011" in error_text or "quota" in error_text.lower():
                 self._quota_cooldown_until = time.monotonic() + 60.0
-                self._emit_error(
-                    "Gemini Live quota exceeded — using local/Groq fallback"
-                )
+                self._emit_error("Gemini Live quota exceeded — using local/Groq fallback")
             else:
                 self._emit_error(f"Live connect failed: {exc}")
             self._emit_status()
@@ -332,6 +330,7 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
         self._setup_ready.set()
         self._offline = False
         self._running = True
+        self._video_session_started_at = time.monotonic()
         self._ensure_output_stream()
         self._receive_task = asyncio.create_task(self._receive_loop(), name="nexus-live-receive")
         self._audio_task = asyncio.create_task(self._audio_pump_loop(), name="nexus-live-audio")
@@ -574,6 +573,7 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
             self._auto_stop_on_silence = False
             self._setup_ready.clear()
             self._output_turn_started = False
+            self._video_session_started_at = None
             for call_id, task in list(self._tool_tasks.items()):
                 if not task.done():
                     task.cancel()

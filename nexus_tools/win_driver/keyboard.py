@@ -133,7 +133,8 @@ def win32_type_unicode(text: str) -> None:
                     "uipi_blocked: SendInput dropped synthetic input (target window may be elevated or UIPI-protected)"
                 )
             if i + chunk_size < len(events):
-                time.sleep(0.004)
+                time.sleep(0.008)
+        time.sleep(0.04)
 
 
 def win32_hotkey(keys: List[str]) -> None:

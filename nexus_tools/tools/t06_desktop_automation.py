@@ -12,9 +12,9 @@ from typing import Any, Dict, List, Optional
 
 from nexus_tools import screen_probe as _sp
 from nexus_tools.automation_guard import get_cursor_pos, guard_arm, guard_begin_action, guard_check_abort, guard_check_yield, guard_disarm, guard_end_action
-from nexus_tools.win_driver import UIPIBlockedError, clipboard_copy, clipboard_read, clipboard_write, hold_key, press_key, release_key, resolve_screen_coords, win32_move, win32_scroll
+from nexus_tools.win_driver import UIPIBlockedError, clipboard_copy, clipboard_read, clipboard_write, hold_key, press_key, release_key, resolve_screen_coords, win32_move
 from nexus_tools.win_driver.errors import UserTakeoverError, check_target_uipi_elevated
-from nexus_tools.win_driver.uia_actions import _verify_foreground_window, check_browser_hotkey_safety, collect_post_action_state, dispatch_window_action, ensure_target_window_focus, handle_click_control, handle_click_element, handle_click_mark, handle_dry_run, handle_elements, handle_paste_action, handle_type_action, handle_type_element
+from nexus_tools.win_driver.uia_actions import _cursor_click, _verify_foreground_window, check_browser_hotkey_safety, collect_post_action_state, dispatch_window_action, ensure_target_window_focus, handle_click_control, handle_click_element, handle_click_mark, handle_dry_run, handle_elements, handle_paste_action, handle_scroll_action, handle_type_action, handle_type_element
 from nexus_tools.win_driver.vision import locate_on_screen, take_screenshot
 
 __all__ = ["desktop_automation", "_verify_foreground_window"]
@@ -94,6 +94,7 @@ def _handle_click(action: str, x: Optional[int], y: Optional[int], button: str, 
     if not verified and is_generic_bg:
         post_state["warning"] = f"Raw click landed on generic/background element: {clicked_el or 'none'}"
         label = f"{label} ({post_state['warning']})"
+    _cursor_click(cx, cy, status="ok" if verified else "miss", label="" if verified else "MISS")
     return {"success": True, "result": label, "verified": verified, "post_state": post_state, "active_controls": post_state.get("active_controls", [])}
 
 
@@ -113,9 +114,9 @@ def desktop_automation(
     start_time = time.perf_counter()
     action = (action or "").strip().lower()
     if action == "scroll_down":
-        action, scroll_amount = "scroll", -abs(int(scroll_amount or 5))
+        action, scroll_amount = "scroll", -abs(int(scroll_amount if scroll_amount not in (None, -1, 0) else 6))
     elif action == "scroll_up":
-        action, scroll_amount = "scroll", abs(int(scroll_amount or 5))
+        action, scroll_amount = "scroll", abs(int(scroll_amount if scroll_amount not in (None, -1, 0) else 6))
     else:
         action = _ACTION_ALIASES.get(action, action)
 
@@ -160,10 +161,10 @@ def desktop_automation(
             verified = False
             post_state: Dict[str, Any] = {}
 
-            if action in ("type", "paste", "hotkey", "key_press", "keypress", "copy") and (app or window_title):
+            if action in ("type", "paste", "type_element", "hotkey", "key_press", "keypress", "copy") and (app or window_title):
                 focus_err = ensure_target_window_focus(action, app, window_title)
                 if focus_err:
-                    return _err(focus_err)
+                    return _err(focus_err, focus_failed=True)
 
             if action == "elements":
                 result, verified, post_state = handle_elements(app)
@@ -173,9 +174,9 @@ def desktop_automation(
                 elif action == "click_mark":
                     out = handle_click_mark(mark_id, control_mode, clicks, button, app=app, text=text)
                 elif action == "click_control":
-                    out = handle_click_control(target, app, control_mode, clicks, button, mark_id=mark_id)
+                    out = handle_click_control(target, app, control_mode, clicks, button, mark_id=mark_id, text=text)
                 elif action == "type_element":
-                    out = handle_type_element(target, text, app, control_mode)
+                    out = handle_type_element(target, text, app, control_mode, mark_id=mark_id)
                 else:
                     out = _handle_click(action, x, y, button, clicks, control_mode, allow_ungrounded, coord_space=coord_space)
                 if not out.get("success"):
@@ -189,8 +190,6 @@ def desktop_automation(
                     return json.dumps(out)
                 result, verified, post_state = out["result"], bool(out.get("verified")), out.get("post_state", {})
             elif action == "paste":
-                if text is None:
-                    return _err("Text required for paste action")
                 out = handle_paste_action(text, app)
                 if not out.get("success"):
                     return json.dumps(out)
@@ -207,9 +206,10 @@ def desktop_automation(
                 post_state = clipboard_write(text)
                 result, verified = f"Wrote {len(str(text))} chars to clipboard", True
             elif action == "hotkey":
-                if not text:
-                    return _err("Key combination required for hotkey (e.g., 'ctrl+c')")
-                keys = [str(k).strip().lower() for k in text if str(k).strip()] if isinstance(text, (list, tuple)) else [k.strip().lower() for k in str(text).split("+") if k.strip()]
+                hk_text = text or target
+                if not hk_text:
+                    return _err("Key combination required for hotkey (pass text='ctrl+c' or similar)")
+                keys = [str(k).strip().lower() for k in hk_text if str(k).strip()] if isinstance(hk_text, (list, tuple)) else [k.strip().lower() for k in str(hk_text).split("+") if k.strip()]
                 hk_err = check_browser_hotkey_safety("+".join(keys))
                 if hk_err:
                     return json.dumps(hk_err)
@@ -271,10 +271,8 @@ def desktop_automation(
                 else:
                     return _err("start_x/start_y/end_x/end_y (or x/y) required for drag action")
             elif action == "scroll":
-                sx, sy = resolve_screen_coords(x, y, coord_space=coord_space) if (x is not None and y is not None) else (None, None)
-                amt = win32_scroll(scroll_amount, x=sx, y=sy)
-                result = f"Scrolled {amt} at ({sx}, {sy})" if (sx is not None and sy is not None) else f"Scrolled {amt}"
-                verified, post_state = True, {"scroll_amount": amt, "x": sx, "y": sy}
+                out = handle_scroll_action(scroll_amount, x, y, coord_space=coord_space)
+                result, verified, post_state = out["result"], bool(out.get("verified")), out.get("post_state", {})
             elif action == "wait":
                 secs = max(0.1, min(float(duration or 2.0), 30.0))
                 time.sleep(secs)

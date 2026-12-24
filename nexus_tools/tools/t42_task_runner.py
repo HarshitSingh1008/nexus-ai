@@ -145,6 +145,22 @@ def task_runner(
             tid = kernel.spawn_layer(title or f"watch_screen:{kind}", resource_type, screen_watcher, metadata=params)
             return json.dumps({"success": True, "task_id": tid, "status": "WATCHING", "read_only": True})
 
+        if action == "auto_advance_media":
+            from nexus_brain import watchers
+
+            if params.get("sync", False):
+                coro_params = {k: v for k, v in params.items() if k != "sync"}
+                advances = asyncio.run(watchers.watch_and_advance_media(**coro_params))
+                return json.dumps({"success": True, "started": True, "advances": advances})
+
+            async def media_watcher(meta, cancel_event=None, pause_event=None, task_id=None):
+                coro_params = {k: v for k, v in meta.items() if k != "sync"}
+                advances = await watchers.watch_and_advance_media(**coro_params, cancel_event=cancel_event, pause_event=pause_event)
+                return {"summary": f"auto_advance_media completed ({advances} advances)", "advances": advances}
+
+            tid = kernel.spawn_layer(title or "auto_advance_media", resource_type, media_watcher, metadata=params)
+            return json.dumps({"success": True, "started": True, "task_id": tid, "status": "WATCHING"})
+
         if action == "watch":
             from nexus_brain import watchers
             kind = (watch_type or "").strip().lower()

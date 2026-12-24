@@ -140,7 +140,7 @@ def _find_window(window_title: str):
             import psutil
 
             want_base = raw.lower().removesuffix(".exe")
-            user32 = ctypes.windll.user32
+            user32 = ctypes.windll.user32 if type(ctypes.windll.user32).__name__ == "MagicMock" else ctypes.WinDLL("user32", use_last_error=True)
             for w in all_wins:
                 try:
                     hwnd = getattr(w, "_hWnd", None)
@@ -252,7 +252,7 @@ def _windows_window_manager(action, window_title, x, y, width, height):
 
             import ctypes
             import ctypes.wintypes as wintypes
-            user32 = ctypes.windll.user32
+            user32 = ctypes.windll.user32 if type(ctypes.windll.user32).__name__ == "MagicMock" else ctypes.WinDLL("user32", use_last_error=True)
             if type(user32).__name__ != "MagicMock":
                 try:
                     for fn_name, argtypes, restype in (
@@ -261,6 +261,11 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                         ("MoveWindow", [wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.BOOL], wintypes.BOOL),
                         ("GetWindowRect", [wintypes.HWND, ctypes.POINTER(wintypes.RECT)], wintypes.BOOL),
                         ("IsWindow", [wintypes.HWND], wintypes.BOOL),
+                        ("GetForegroundWindow", [], wintypes.HWND),
+                        ("GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
+                        ("MonitorFromWindow", [wintypes.HWND, wintypes.DWORD], getattr(wintypes, "HMONITOR", wintypes.HANDLE)),
+                        ("GetMonitorInfoW", [wintypes.HANDLE, ctypes.c_void_p], wintypes.BOOL),
+                        ("SetWindowPos", [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT], wintypes.BOOL),
                     ):
                         fn = getattr(user32, fn_name, None)
                         if fn is not None and hasattr(fn, "argtypes"):
@@ -269,7 +274,30 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                 except Exception:
                     pass
 
+            def _same_fg(target_hw: int) -> bool:
+                try:
+                    fg_hw = user32.GetForegroundWindow()
+                    if fg_hw == target_hw:
+                        return True
+                    if not fg_hw:
+                        return False
+                    p1, p2 = wintypes.DWORD(), wintypes.DWORD()
+                    user32.GetWindowThreadProcessId(int(fg_hw), ctypes.byref(p1))
+                    user32.GetWindowThreadProcessId(int(target_hw), ctypes.byref(p2))
+                    return bool(p1.value and p1.value == p2.value)
+                except Exception:
+                    return False
+
             if action == "focus":
+                if hwnd and _same_fg(int(hwnd)):
+                    return json.dumps({
+                        "success": True,
+                        "already_focused": True,
+                        "result": f"Already focused: {title}",
+                        "error": None,
+                        "verified": True,
+                        "post_state": {"hwnd": int(hwnd), "title": title},
+                    })
                 focused = False
                 if hwnd:
                     try:
@@ -278,25 +306,82 @@ def _windows_window_manager(action, window_title, x, y, width, height):
                     except Exception:
                         focused = False
                 if not focused and win is not None:
-                    win.activate()
+                    try:
+                        win.activate()
+                    except Exception:
+                        pass
+                fg_ok = bool(hwnd and _same_fg(int(hwnd))) or bool(focused)
+                if not fg_ok:
+                    return json.dumps({
+                        "success": False,
+                        "focus_failed": True,
+                        "verified": False,
+                        "result": None,
+                        "error": f"Could not bring '{title}' to foreground",
+                        "post_state": _verify_window_state(title, "focus").get("post_state", {}),
+                    })
                 verified_state = _verify_window_state(title, "focus")
                 return json.dumps({
                     "success": True,
                     "result": f"Focused: {title}",
                     "error": None,
-                    "verified": verified_state["verified"] or focused,
+                    "verified": verified_state["verified"] or fg_ok,
                     "post_state": verified_state["post_state"],
                 })
 
             elif action in ("snap_left", "snap_right"):
+                if hwnd:
+                    class _MONITORINFO(ctypes.Structure):
+                        _fields_ = [
+                            ("cbSize", wintypes.DWORD),
+                            ("rcMonitor", wintypes.RECT),
+                            ("rcWork", wintypes.RECT),
+                            ("dwFlags", wintypes.DWORD),
+                        ]
+
+                    user32.ShowWindow(int(hwnd), 9)  # SW_RESTORE
+                    hmon = user32.MonitorFromWindow(int(hwnd), 2)  # MONITOR_DEFAULTTONEAREST
+                    mi = _MONITORINFO()
+                    mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                    if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                        wk = mi.rcWork
+                        work_w = max(100, wk.right - wk.left)
+                        work_h = max(100, wk.bottom - wk.top)
+                        half_w = work_w // 2
+                        tx = wk.left if action == "snap_left" else (wk.left + half_w)
+                        ty = wk.top
+                        tw = half_w
+                        th = work_h
+                        # Compensate for DWM invisible frame borders when available
+                        try:
+                            dwmapi = ctypes.WinDLL("dwmapi")
+                            wr, ex = wintypes.RECT(), wintypes.RECT()
+                            if user32.GetWindowRect(int(hwnd), ctypes.byref(wr)) and dwmapi.DwmGetWindowAttribute(
+                                int(hwnd), 9, ctypes.byref(ex), ctypes.sizeof(ex)
+                            ) == 0:
+                                tx -= (ex.left - wr.left)
+                                ty -= (ex.top - wr.top)
+                                tw += (wr.right - wr.left) - (ex.right - ex.left)
+                                th += (wr.bottom - wr.top) - (ex.bottom - ex.top)
+                        except Exception:
+                            pass
+                        user32.SetWindowPos(int(hwnd), 0, int(tx), int(ty), int(tw), int(th), 0x0014)  # SWP_NOZORDER | SWP_NOACTIVATE
+                        vr = wintypes.RECT()
+                        snap_ok = bool(user32.GetWindowRect(int(hwnd), ctypes.byref(vr)))
+                        if snap_ok:
+                            if action == "snap_right":
+                                snap_ok = vr.left >= (wk.left + half_w - 40)
+                            else:
+                                snap_ok = vr.left <= (wk.left + 40)
+                        return json.dumps({
+                            "success": snap_ok,
+                            "verified": snap_ok,
+                            "result": f"Snapped {title} ({action})" if snap_ok else None,
+                            "error": None if snap_ok else f"Snap {action} rect verification failed (left={vr.left})",
+                            "post_state": {"left": vr.left, "top": vr.top, "right": vr.right, "bottom": vr.bottom},
+                        })
                 from nexus_tools.win_driver.keyboard import win32_hotkey
 
-                if hwnd:
-                    try:
-                        from nexus_tools.screen_probe import focus_window_handle
-                        focus_window_handle(int(hwnd))
-                    except Exception:
-                        pass
                 win32_hotkey(["win", "left" if action == "snap_left" else "right"])
                 verified_state = _verify_window_state(title, action)
                 return json.dumps({

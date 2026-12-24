@@ -221,6 +221,7 @@ class ActionRiskClassifier:
             "recall": RiskLevel.READ_ONLY,
             "list_routines": RiskLevel.READ_ONLY,
             "watch_screen": RiskLevel.READ_ONLY,
+            "auto_advance_media": RiskLevel.REVERSIBLE_WRITE,
             "spawn": RiskLevel.REVERSIBLE_WRITE,
             "watch": RiskLevel.REVERSIBLE_WRITE,
             "pause": RiskLevel.REVERSIBLE_WRITE,
@@ -269,7 +270,8 @@ class ActionRiskClassifier:
         "delete", "delete_file", "delete_dir", "rmdir", "remove", "wipe",
     }
     _DELETE_CMD_RE = re.compile(
-        r"\b(?:del|erase|rd|rmdir|remove-item|rm|format|diskpart)\b",
+        r"\b(?:del|erase|rd|rmdir|remove-item|rm|format|diskpart)\b|"
+        r"\bgit\s+(?:push\s+.*(?:-f|--force)|reset\s+--hard|clean\s+.*-[a-z]*f|branch\s+.*-D)\b",
         re.IGNORECASE,
     )
 

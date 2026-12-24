@@ -303,3 +303,134 @@ async def watch_screen_text(
             return text[-4000:]
         await asyncio.sleep(max(0.05, poll_s))
 
+
+def _sample_shorts_red_progress(region=None) -> Optional[float]:
+    """Sample bottom progress-bar strip for active YouTube red pixels (R>180, G<65, B<65)."""
+    try:
+        from PIL import ImageGrab
+
+        if region and len(region) == 4:
+            left, top, right, bottom = [int(v) for v in region]
+        else:
+            from nexus_tools.screen_probe import get_foreground_window
+
+            fg = get_foreground_window() or {}
+            r = fg.get("rect") or {}
+            if not all(k in r for k in ("left", "top", "right", "bottom")):
+                return None
+            left, top, right, bottom = int(r["left"]), int(r["top"]), int(r["right"]), int(r["bottom"])
+        if right - left < 120 or bottom - top < 120:
+            return None
+        strip_top = max(top, bottom - 12)
+        img = ImageGrab.grab(bbox=(left, strip_top, right, bottom)).convert("RGB")
+        w, h = img.size
+        px = img.load()
+        red_cols = 0
+        for x in range(w):
+            if any(px[x, y][0] > 180 and px[x, y][1] < 65 and px[x, y][2] < 65 for y in range(h)):
+                red_cols += 1
+        return max(0.0, min(1.0, red_cols / max(1, w)))
+    except Exception:
+        return None
+
+
+def _probe_media_progress(region=None) -> Optional[float]:
+    """Read media progress [0.0..1.0] via UIA Slider/time text or Shorts red progress bar."""
+    try:
+        from nexus_tools.screen_probe import list_foreground_controls
+
+        ctrls = list_foreground_controls(max_items=40, include_text=True).get("controls", [])
+        for c in ctrls:
+            role = str(c.get("type") or "").lower()
+            if role in ("slider", "progressbar"):
+                val = str(c.get("value") or c.get("name") or "")
+                m = re.search(r"(\d+):(\d{2})\s*/\s*(\d+):(\d{2})", val)
+                if m:
+                    cur = int(m.group(1)) * 60 + int(m.group(2))
+                    tot = int(m.group(3)) * 60 + int(m.group(4))
+                    if tot > 0:
+                        return max(0.0, min(1.0, cur / tot))
+                pct = re.search(r"(\d+(?:\.\d+)?)\s*%", val)
+                if pct:
+                    return max(0.0, min(1.0, float(pct.group(1)) / 100.0))
+    except Exception:
+        pass
+    return _sample_shorts_red_progress(region=region)
+
+
+async def watch_and_advance_media(
+    app: str = "",
+    max_items: int = 20,
+    poll_s: float = 0.4,
+    cooldown_s: float = 3.5,
+    min_elapsed_s: float = 3.0,
+    timeout_s: Optional[float] = None,
+    region=None,
+    cancel_event: Optional[asyncio.Event] = None,
+    pause_event: Optional[asyncio.Event] = None,
+    progress_fn=None,
+    advance_fn=None,
+    fg_check_fn=None,
+) -> int:
+    """Watch media playback progress and advance only at end-of-video (>=96% or loop wrap)."""
+    started = time.monotonic()
+    last_advance_at = started - cooldown_s  # first item must still wait >=min_elapsed_s unless progress already advanced
+    first_seen_at = started
+    prev_max_progress = 0.0
+    advances = 0
+
+    def _default_fg_ok() -> bool:
+        try:
+            from nexus_tools.screen_probe import get_foreground_window
+
+            proc = str((get_foreground_window() or {}).get("process") or "").lower()
+            if app:
+                return app.lower().removesuffix(".exe") in proc
+            return any(b in proc for b in ("chrome", "msedge", "firefox", "brave"))
+        except Exception:
+            return True
+
+    def _default_advance() -> None:
+        from nexus_tools.win_driver.keyboard import press_key
+
+        press_key("down")
+
+    while advances < max(1, int(max_items)):
+        if await _pause(pause_event, cancel_event):
+            raise asyncio.CancelledError
+        try:
+            from nexus_tools.win_driver.errors import is_input_cancelled
+
+            if is_input_cancelled():
+                break
+        except Exception:
+            pass
+        if timeout_s is not None and (time.monotonic() - started) >= timeout_s:
+            break
+
+        fg_ok = bool(fg_check_fn()) if fg_check_fn is not None else await asyncio.to_thread(_default_fg_ok)
+        if not fg_ok:
+            await asyncio.sleep(max(0.1, poll_s))
+            continue
+
+        prog = await asyncio.to_thread(progress_fn, region) if progress_fn is not None else await asyncio.to_thread(_probe_media_progress, region)
+        now = time.monotonic()
+        if prog is not None:
+            prog = max(0.0, min(1.0, float(prog)))
+            since_last = now - last_advance_at
+            since_start = now - first_seen_at
+            is_end = prog >= 0.96
+            is_loop_wrap = prev_max_progress >= 0.72 and prog <= 0.18
+            if prog > prev_max_progress:
+                prev_max_progress = prog
+            if (is_end or is_loop_wrap) and since_last >= max(min_elapsed_s, cooldown_s) and since_start >= min_elapsed_s and prev_max_progress >= 0.72:
+                if advance_fn is not None:
+                    await asyncio.to_thread(advance_fn)
+                else:
+                    await asyncio.to_thread(_default_advance)
+                advances += 1
+                prev_max_progress = 0.0
+                last_advance_at = time.monotonic()
+        await asyncio.sleep(max(0.05, poll_s))
+    return advances
+

@@ -196,8 +196,12 @@ class UIAWorker:
             except Exception as e:
                 logger.error(f"UIAWorker loop error: {e}", exc_info=True)
         
-        # Cleanup COM
+        # Cleanup COM (release COM pointers BEFORE CoUninitialize to prevent foreign-thread Release() AV)
+        self._iu = None
+        self._mod = None
         try:
+            import gc
+            gc.collect()
             if self._coinitialized:
                 import comtypes
                 comtypes.CoUninitialize()
@@ -304,9 +308,9 @@ class UIAWorker:
         except psutil.Error:
             pass
         
-        # Get window rect
+        # Get window rect (private WinDLL avoids pygetwindow LP_RECT argtypes collision)
         rect = w.RECT()
-        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        ctypes.WinDLL("user32").GetWindowRect(hwnd, ctypes.byref(rect))
         
         self._last_foreground_hwnd = hwnd
         self._last_foreground_title = title
@@ -368,14 +372,28 @@ class UIAWorker:
         
         # Find all descendants (bounded by wall-clock budget for heavy browser DOMs)
         t_start = time.perf_counter()
-        deadline = t_start + 2.5
+        deadline = t_start + 1.6
         elements = root.FindAll(self._mod.TreeScope_Descendants, final_cond)
         length = elements.Length
+        # Wake Chromium's lazy renderer accessibility tree if only browser chrome was returned
+        if 0 < length <= 25:
+            try:
+                has_doc = any(
+                    elements.GetElement(j).CurrentControlType == self._mod.UIA_DocumentControlTypeId
+                    for j in range(length)
+                )
+                if not has_doc:
+                    time.sleep(0.35)
+                    elements = root.FindAll(self._mod.TreeScope_Descendants, final_cond)
+                    length = elements.Length
+            except Exception:
+                pass
         walker = self._iu.ControlViewWalker
+        collect_limit = max(max_items * 2, 100)
 
         controls = []
         for i in range(length):
-            if len(controls) >= max_items or time.perf_counter() >= deadline:
+            if len(controls) >= collect_limit or time.perf_counter() >= deadline:
                 break
             el = elements.GetElement(i)
             if not el:
@@ -458,7 +476,14 @@ class UIAWorker:
                 
             except Exception:
                 continue
-        
+
+        if len(controls) > max_items:
+            # Keep high-signal interactive controls (dialogs/inputs/buttons/tabs) within max_items
+            priority_types = {"Edit", "ComboBox", "Button", "CheckBox", "RadioButton", "TabItem", "MenuItem"}
+            prio = [c for c in controls if c.get("type") in priority_types or c.get("automationId") != "RootWebArea"]
+            rest = [c for c in controls if c not in prio]
+            controls = (prio + rest)[:max_items]
+
         return {"controls": controls, "count": len(controls)}
     
     def _do_invoke_control(self, target: str, app: str, control_type: str) -> Dict[str, Any]:
@@ -606,14 +631,42 @@ class UIAWorker:
             ctype_id = el.CurrentControlType
             raw_name = el.CurrentName or ""
             name = self._annotate_element_name(el, raw_name, ctype_id)
+            auto_id = el.CurrentAutomationId or ""
             aria_role = ""
+            aria_props = ""
             try:
-                aria_role = str(getattr(el, "CurrentAriaRole", "") or "").strip()
+                aria_role = str(getattr(el, "CurrentAriaRole", "") or el.GetCurrentPropertyValue(30101) or "").strip()
             except Exception:
                 aria_role = ""
+            try:
+                aria_props = str(getattr(el, "CurrentAriaProperties", "") or el.GetCurrentPropertyValue(30102) or "").strip()
+            except Exception:
+                aria_props = ""
+
             is_editable = ctype_id in (self._mod.UIA_EditControlTypeId, self._mod.UIA_ComboBoxControlTypeId)
-            if not is_editable and aria_role.lower() in ("textbox", "searchbox", "combobox"):
+            if not is_editable and aria_role.lower() in ("textbox", "searchbox", "combobox", "spinbutton"):
                 is_editable = True
+            if not is_editable and ctype_id == self._mod.UIA_DocumentControlTypeId and auto_id != "RootWebArea":
+                if "multiline=true" in aria_props.lower():
+                    is_editable = True
+                else:
+                    try:
+                        import ctypes.wintypes as wt
+
+                        vp_obj = el.GetCurrentPattern(self._mod.UIA_ValuePatternId)
+                        if vp_obj:
+                            vp = vp_obj.QueryInterface(self._mod.IUIAutomationValuePattern)
+                            if not vp.CurrentIsReadOnly:
+                                r = el.CurrentBoundingRectangle
+                                el_area = max(0.0, (r.right - r.left) * (r.bottom - r.top)) if r else 0.0
+                                fg_hwnd = ctypes.WinDLL("user32").GetForegroundWindow()
+                                fg_r = wt.RECT()
+                                ctypes.WinDLL("user32").GetWindowRect(fg_hwnd, ctypes.byref(fg_r))
+                                fg_area = max(1.0, float((fg_r.right - fg_r.left) * (fg_r.bottom - fg_r.top)))
+                                if 0.0 < el_area < (0.65 * fg_area):
+                                    is_editable = True
+                    except Exception:
+                        pass
             if not is_editable and ctype_id not in (
                 self._mod.UIA_DocumentControlTypeId,
                 self._mod.UIA_WindowControlTypeId,
@@ -634,7 +687,7 @@ class UIAWorker:
                 "role": self._control_type_name(ctype_id),
                 "ariaRole": aria_role,
                 "editable": bool(is_editable),
-                "automationId": el.CurrentAutomationId or "",
+                "automationId": auto_id,
                 "isPassword": bool(el.CurrentIsPassword),
             }
         except Exception:
@@ -660,6 +713,20 @@ class UIAWorker:
             return {"success": False, "error": "Could not locate UIA element for direct invoke"}
 
         role = str(ctrl.get("type") or ctrl.get("control_type") or "").lower()
+        if role == "checkbox":
+            try:
+                pattern_obj = el.GetCurrentPattern(self._mod.UIA_TogglePatternId)
+                if pattern_obj:
+                    tp = pattern_obj.QueryInterface(self._mod.IUIAutomationTogglePattern)
+                    before_st = tp.CurrentToggleState
+                    tp.Toggle()
+                    time.sleep(0.04)
+                    after_st = tp.CurrentToggleState
+                    if after_st != before_st:
+                        return {"success": True, "pattern": "TogglePattern", "result": f"Toggled '{ctrl.get('name', '')}'"}
+                    return {"success": False, "error": "TogglePattern did not change CheckBox state"}
+            except Exception:
+                pass
         if role == "tabitem":
             try:
                 pattern_obj = el.GetCurrentPattern(self._mod.UIA_SelectionItemPatternId)

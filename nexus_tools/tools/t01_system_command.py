@@ -52,7 +52,49 @@ ALLOWED_COMMANDS: Dict[str, Dict[str, Any]] = {
     "powershell": {"flags": ["-Command", "-c"], "desc": "PowerShell"},
     "start":  {"flags": [], "desc": "Start application (Windows)"},
     "open":   {"flags": [], "desc": "Open file/app (macOS)"},
+    # Developer tooling (non-destructive scope)
+    "git":    {"flags": [], "desc": "Git version control (safe subcommands)"},
+    "pytest": {"flags": [], "desc": "Run pytest test suite"},
+    "python": {"flags": [], "desc": "Run Python script or module"},
+    "python3": {"flags": [], "desc": "Run Python 3 script or module"},
+    "py":     {"flags": [], "desc": "Run Python launcher script or module"},
 }
+
+_ALLOWED_GIT_SUBCOMMANDS = frozenset({
+    "status", "diff", "log", "branch", "checkout", "switch",
+    "add", "commit", "init", "show", "rev-parse", "rev-list",
+    "config", "ls-files", "tag", "stash",
+})
+_BLOCKED_GIT_RE = re.compile(
+    r"(?:^|\s)(?:push\s+.*(?:-f|--force)|reset\s+--hard|clean\s+.*-[a-z]*f|"
+    r"branch\s+.*-D|filter-branch|rebase)\b",
+    re.IGNORECASE,
+)
+
+
+def _validate_dev_command(command: str, args: List[str]) -> Optional[str]:
+    """Enforce non-destructive scope for git/python/pytest."""
+    joined = " ".join(str(a) for a in args)
+    if command == "git":
+        sub = ""
+        i = 0
+        while i < len(args):
+            tok = str(args[i]).strip()
+            if tok == "-C" and i + 1 < len(args):
+                i += 2
+                continue
+            if not tok.startswith("-"):
+                sub = tok.lower()
+                break
+            i += 1
+        if not sub or sub not in _ALLOWED_GIT_SUBCOMMANDS:
+            return f"Git subcommand '{sub or '(none)'}' is not in the safe developer whitelist."
+        if _BLOCKED_GIT_RE.search(joined):
+            return f"Destructive git operation blocked: {joined}"
+    elif command in ("python", "python3", "py", "pytest"):
+        if _DANGEROUS_SHELL_RE.search(joined):
+            return f"Disallowed destructive operation in {command} arguments: {joined}"
+    return None
 
 # Shell-wrapper bodies are deliberately narrow: a model may ask for a simple
 # PowerShell/cmd one-liner, but not for destructive or chainable shell payloads.
@@ -266,7 +308,18 @@ def run_system_command(
     cmd_info = ALLOWED_COMMANDS[command]
     allowed_flags = cmd_info["flags"]
     args = args or []
-    
+
+    is_dev_cmd = command in ("git", "pytest", "python", "python3", "py")
+    if is_dev_cmd:
+        dev_err = _validate_dev_command(command, [str(a) for a in args])
+        if dev_err:
+            return json.dumps({
+                "success": False,
+                "result": None,
+                "error": dev_err,
+                "returncode": -1,
+            })
+
     # Validate flags
     is_shell_wrapper = command in ("powershell", "cmd")
     for idx, arg in enumerate(args):
@@ -303,7 +356,7 @@ def run_system_command(
                 "error": f"Path traversal detected in argument: {arg_str}",
                 "returncode": -1,
             })
-        if not is_shell_wrapper and command != "explorer":
+        if not is_shell_wrapper and not is_dev_cmd and command != "explorer":
             if arg_str.startswith("/") or (":" in arg_str and not (len(arg_str) >= 2 and arg_str[0].isalpha() and arg_str[1] == ":")):
                 return json.dumps({
                     "success": False,
@@ -329,6 +382,10 @@ def run_system_command(
                         "returncode": -1,
                     })
             cmd_list = ["cmd", "/c", "echo"] + [str(a) for a in args]
+        elif command == "pytest":
+            cmd_list = [sys.executable, "-m", "pytest"] + [str(a) for a in args]
+        elif command in ("python", "python3", "py"):
+            cmd_list = [sys.executable] + [str(a) for a in args]
         else:
             cmd_list = [command] + [str(a) for a in args]
         safe_env = {

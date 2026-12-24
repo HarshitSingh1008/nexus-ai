@@ -618,6 +618,12 @@ def main():
                     asyncio.run(kernel.shutdown())
             except Exception:
                 pass
+            try:
+                from nexus_ui.agent_cursor import get_agent_cursor
+
+                get_agent_cursor().shutdown()
+            except Exception:
+                pass
             from nexus_memory.memory_store import get_memory_store
             try:
                 asyncio.run(get_memory_store().distill_and_delete_session())

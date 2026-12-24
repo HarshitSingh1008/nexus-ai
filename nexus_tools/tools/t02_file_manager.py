@@ -402,15 +402,40 @@ def file_manager(
             pattern = pattern or "*"
             try:
                 results = []
-                for i, entry in enumerate(p.rglob(pattern)):
-                    if i >= MAX_SEARCH_RESULTS:
-                        break
-                    results.append({
-                        "name": entry.name,
-                        "path": str(entry.relative_to(p)),
-                        "type": "directory" if entry.is_dir() else "file",
-                        "size_bytes": entry.stat().st_size if entry.is_file() else 0,
-                    })
+                is_glob = any(ch in pattern for ch in "*?[") and " " not in pattern and "(" not in pattern
+                if is_glob or pattern == "*":
+                    for i, entry in enumerate(p.rglob(pattern)):
+                        if i >= MAX_SEARCH_RESULTS:
+                            break
+                        results.append({
+                            "name": entry.name,
+                            "path": str(entry.relative_to(p)),
+                            "type": "directory" if entry.is_dir() else "file",
+                            "size_bytes": entry.stat().st_size if entry.is_file() else 0,
+                        })
+                if not results and pattern != "*":
+                    needle = pattern.lower()
+                    for entry in p.rglob("*"):
+                        if len(results) >= MAX_SEARCH_RESULTS:
+                            break
+                        if not entry.is_file() or entry.suffix.lower() in BINARY_EXTENSIONS:
+                            continue
+                        try:
+                            if entry.stat().st_size > 2 * 1024 * 1024:
+                                continue
+                            txt = entry.read_text(encoding=encoding, errors="replace")
+                        except OSError:
+                            continue
+                        for lineno, line in enumerate(txt.splitlines(), start=1):
+                            if needle in line.lower():
+                                results.append({
+                                    "name": entry.name,
+                                    "path": str(entry.relative_to(p)),
+                                    "type": "content_match",
+                                    "line": lineno,
+                                    "snippet": line.strip()[:160],
+                                })
+                                break
                 
                 return json.dumps({
                     "success": True,

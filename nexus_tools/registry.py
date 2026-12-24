@@ -60,7 +60,7 @@ CANONICAL_LLM_TOOLS: Tuple[str, ...] = (
 )
 _VALID_TOOL_ACTIONS: Dict[str, Tuple[str, ...]] = {
     "task_runner": (
-        "spawn", "watch", "watch_screen", "status", "pause", "resume", "cancel", "recall",
+        "spawn", "watch", "watch_screen", "auto_advance_media", "status", "pause", "resume", "cancel", "recall",
         "list_routines", "compile_routine", "run_routine", "delete_routine",
         "sandbox_start", "sandbox_stop",
     ),

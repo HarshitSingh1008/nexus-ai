@@ -62,7 +62,7 @@ def apply_privacy_masks(image, *, excluded_apps=None, target_hwnd=None, target_a
                 import ctypes
                 import psutil
 
-                user32 = ctypes.windll.user32
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
 
                 def enum_handler(hwnd, _):
                     try:
@@ -90,7 +90,7 @@ def apply_privacy_masks(image, *, excluded_apps=None, target_hwnd=None, target_a
                 import ctypes
 
                 rect = ctypes.wintypes.RECT()
-                if ctypes.windll.user32.GetWindowRect(int(target_hwnd), ctypes.byref(rect)):
+                if ctypes.WinDLL("user32", use_last_error=True).GetWindowRect(int(target_hwnd), ctypes.byref(rect)):
                     draw.rectangle((0, 0, result.width, result.height), fill="black")
                     original = pil_image.copy().convert("RGB")
                     x0, y0 = max(0, rect.left), max(0, rect.top)
@@ -116,6 +116,11 @@ def _compute_iou(box1: Tuple[int, int, int, int], box2: Tuple[int, int, int, int
     return inter / union if union > 0 else 0.0
 
 
+def _sort_controls_row_major(controls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Sort controls top-to-bottom in 40px vertical bands, then left-to-right."""
+    return sorted(controls, key=lambda c: (int(c.get("cy", 0)) // 40, int(c.get("cx", 0))))
+
+
 def build_set_of_mark(max_elements: int = 40) -> Dict[str, Any]:
     """Build a Set-of-Mark (SoM) for the current foreground window."""
     if sys.platform != "win32":
@@ -137,6 +142,21 @@ def build_set_of_mark(max_elements: int = 40) -> Dict[str, Any]:
             and ctrl.get("height", 0) > 0
             and str(ctrl.get("type", "")).lower() in interactive_types
         ]
+        hyperlink_names = {
+            str(c.get("name", "")).strip().lower()
+            for c in interactive_controls
+            if str(c.get("type", "")).lower() == "hyperlink" and str(c.get("name", "")).strip()
+        }
+        if hyperlink_names:
+            interactive_controls = [
+                c for c in interactive_controls
+                if not (
+                    str(c.get("type", "")).lower() == "listitem"
+                    and str(c.get("name", "")).strip().lower() in hyperlink_names
+                )
+            ]
+        # Sort top-to-bottom in 40px vertical bands, then left-to-right for sequential shelf/grid IDs
+        interactive_controls = _sort_controls_row_major(interactive_controls)
         hwnd = uia_get_foreground_window().get("hwnd", 0)
         ocr_boxes = []
         if len(interactive_controls) < 5:
@@ -210,11 +230,12 @@ def find_mark_by_id(mark_id: int) -> Optional[Dict[str, Any]]:
 
 def update_mark_cache_from_controls(controls: List[Dict[str, Any]], hwnd: int = 0) -> List[Dict[str, Any]]:
     """Refresh _MARK_CACHE from a compact UIA controls list (returns the new mark elements)."""
+    sorted_controls = _sort_controls_row_major(
+        [c for c in controls if "cx" in c and "cy" in c]
+    )
     elements: List[Dict[str, Any]] = []
     with _MARK_CACHE._lock:
-        for idx, ctrl in enumerate(controls, start=1):
-            if "cx" not in ctrl or "cy" not in ctrl:
-                continue
+        for idx, ctrl in enumerate(sorted_controls, start=1):
             elements.append({
                 "id": idx,
                 "name": ctrl.get("name", ""),
@@ -234,7 +255,7 @@ def update_mark_cache_from_controls(controls: List[Dict[str, Any]], hwnd: int = 
         _MARK_CACHE.timestamp = time.time()
         if hwnd:
             _MARK_CACHE.foreground_hwnd = hwnd
-        _MARK_CACHE.uia_controls = list(controls)
+        _MARK_CACHE.uia_controls = list(sorted_controls)
     return elements
 
 

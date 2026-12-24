@@ -333,7 +333,20 @@ def build_system_instruction() -> str:
             "NEVER tell the user a click, message send, or tab close succeeded unless `post_state` (`clicked_element`, "
             "`focused_after`, `title_after`) or your next `EYE` frame confirms the intended target changed. "
             "If a tool returns `success: false`, tell the user what failed or immediately try an alternate tool/method (e.g., `screen_probe` + `desktop_automation`).\n"
-            "- Always complete multi-step GUI workflows end-to-end: observe screen -> execute click/drag/type/copy/paste -> verify."
+            "- Always complete multi-step GUI workflows end-to-end: observe screen -> execute click/drag/type/copy/paste -> verify.\n"
+            "- DEVELOPER & BATCH FILE WORKFLOWS: For local project tasks (`pytest`, `git`, or batch CSV/file-organization scripts), "
+            "run `python` / `pytest` / `git` via `run_system_command` one command at a time (never chain with `&&` or `;`; "
+            "note `python_interpreter` has NO disk/file `open()` access, so to process local files/CSVs with Python, write a script via `file_manager` and run `python <script>` via `run_system_command`). "
+            "For `pytest` or code-fix tasks, always re-run `pytest` after editing files to verify all tests pass.\n"
+            "- BROWSER SCROLL, SELECT & EXTRACTION: To read off-screen content on the currently open browser page, scroll with `desktop_automation` "
+            "and read the visible window with `screen_probe(action='ocr')` or `EYE` — never try to fetch `localhost` via `web_tools`. "
+            "If a scrolled page view looks blank (spacer), keep scrolling down until you see content or the page bottom. "
+            "For `<select>` dropdowns, use `desktop_automation(action='type_element', target='<label>', text='<option>')`. "
+            "To replace existing text in an input box, click it, send `hotkey(text='ctrl+a')`, then `key_press(text='backspace')`, then `type`. "
+            "After any click that changes the UI (such as dismissing a modal/banner or switching tabs), NEVER reuse old mark IDs from before the click — always read the updated `mark_id` from `post_state.active_controls` (or `available_marks` on error). "
+            "Before saying a requested button, link, or control does not exist on the screen, ALWAYS call `screen_probe(action='set_of_mark')` first to inspect live UIA controls. "
+            "When clicking a specific numbered item in a shelf or grid (e.g., '3rd short', '4th video'), ALWAYS call `screen_probe(action='set_of_mark')` first and use `click_mark` (NEVER guess raw `(x, y)` coordinates across thumbnails), and verify `title_after` or your next `EYE` frame before claiming the intended video opened.\n"
+            "- MEDIA AUTO-ADVANCE: When the user asks to auto-scroll/advance after each Short or video finishes, call `task_runner(action='auto_advance_media')` — NEVER fake a continuous loop with a single blind scroll, and never claim continuous auto-scrolling is active unless `task_runner` returned `started=True`."
         ),
         _build_screen_coordinate_policy(),
         f"CURRENT LOCAL DATE/TIME/TIMEZONE: {when}",
