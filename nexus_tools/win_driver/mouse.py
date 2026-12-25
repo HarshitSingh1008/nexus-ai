@@ -83,8 +83,11 @@ def win32_click_at(
             time.sleep(0.01)
 
         if restore_cursor and orig_pos:
-            set_last_synthetic_cursor(orig_pos[0], orig_pos[1])
-            user32.SetCursorPos(orig_pos[0], orig_pos[1])
+            from nexus_ui.cursor_controller import CursorController
+            cur_pt = w.POINT()
+            if not user32.GetCursorPos(ctypes.byref(cur_pt)) or CursorController.should_restore_parked_pos(cur_pt.x, cur_pt.y, int(x), int(y)):
+                set_last_synthetic_cursor(orig_pos[0], orig_pos[1])
+                user32.SetCursorPos(orig_pos[0], orig_pos[1])
         clear_last_synthetic_cursor()
 
 

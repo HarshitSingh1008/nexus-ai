@@ -12,6 +12,12 @@ from nexus_brain.api_key_pool import ApiKeyPool, reset_api_key_pool
 from nexus_brain.thinking_executor import ThinkingExecutor
 
 
+@pytest.fixture(autouse=True)
+def _restore_api_key_pool():
+    yield
+    reset_api_key_pool()
+
+
 def test_primary_perday_rotates_to_slot2_on_same_model():
     pool = reset_api_key_pool([
         ("GEMINI_API_KEY", "secret-key-alpha-1111"),
@@ -100,3 +106,33 @@ def test_zero_raw_keys_in_logs_or_errors(caplog):
     assert "key_slot=1" in caplog.text
     assert raw_secret not in caplog.text
     assert pool.detected_env_names() == ["GEMINI_API_KEY"]
+
+
+def test_cooled_down_slot_model_is_never_retried():
+    pool = reset_api_key_pool([("GEMINI_API_KEY", "secret-key-alpha-1111")])
+    calls = 0
+
+    def fake_factory(api_key: str):
+        nonlocal calls
+        calls += 1
+        client = MagicMock()
+        client.models.generate_content.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED PerDay")
+        return client
+
+    with pytest.raises(RuntimeError):
+        pool.run_with_key_failover(
+            lambda _s, c: c.models.generate_content(model="gemini-2.5-flash", contents="hi"),
+            model="gemini-2.5-flash",
+            client_factory=fake_factory,
+        )
+    assert calls == 1
+    assert not pool.is_slot_model_available(1, "gemini-2.5-flash")
+
+    # Second call during cooldown must skip slot 1 completely (0 factory calls)
+    with pytest.raises(RuntimeError, match="cooled down"):
+        pool.run_with_key_failover(
+            lambda _s, c: c.models.generate_content(model="gemini-2.5-flash", contents="hi"),
+            model="gemini-2.5-flash",
+            client_factory=fake_factory,
+        )
+    assert calls == 1

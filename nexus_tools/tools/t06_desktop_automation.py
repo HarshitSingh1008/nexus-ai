@@ -52,6 +52,13 @@ def _get_desktop_control_mode() -> str:
     except Exception:
         return "drive"
 
+def _normalize_key_name(k: str) -> str:
+    s = str(k or "").strip().lower()
+    return {
+        "return": "enter", "escape": "esc", "pgdn": "pagedown", "page_down": "pagedown",
+        "pgup": "pageup", "page_up": "pageup", "spacebar": "space",
+    }.get(s, s)
+
 def _err(msg: str, **extra: Any) -> str:
     return json.dumps({"success": False, "result": None, "error": msg, "verified": False, "post_state": {}, **extra})
 
@@ -72,6 +79,7 @@ def desktop_automation(
     clip_to_rect: Optional[List[int]] = None, cursor_speed: Optional[str] = None,
     text_color: Optional[str] = None, bg_color: Optional[str] = None, border_color: Optional[str] = None,
     font_size: Optional[int] = None, active_border: Optional[bool] = None, key: Optional[str] = None,
+    keys: Optional[Any] = None, combo: Optional[Any] = None,
     step_ms: int = 5, clear_first: bool = False,
 ) -> str:
     """Control mouse, keyboard, clipboard, windows, and UIA controls on Windows.
@@ -191,25 +199,27 @@ def desktop_automation(
                 post_state = clipboard_write(text)
                 result, verified = f"Wrote {len(str(text))} chars to clipboard", True
             elif action == "hotkey":
-                hk_text = text or target
+                hk_text = keys if keys is not None else (combo if combo is not None else (key if key is not None else (text or target)))
                 if not hk_text:
-                    return _err("Key combination required for hotkey (pass text='ctrl+c' or similar)")
-                keys = [str(k).strip().lower() for k in hk_text if str(k).strip()] if isinstance(hk_text, (list, tuple)) else [k.strip().lower() for k in str(hk_text).split("+") if k.strip()]
-                hk_err = check_browser_hotkey_safety("+".join(keys))
+                    return _err("Key combination required for hotkey (pass text/key/keys/combo='ctrl+c')")
+                raw_keys = list(hk_text) if isinstance(hk_text, (list, tuple)) else str(hk_text).split("+")
+                norm_keys = [_normalize_key_name(k) for k in raw_keys if str(k).strip()]
+                hk_err = check_browser_hotkey_safety("+".join(norm_keys))
                 if hk_err:
                     return json.dumps(hk_err)
                 if sys.platform == "win32":
                     try:
-                        _sp.win32_hotkey(keys)
+                        _sp.win32_hotkey(norm_keys)
                     except UIPIBlockedError as uipi_err:
                         return _err(str(uipi_err), uipi_blocked=True, input_dropped=True)
                     except Exception:
-                        pyautogui.hotkey(*keys)
+                        pyautogui.hotkey(*norm_keys)
                 else:
-                    pyautogui.hotkey(*keys)
-                result, verified, post_state = f"Pressed: {'+'.join(keys)}", True, {"keys": keys}
+                    pyautogui.hotkey(*norm_keys)
+                result, verified, post_state = f"Pressed: {'+'.join(norm_keys)}", True, {"keys": norm_keys}
             elif action in ("key_press", "keypress"):
-                kp = (text or target or "").strip().lower()
+                kp_src = key if key is not None else (combo if combo is not None else (keys[0] if isinstance(keys, (list, tuple)) and keys else (keys or text or target)))
+                kp = _normalize_key_name(str(kp_src or ""))
                 if not kp:
                     return _err("Key name required for key_press")
                 kp_err = check_browser_hotkey_safety(kp)

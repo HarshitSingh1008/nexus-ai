@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from websockets.exceptions import ConnectionClosed
 
 from nexus_brain.live_audio import LiveAudioMixin
+from nexus_brain.live_audio_output import LiveAudioOutput
 from nexus_brain.live_config import (
     BLOCKING_TOOLS, LOCAL_FUNCTION_TOOLS, NON_BLOCKING_TOOLS, TOOL_DESCRIPTIONS,
     VALID_STATES, LiveRuntimeConfig, LiveSessionCallbacks, LiveToolMixin,
@@ -89,38 +90,20 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
         self._capture_owner = False
         self._mic_frame_queue: Optional[asyncio.Queue] = None
 
-        # Callback-driven PCM output; Live audio arrives as mono 24 kHz int16.
-        self._pcm_buf = bytearray()
-        self._buf_lock = threading.Lock()
-        self._playback_generation = 0
-        self._priming = True
-        self._turn_audio_done = False
-        self._callback_active_audio = False
-        self._output_sample_rate = 24000
-        self._prebuffer_bytes = int(24000 * 0.08) * 2
-        self._output_stream = output_stream
-        self._owns_output_stream = output_stream is None
-        self._last_barge_ms = 0.0
-
-        # Vision watch flags (Upgrade #4: EYE frame diffing + rollover)
-        self._vision_watch = False
-        self._vision_watch_enabled = False
-        self._eye_muted_by_user = False
-        self._video_session_started_at: Optional[float] = None
-        self._last_sent_thumbnail: Optional[Any] = None
-        self._user_text = ""
-        self._assistant_text = ""
-        self._output_turn_started = False
-        self._current_user_prompt = ""
+        # Dedicated jitter-free PCM output (24 kHz int16 -> native rate float32).
+        self._pcm_buf, self._buf_lock = bytearray(), threading.Lock()
+        self._playback_generation, self._priming, self._turn_done, self._turn_audio_done = 0, True, False, False
+        self._callback_active_audio, self._output_sample_rate, self._prebuffer_bytes = False, 24000, int(24000 * 0.08) * 2
+        self._output_stream, self._owns_output_stream, self._last_barge_ms = output_stream, output_stream is None, 0.0
+        self._audio_out = LiveAudioOutput(on_played_audio=lambda pcm: self._emit("on_audio_output", pcm), on_turn_finished=self._on_audio_turn_finished)
+        self._vision_watch, self._vision_watch_enabled, self._eye_muted_by_user = False, False, False
+        self._video_session_started_at, self._last_sent_thumbnail = None, None
+        self._user_text, self._assistant_text, self._output_turn_started, self._current_user_prompt = "", "", False, ""
         self._turn_tool_history: list[Dict[str, Any]] = []
-        self._turn_nudge_count = 0
-        self._total_nudges_used = 0
-        self._verifier_task: Optional[asyncio.Task] = None
-        self._last_input_transcript = ""
+        self._task_progress: Dict[str, Any] = {"active": False, "phase": "IDLE", "step_current": 0, "step_total": 0, "current_tool": "", "label": "READY", "can_abort": False}
+        self._turn_nudge_count, self._total_nudges_used, self._verifier_task, self._last_input_transcript = 0, 0, None, ""
         self._memory_tasks: set[asyncio.Task] = set()
-        self._offline = False
-        self._last_mono_tick = time.monotonic()
-        self._last_wall_tick = time.time()
+        self._offline, self._last_mono_tick, self._last_wall_tick = False, time.monotonic(), time.time()
 
     # ── Small callback helpers ─────────────────────────────────────────────────
 
@@ -192,6 +175,14 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
                 )
                 logger.warning("%s; dropping session for reconnect", reason)
                 self._resumption_handle = None
+                try:
+                    from nexus_brain.api_key_pool import get_api_key_pool
+                    pool = get_api_key_pool()
+                    slot, _ = pool.get_active_key()
+                    if slot > 0 and pool.slot_count() > 1:
+                        pool.mark_rate_limited(slot, is_daily=False, model=self._active_model)
+                except Exception:
+                    pass
                 await self._handle_disconnect(reason)
                 if self._running and not self._private_mode:
                     async def _delayed_reconnect() -> None:

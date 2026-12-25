@@ -220,6 +220,10 @@ export class WsClient {
     return this.send({ type: 'control', action: 'get_clocks' } as any)
   }
 
+  sendControl(action: string): boolean {
+    return this.send({ type: 'control', action })
+  }
+
   close(): void {
     this.closedByUser = true
     if (this.reconnectTimer !== null) {

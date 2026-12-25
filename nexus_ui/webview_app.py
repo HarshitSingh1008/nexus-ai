@@ -252,6 +252,24 @@ def _load_overlay_config():
         return None
 
 
+def _get_work_area_bounds() -> Tuple[int, int, int, int]:
+    """Return primary monitor work area (x, y, width, height) excluding the Windows taskbar."""
+    if sys.platform == "win32":
+        try:
+            import ctypes.wintypes as w
+
+            rect = w.RECT()
+            user32 = _get_user32()
+            if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                ww = max(640, int(rect.right - rect.left))
+                wh = max(480, int(rect.bottom - rect.top))
+                return int(rect.left), int(rect.top), ww, wh
+        except Exception:
+            pass
+    sw, sh = _get_screen_bounds()
+    return 0, 0, max(640, sw), max(480, sh - 48)
+
+
 def _get_screen_bounds() -> Tuple[int, int]:
     """Return primary screen (width, height) with fallback."""
     try:
@@ -300,7 +318,17 @@ class _WindowApi:
 
     def minimize(self) -> None:
         if self._window is not None:
-            self._window.minimize()
+            try:
+                self._window.minimize()
+                return
+            except Exception:
+                pass
+        hwnd = _resolve_window_hwnd(self._window)
+        if hwnd and sys.platform == "win32":
+            try:
+                _get_user32().ShowWindow(int(hwnd), 6)
+            except Exception:
+                pass
 
     def close(self) -> None:
         if self._window is not None:
@@ -396,16 +424,9 @@ def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = 
             stealth = bool(load_runtime_spec().tools_and_memory.ui.stealth_mode)
         except Exception:
             stealth = False
-    width = int(getattr(cfg, "window_width", 380) or 380)
-    height = int(getattr(cfg, "window_height", 560) or 560)
     frameless = bool(getattr(cfg, "frameless", True))
     on_top = bool(getattr(cfg, "always_on_top", False))
-    win_x, win_y = _calculate_window_position(
-        width,
-        height,
-        getattr(cfg, "window_x", None),
-        getattr(cfg, "window_y", None),
-    )
+    win_x, win_y, width, height = _get_work_area_bounds()
 
     api = _WindowApi(initial_stealth=bool(stealth))
     dist = _get_frontend_dist()
@@ -432,6 +453,7 @@ def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = 
         "NEXUS",
         url,
         js_api=api,
+        fullscreen=False,
         width=width,
         height=height,
         x=win_x,
@@ -442,24 +464,13 @@ def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = 
         background_color=DEFAULT_BG_COLOR,
         on_top=on_top,
         resizable=True,
-        min_size=(320, 440),
+        min_size=(640, 480),
         text_select=True,
         focus=True,
     )
     api.bind(window)
     global _ACTIVE_WINDOW
     _ACTIVE_WINDOW = window
-
-    def _on_shown_summon() -> None:
-        try:
-            api.summon_overlay()
-        except Exception:
-            pass
-
-    try:
-        window.events.shown += _on_shown_summon
-    except Exception:
-        pass
 
     if stealth:
         def _apply_initial_stealth() -> None:

@@ -11,6 +11,50 @@ from typing import Any, Dict
 
 logger = logging.getLogger("nexus.overlay.integration")
 
+_HUD_THEME_BORDER_COLORS = {
+    "cyber_cobalt": "#38BDF8",
+    "crimson_sovereign": "#F43F5E",
+    "stealth_obsidian": "#E4E4E7",
+}
+
+
+_HUD_THEME_ALIASES = {
+    "cyber_cobalt": "cyber_cobalt",
+    "crimson_sovereign": "crimson_sovereign",
+    "stealth_obsidian": "stealth_obsidian",
+    "obsidian_crimson": "crimson_sovereign",
+    "stealth_monochrome": "stealth_obsidian",
+    "tinted_frost": "cyber_cobalt",
+}
+
+
+def normalize_hud_theme(theme: Any) -> str:
+    return _HUD_THEME_ALIASES.get(str(theme or "").strip().lower(), "cyber_cobalt")
+
+
+def build_mcp_catalog_payload(hub: Any) -> Dict[str, Any]:
+    """Summarize lazy MCP readiness without connecting to any server."""
+    catalog = hub.list_catalog()
+    servers = catalog.get("servers", []) if isinstance(catalog, dict) else []
+    safe_servers = []
+    for server in servers:
+        if not isinstance(server, dict):
+            continue
+        name = str(server.get("name") or server.get("id") or "unknown")
+        safe_servers.append(
+            {
+                "id": str(server.get("id") or name),
+                "name": name,
+                "status": str(server.get("status") or "unknown"),
+                "transport": str(server.get("transport") or "unknown"),
+            }
+        )
+    return {
+        "ready_count": sum(server["status"] in ("ready", "running") for server in safe_servers),
+        "total_count": len(safe_servers),
+        "servers": safe_servers,
+    }
+
 
 class OverlayControlMixin:
     """Domain-grouped control handlers for OverlayIntegration._handle_control."""
@@ -390,6 +434,188 @@ class OverlayControlMixin:
 
         return ...
 
+    async def _ctrl_sovereign_hud(self, action: str, live: Any) -> Any:
+        from pathlib import Path
+        from nexus_brain.live_audio_output import LiveAudioOutput, list_output_devices, select_best_output_device
+
+        cfg_path = Path("overlay_config.json")
+        def _read_cfg() -> Dict[str, Any]:
+            try:
+                return json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+            except (OSError, json.JSONDecodeError) as exc:
+                logger.warning("HUD config read failed: %s", exc)
+                return {}
+
+        def _write_cfg(patch: Dict[str, Any]) -> Dict[str, Any]:
+            cur = _read_cfg()
+            cur.update(patch)
+            try:
+                cfg_path.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+            except OSError as exc:
+                logger.error("HUD config persistence failed: %s", exc)
+                raise
+            return cur
+
+        audio_out = getattr(live, "_audio_out", None) if live is not None else None
+
+        if action.startswith("set_subtitles_enabled:"):
+            raw_enabled = action.split(":", 1)[1].strip().lower()
+            enabled = raw_enabled in ("1", "true", "yes", "on")
+            self._ws_server.set_subtitles_enabled(enabled)
+            return {"type": "subtitle_preference", "enabled": enabled}
+
+        if action in ("get_hud_telemetry", "request_status"):
+            def _collect() -> Dict[str, Any]:
+                cfg = _read_cfg()
+                devs = list_output_devices()
+                idx, name, api, sr, _ch = select_best_output_device(cfg.get("audio_output_device"))
+                key_info = {
+                    "slot_count": 0, "active_slot": 0, "env_names": [],
+                    "total_slots": 0, "healthy_slots": 0, "slots": [],
+                }
+                try:
+                    from nexus_brain.api_key_pool import get_api_key_pool
+                    pool = get_api_key_pool()
+                    slot, _ = pool.get_active_key()
+                    total_slots = pool.slot_count()
+                    slots = [
+                        {
+                            "slot": current_slot,
+                            "state": "healthy" if pool.is_slot_model_available(current_slot) else "cooldown",
+                        }
+                        for current_slot in range(1, total_slots + 1)
+                    ]
+                    key_info = {
+                        "slot_count": total_slots,
+                        "active_slot": slot,
+                        "env_names": pool.detected_env_names(),
+                        "total_slots": total_slots,
+                        "healthy_slots": sum(item["state"] == "healthy" for item in slots),
+                        "slots": slots,
+                    }
+                except Exception as exc:
+                    logger.warning("API key pool telemetry unavailable: %s", exc)
+                mcp_info = {"ready": 0, "total": 0, "ready_count": 0, "total_count": 0, "servers": [], "error": "catalog_unavailable"}
+                try:
+                    from nexus_tools.mcp_hub import get_mcp_hub
+                    mcp_info = build_mcp_catalog_payload(get_mcp_hub())
+                    mcp_info.update(ready=mcp_info["ready_count"], total=mcp_info["total_count"])
+                except Exception as exc:
+                    logger.warning("MCP catalog telemetry unavailable: %s", exc)
+                return {
+                    "type": "hud_telemetry",
+                    "audio_devices": devs,
+                    "active_audio_device": {"index": idx, "name": name, "hostapi": api, "sample_rate": sr},
+                    "speaker_muted": bool(getattr(audio_out, "muted", False) or getattr(live, "_speaker_muted", False)),
+                    "mic_muted": bool(getattr(live, "_mic_muted", False)),
+                    "key_pool": key_info,
+                    "mcp_hub": mcp_info,
+                    "hud_config": {
+                        "theme": normalize_hud_theme(cfg.get("hud_theme")),
+                        "cursor_mode": cfg.get("cursor_mode", "agent_cursor"),
+                        "cursor_speed": cfg.get("cursor_speed", "balanced"),
+                        "cursor_accent": cfg.get("cursor_accent", "sovereign_crimson"),
+                    },
+                    "phone_remote": bool(getattr(self, "_phone_remote", None)),
+                }
+            return await asyncio.to_thread(_collect)
+
+        if action.startswith("set_audio_device:"):
+            dev_id = action[len("set_audio_device:"):].strip()
+            target = audio_out or LiveAudioOutput()
+            res = await asyncio.to_thread(target.set_output_device, int(dev_id) if dev_id.isdigit() else dev_id)
+            return {"type": "audio_device_updated", **res}
+
+        if action == "test_voice":
+            target = audio_out or LiveAudioOutput()
+            ok = await asyncio.to_thread(target.play_test_chime)
+            return {"type": "voice_test_result", "ok": bool(ok)}
+
+        if action == "toggle_speaker_mute" or action.startswith("set_speaker_mute:"):
+            cur = bool(getattr(audio_out, "muted", False) or getattr(live, "_speaker_muted", False))
+            muted = (action.split(":", 1)[1].strip().lower() in ("1", "true", "yes")) if ":" in action else (not cur)
+            if audio_out is not None:
+                audio_out.muted = muted
+                if muted:
+                    audio_out.flush()
+            if live is not None:
+                live._speaker_muted = muted
+            return {"type": "speaker_mute_status", "muted": muted}
+
+        if action == "toggle_mic_mute" or action.startswith("set_mic_mute:"):
+            if live is not None and hasattr(live, "set_mic_muted"):
+                cur = bool(getattr(live, "_mic_muted", False))
+                muted = (action.split(":", 1)[1].strip().lower() in ("1", "true", "yes")) if ":" in action else (not cur)
+                res = live.set_mic_muted(muted)
+                return {"type": "mic_mute_status", "muted": bool(res.get("mic_muted", muted))}
+            return {"type": "mic_mute_status", "muted": False}
+
+        if action.startswith("set_hud_config:"):
+            raw = action[len("set_hud_config:"):].strip()
+            try:
+                patch = json.loads(raw) if raw else {}
+            except Exception:
+                patch = {}
+            cfg_patch: Dict[str, Any] = {}
+            if "theme" in patch:
+                cfg_patch["hud_theme"] = normalize_hud_theme(patch["theme"])
+            if "cursor_mode" in patch:
+                cfg_patch["cursor_mode"] = str(patch["cursor_mode"])
+            if "cursor_speed" in patch:
+                cfg_patch["cursor_speed"] = str(patch["cursor_speed"])
+            if "cursor_accent" in patch:
+                cfg_patch["cursor_accent"] = str(patch["cursor_accent"])
+            saved = _write_cfg(cfg_patch)
+            try:
+                from nexus_ui.agent_cursor import get_agent_cursor
+                cursor = get_agent_cursor()
+                cursor.apply_hud_config(
+                    cursor_mode=saved.get("cursor_mode"),
+                    cursor_speed=saved.get("cursor_speed"),
+                    cursor_accent=saved.get("cursor_accent"),
+                )
+                if "theme" in patch:
+                    cursor.update_caption_style(border_color=_HUD_THEME_BORDER_COLORS[saved["hud_theme"]])
+            except Exception as exc:
+                logger.warning("HUD cursor config update failed: %s", exc)
+            return {
+                "type": "hud_config_updated",
+                "hud_config": {
+                    "theme": normalize_hud_theme(saved.get("hud_theme")),
+                    "cursor_mode": saved.get("cursor_mode", "agent_cursor"),
+                    "cursor_speed": saved.get("cursor_speed", "balanced"),
+                    "cursor_accent": saved.get("cursor_accent", "sovereign_crimson"),
+                },
+            }
+
+        if action.startswith("steer_turn:"):
+            steer_txt = action[len("steer_turn:"):].strip()
+            if steer_txt:
+                try:
+                    from nexus_tools.brain_steer import push_steer_interrupt
+                    push_steer_interrupt(steer_txt)
+                except Exception:
+                    pass
+            return {"type": "steer_ack", "text": steer_txt}
+
+        if action == "emergency_stop":
+            try:
+                from nexus_tools.automation_guard import request_abort
+                request_abort()
+            except Exception:
+                pass
+            if live is not None:
+                live.flush_playback()
+            try:
+                from nexus_ui.agent_cursor import get_agent_cursor
+                get_agent_cursor().hard_stop()
+            except Exception:
+                pass
+            self.set_state("idle")
+            return {"type": "emergency_stop_ack"}
+
+        return ...
+
     async def _handle_control(self, action: str) -> Any:
         """Handle overlay control actions (stop TTS, replay TTS, models, Live)."""
         live = getattr(self, "_live_session", None)
@@ -424,6 +650,7 @@ class OverlayControlMixin:
             (self._ctrl_live_and_vision, (action, live)),
             (self._ctrl_routines_and_tasks, (action, live)),
             (self._ctrl_overlay_modes, (action,)),
+            (self._ctrl_sovereign_hud, (action, live)),
         ):
             res = await fn(*args)
             if res is not ...:

@@ -98,10 +98,12 @@ def test_idle_schedules_demote_and_summon_cancels_pending_timer():
     integ._demote_lock = threading.Lock()
 
     integ.set_state("idle")
-    assert integ._demote_timer is not None
+    assert integ._demote_timer is None
 
-    # Summon before 0.25s elapses cancels the pending demote timer
-    integ.set_state("listening")
+    # Explicit schedule_demote can still be cancelled by summon_overlay
+    integ.schedule_demote()
+    assert integ._demote_timer is not None
+    integ.summon_overlay()
     assert integ._demote_timer is None
     time.sleep(0.3)
     integ._ws_server.send_demote_command.assert_not_called()

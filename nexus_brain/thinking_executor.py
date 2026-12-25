@@ -185,6 +185,8 @@ class ThinkingExecutor:
 
         cur = get_agent_cursor()
         cur.set_active_border(True)
+        if sess is not None:
+            sess._task_progress = {"active": True, "phase": "PLANNING", "step_current": 0, "step_total": 0, "current_tool": "", "label": "PLANNING", "can_abort": True}
         deadline = time.monotonic() + self.timeout_s
         tool_calls_count = 0
         final_text = ""
@@ -268,6 +270,8 @@ class ThinkingExecutor:
 
                 if not fcalls:
                     if nudge_used < 1 and not has_safety_refusal(history):
+                        if sess is not None:
+                            sess._task_progress = {"active": True, "phase": "VERIFYING", "step_current": tool_calls_count, "step_total": max(tool_calls_count, 1), "current_tool": "", "label": "VERIFYING", "can_abort": True}
                         chk = await asyncio.to_thread(verify_turn_completion, user_prompt, list(history), final_text)
                         if not chk.get("complete") and chk.get("missing_step"):
                             nudge_used += 1
@@ -292,6 +296,8 @@ class ThinkingExecutor:
                         resp_parts.append(types.Part.from_function_response(name=fc.name, response={"aborted": True, "steered": steer}))
                         continue
                     cur.show_thought_pill(f"{fc.name}...")
+                    if sess is not None:
+                        sess._task_progress = {"active": True, "phase": "EXECUTING", "step_current": tool_calls_count + 1, "step_total": max(tool_calls_count + len(fcalls), 1), "current_tool": str(fc.name), "label": str(fc.name).upper(), "can_abort": True}
                     if sess is not None and hasattr(sess, "_emit"):
                         sess._emit("on_tool_event", str(fc.name), "running", None)
                     _st, res = await self._exec_one_tool(sess, str(fc.name), dict(getattr(fc, "args", None) or {}))
@@ -302,6 +308,9 @@ class ThinkingExecutor:
             return {"success": True, "text": final_text, "tool_calls": tool_calls_count, "nudges": nudge_used, "key_slot": last_slot}
         finally:
             cur.set_active_border(False)
+            contents.clear()
+            init_parts.clear()
+            jpg = None
 
 
 async def run_thinking_turn(sess: Any, user_prompt: str) -> Dict[str, Any]:
@@ -314,9 +323,17 @@ async def run_thinking_turn(sess: Any, user_prompt: str) -> Dict[str, Any]:
         vision_on = bool(getattr(getattr(sess, "config", None), "vision_enabled", True))
         out = await ThinkingExecutor().run(user_prompt, sess=sess, vision_enabled=vision_on)
         txt = str(out.get("text") or "").strip()
+        if sess is not None:
+            ok = bool(out.get("success"))
+            steps = int(out.get("tool_calls", 0))
+            sess._task_progress = {"active": False, "phase": "VERIFIED" if ok else "FAILED", "step_current": steps, "step_total": steps, "current_tool": "", "label": f"{'VERIFIED' if ok else 'FAILED'} · {steps} STEPS", "can_abort": False, "hold_until": time.monotonic() + 2.0}
         if txt:
             sess._assistant_text = txt
             sess._emit("on_subtitle_delta", txt, True)
+            audio_out = getattr(sess, "_audio_out", None)
+            muted = bool(getattr(audio_out, "muted", False) or getattr(sess, "_speaker_muted", False))
+            from nexus_brain.live_audio_output import speak_text_aloud
+            speak_text_aloud(txt, speaker_muted=muted)
         if not out.get("success") and int(out.get("tool_calls", 0)) == 0 and hasattr(sess, "send_text_turn"):
             fallback_live = True
     except Exception as exc:

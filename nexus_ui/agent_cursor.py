@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from nexus_ui.cursor_controller import CursorController, cubic_bezier_arc, hit_test_annotation_hover
 from nexus_ui.overlay_renderer import render_cursor_bgra, render_fullscreen_overlay_bgra
 
 logger = logging.getLogger("nexus.agent_cursor")
@@ -110,18 +111,30 @@ class AgentCursor:
         self._last_raw_buf: Optional[bytes] = None
 
         cfg = _load_overlay_cfg()
-        self._cursor_speed: str = str(cfg.get("cursor_speed") or "normal").lower()
-        if self._cursor_speed not in _CURSOR_SPEED_MS:
-            self._cursor_speed = "normal"
+        self._ctrl = CursorController()
+        self._ctrl.configure(
+            pointer_mode=str(cfg.get("cursor_mode") or "agent_cursor"),
+            speed_tier=str(cfg.get("cursor_speed") or "balanced"),
+            accent_preset=str(cfg.get("cursor_accent") or "sovereign_crimson"),
+        )
+        self._cursor_speed: str = self._ctrl.speed_tier
+        theme_border = {
+            "cyber_cobalt": "#38BDF8",
+            "crimson_sovereign": "#F43F5E",
+            "stealth_obsidian": "#E4E4E7",
+            "obsidian_crimson": "#F43F5E",
+            "stealth_monochrome": "#E4E4E7",
+        }.get(str(cfg.get("hud_theme") or "cyber_cobalt"), "#38BDF8")
         self._style: Dict[str, Any] = {
-            "text_color": str(cfg.get("caption_text_color") or "#F0FAFF"),
-            "bg_color": str(cfg.get("caption_bg_color") or "#0A1828"),
-            "border_color": str(cfg.get("border_color") or "#00E5FF"),
-            "font_size": int(cfg.get("caption_font_size") or 14),
+            "text_color": str(cfg.get("caption_text_color") or "#F4F4F5"),
+            "bg_color": str(cfg.get("caption_bg_color") or "#09090B"),
+            "border_color": theme_border,
+            "font_size": int(cfg.get("caption_font_size") or 13),
         }
         self._annotations: List[Dict[str, Any]] = []
         self._active_border: bool = False
         self._caption: Optional[Dict[str, Any]] = None
+        self._subtitle: Optional[Dict[str, Any]] = None
         self._banner: Optional[Dict[str, Any]] = None
 
     def _ensure_thread(self) -> bool:
@@ -136,17 +149,44 @@ class AgentCursor:
             return True
 
     def _steps_and_delay(self) -> Tuple[int, float]:
-        ms = _CURSOR_SPEED_MS.get(self._cursor_speed, 120)
-        if ms <= 0:
+        glide_ms, _settle_ms = self._ctrl.speed_timings_ms()
+        if glide_ms <= 0:
             return 1, 0.0
-        steps = 6
-        return steps, (ms / 1000.0) / steps
+        steps = 8 if glide_ms >= 180 else 5
+        return steps, (glide_ms / 1000.0) / steps
 
     def set_cursor_speed(self, speed: str) -> str:
-        sp = str(speed or "normal").strip().lower()
-        if sp in _CURSOR_SPEED_MS:
-            self._cursor_speed = sp
+        self._ctrl.configure(speed_tier=speed)
+        self._cursor_speed = self._ctrl.speed_tier
         return self._cursor_speed
+
+    def apply_hud_config(self, *, cursor_mode: Optional[str] = None, cursor_speed: Optional[str] = None, cursor_accent: Optional[str] = None) -> None:
+        self._ctrl.configure(pointer_mode=cursor_mode, speed_tier=cursor_speed, accent_preset=cursor_accent)
+        self._cursor_speed = self._ctrl.speed_tier
+
+    def set_mode_border(self, mode: str) -> None:
+        colors = {"voice": "#E2E8F0", "thinking": "#E11D48", "ink": "#10B981"}
+        if mode in colors:
+            self.set_active_border(True, color=colors[mode])
+        else:
+            self.set_active_border(False)
+
+    def show_typing_anchor(self, x: int, y: int) -> None:
+        ax, ay = self._ctrl.enter_typing_anchor(x, y)
+        if self._ensure_thread():
+            self._cmd_q.put({"cmd": "move", "x": ax, "y": ay, "label": "Typing…"})
+
+    def show_scroll(self, x: int, y: int, direction: str = "down") -> None:
+        if self._ensure_thread():
+            self._cmd_q.put({"cmd": "scroll", "x": int(x), "y": int(y), "dir": direction})
+
+    def complete_turn(self) -> None:
+        self._ctrl.complete_turn()
+
+    def hard_stop(self) -> None:
+        self._ctrl.hard_stop()
+        self.set_active_border(False)
+        self.hide()
 
     def update_caption_style(
         self,
@@ -229,6 +269,36 @@ class AgentCursor:
     def show_reply_caption(self, text: str, duration_s: float = 6.0) -> None:
         self.show_thought_pill(text, duration_s=duration_s)
 
+    def set_subtitle(
+        self,
+        speaker: str,
+        text: str,
+        *,
+        action_badge: str = "",
+        is_final: bool = False,
+    ) -> None:
+        """Show a short spoken subtitle in the capture-excluded native overlay."""
+        text = str(text or "").strip()
+        if not text:
+            return
+        now = time.time()
+        with self._lock:
+            self._subtitle = {
+                "speaker": str(speaker or "nexus"),
+                "text": text[:1000],
+                "action_badge": str(action_badge or "")[:20],
+                "is_final": bool(is_final),
+                "expires_at": now + (2.5 if is_final else 6.0),
+            }
+        if self._ensure_thread():
+            self._cmd_q.put({"cmd": "refresh"})
+
+    def clear_subtitle(self) -> None:
+        with self._lock:
+            self._subtitle = None
+        if self._running:
+            self._cmd_q.put({"cmd": "refresh"})
+
     def run_pre_action_countdown(self, label: str, duration_s: float = 3.0) -> Dict[str, Any]:
         """Show a cancellable pre-action countdown banner; returns {proceed, cancelled_by_user}."""
         from nexus_tools.automation_guard import get_cursor_pos, guard_check_abort
@@ -303,7 +373,9 @@ class AgentCursor:
             self._annotations = [a for a in self._annotations if a.get("expires_at", 0.0) > now]
             if self._caption and self._caption.get("expires_at", 0.0) <= now:
                 self._caption = None
-            return bool(self._annotations or self._active_border or self._caption or self._banner)
+            if self._subtitle and self._subtitle.get("expires_at", 0.0) <= time.time():
+                self._subtitle = None
+            return bool(self._annotations or self._active_border or self._caption or self._subtitle or self._banner)
 
     def _ui_loop(self) -> None:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -442,9 +514,14 @@ class AgentCursor:
             dib_state.update({"w": tw, "h": th, "hbmp": hbmp, "old": gdi32.SelectObject(hdc_mem, hbmp), "bits": bits})
             return True
 
-        def _paint(x: Optional[int], y: Optional[int], ring_progress: float = 0.0, status: str = "ok", label: str = "") -> None:
+        def _paint(
+            x: Optional[int], y: Optional[int], ring_progress: float = 0.0, status: str = "ok",
+            label: str = "", opacity: float = 1.0, scale: float = 1.0, scroll_dir: str = "",
+            drag_start: Optional[Tuple[int, int]] = None,
+        ) -> None:
             if not self._running or not hwnd or not user32.IsWindow(hwnd):
                 return
+            accent = self._ctrl.accent_hex()
             full = self._has_fullscreen_layers()
             if full:
                 tw = max(320, int(user32.GetSystemMetrics(0) or 1920))
@@ -454,22 +531,36 @@ class AgentCursor:
                 with self._lock:
                     anns = list(self._annotations)
                     border = self._active_border
-                    bcol = str(self._style.get("border_color") or "#00E5FF")
+                    bcol = str(self._style.get("border_color") or accent)
                     cap = dict(self._caption) if self._caption else None
+                    sub = dict(self._subtitle) if self._subtitle else None
                     st = dict(self._style)
                     ban = dict(self._banner) if self._banner else None
-                cpos = (int(x), int(y)) if (x is not None and y is not None) else None
+                hov_idx = None
+                try:
+                    pt = wt.POINT()
+                    if user32.GetCursorPos(ctypes.byref(pt)):
+                        hov_idx = hit_test_annotation_hover(pt.x, pt.y, anns)
+                except Exception:
+                    pass
+                cpos = (int(x), int(y)) if (x is not None and y is not None and opacity > 0.01) else None
                 raw = render_fullscreen_overlay_bgra(
                     tw, th, cursor_pos=cpos, cursor_status=status, cursor_label=label,
-                    ring_progress=ring_progress, annotations=anns, active_border=border,
-                    border_color=bcol, caption=cap, style=st, banner=ban,
+                    ring_progress=ring_progress, cursor_opacity=opacity, cursor_scale=scale,
+                    cursor_accent=accent, scroll_dir=scroll_dir, drag_start=drag_start,
+                    annotations=anns, hovered_ann_idx=hov_idx, active_border=border,
+                    border_color=bcol, caption=cap, subtitle=sub, style=st, banner=ban,
                 )
                 pt_dst = _POINT(0, 0)
                 sz = _SIZE(tw, th)
             else:
-                if x is None or y is None or not _ensure_dib(_CANVAS_W, _CANVAS_H):
+                if x is None or y is None or opacity <= 0.01 or not _ensure_dib(_CANVAS_W, _CANVAS_H):
                     return
-                raw = render_cursor_bgra(_CANVAS_W, _CANVAS_H, _HOTSPOT_X, _HOTSPOT_Y, ring_progress=ring_progress, status=status, label=label)
+                raw = render_cursor_bgra(
+                    _CANVAS_W, _CANVAS_H, _HOTSPOT_X, _HOTSPOT_Y, ring_progress=ring_progress,
+                    status=status, label=label, opacity=opacity, scale=scale,
+                    accent_color=accent, scroll_dir=scroll_dir,
+                )
                 pt_dst = _POINT(int(x) - _HOTSPOT_X, int(y) - _HOTSPOT_Y)
                 sz = _SIZE(_CANVAS_W, _CANVAS_H)
 
@@ -491,16 +582,22 @@ class AgentCursor:
                 try:
                     item = self._cmd_q.get(timeout=0.05)
                 except queue.Empty:
+                    snap = self._ctrl.tick()
                     if self._has_fullscreen_layers():
-                        _paint(self._last_pos[0] if visible else None, self._last_pos[1] if visible else None)
-                    elif visible and (time.monotonic() - last_active_at) > 4.0:
-                        user32.ShowWindow(hwnd, _SW_HIDE)
-                        visible = False
+                        _paint(self._last_pos[0] if visible else None, self._last_pos[1] if visible else None, opacity=snap.alpha, label=snap.label)
+                    elif visible:
+                        if snap.state == "idle" or (time.monotonic() - last_active_at) > 2.1:
+                            self._ctrl.hard_stop()
+                            user32.ShowWindow(hwnd, _SW_HIDE)
+                            visible = False
+                        elif snap.state in ("dwell", "fade_out", "paused_yield"):
+                            _paint(self._last_pos[0], self._last_pos[1], opacity=snap.alpha, label=snap.label)
                     continue
                 if item is None:
                     break
                 cmd = item.get("cmd")
                 if cmd == "hide":
+                    self._ctrl.hard_stop()
                     user32.ShowWindow(hwnd, _SW_HIDE)
                     visible = False
                 elif cmd == "refresh":
@@ -511,46 +608,63 @@ class AgentCursor:
                         visible = False
                 elif cmd == "move":
                     tx, ty = item["x"], item["y"]
-                    sx, sy = self._last_pos
+                    lbl = str(item.get("label") or "Pointing")
+                    sx, sy = self._ctrl.begin_action(tx, ty, label=lbl) if not visible else self._last_pos
                     steps, delay = self._steps_and_delay()
                     for step in range(1, steps + 1):
                         if not self._running:
                             break
-                        _paint(int(sx + (tx - sx) * (step / steps)), int(sy + (ty - sy) * (step / steps)))
+                        px, py = cubic_bezier_arc((sx, sy), (tx, ty), step / steps)
+                        _paint(px, py, label=lbl, opacity=min(1.0, step / max(1, min(3, steps))))
                         if delay > 0:
                             time.sleep(delay)
+                    self._ctrl.move_to(tx, ty, label=lbl)
                     self._last_pos = (tx, ty)
                     visible, last_active_at = True, time.monotonic()
                 elif cmd == "click":
                     tx, ty = item["x"], item["y"]
-                    st, lbl = str(item.get("status") or "ok"), str(item.get("label") or "")
-                    sx, sy = self._last_pos
+                    st, lbl = str(item.get("status") or "ok"), str(item.get("label") or "Clicking")
+                    sx, sy = self._ctrl.begin_action(tx, ty, label=lbl) if not visible else self._last_pos
                     steps, delay = self._steps_and_delay()
                     for step in range(1, steps + 1):
                         if not self._running:
                             break
-                        _paint(int(sx + (tx - sx) * (step / steps)), int(sy + (ty - sy) * (step / steps)), status=st, label=lbl)
+                        px, py = cubic_bezier_arc((sx, sy), (tx, ty), step / steps)
+                        _paint(px, py, status=st, label=lbl)
                         if delay > 0:
                             time.sleep(delay)
+                    self._ctrl.move_to(tx, ty, label=lbl)
                     self._last_pos = (tx, ty)
-                    frames = 8 if st == "ok" else 10
-                    dur = 0.35 if st == "ok" else 0.55
+                    frames = 7 if st == "ok" else 9
+                    dur = 0.28 if st == "ok" else 0.45
                     for f in range(1, frames + 1):
                         if not self._running:
                             break
-                        _paint(tx, ty, ring_progress=f / frames, status=st, label=lbl)
+                        _paint(tx, ty, ring_progress=f / frames, status=st, label=lbl, scale=(0.88 if f <= 2 else 1.0))
                         time.sleep(dur / frames)
                     if self._running:
                         _paint(tx, ty, ring_progress=0.0, status="ok", label="")
+                    self._ctrl.complete_turn()
+                    visible, last_active_at = True, time.monotonic()
+                elif cmd == "scroll":
+                    tx, ty = item["x"], item["y"]
+                    sdir = str(item.get("dir") or "down")
+                    self._ctrl.move_to(tx, ty, label="Scrolling")
+                    self._last_pos = (tx, ty)
+                    _paint(tx, ty, label="Scrolling", scroll_dir=sdir)
+                    self._ctrl.complete_turn()
                     visible, last_active_at = True, time.monotonic()
                 elif cmd == "drag":
                     x1, y1, x2, y2 = item["x1"], item["y1"], item["x2"], item["y2"]
                     for step in range(1, 9):
                         if not self._running:
                             break
-                        _paint(int(x1 + (x2 - x1) * (step / 8.0)), int(y1 + (y2 - y1) * (step / 8.0)))
+                        px, py = cubic_bezier_arc((x1, y1), (x2, y2), step / 8.0)
+                        _paint(px, py, label="Dragging", drag_start=(x1, y1))
                         time.sleep(0.02)
+                    self._ctrl.move_to(x2, y2, label="Dragging")
                     self._last_pos = (x2, y2)
+                    self._ctrl.complete_turn()
                     visible, last_active_at = True, time.monotonic()
         finally:
             try:

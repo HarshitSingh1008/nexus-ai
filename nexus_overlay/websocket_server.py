@@ -39,6 +39,7 @@ from websockets.asyncio.server import serve as ws_serve
 from websockets.exceptions import ConnectionClosed
 
 from nexus_overlay.config import get_overlay_config
+from nexus_tools.security_guard import redact_secrets
 
 logger = logging.getLogger("nexus.overlay.ws")
 
@@ -110,6 +111,13 @@ class OverlayWebSocketServer:
         # Audio frame rate limiting
         self._last_audio_send: float = 0.0
         self._audio_send_interval: float = 1.0 / 30.0  # Max 30 fps for audio frames
+        self._telemetry_lock = threading.Lock()
+        self._recent_tool_events: list[Dict[str, Any]] = []
+        self._tools_run_count = 0
+        self._mcp_calls_count = 0
+        self._audio_levels = {"mic": 0.0, "speaker": 0.0}
+        self._audio_levels_updated_at = 0.0
+        self._subtitles_enabled = True
         # Last known state - re-pushed to a (re)connecting overlay so it never
         # lands on a stale frame.
         self._current_state: str = "idle"
@@ -122,12 +130,31 @@ class OverlayWebSocketServer:
         self._control_callback: Optional[Callable[[str], Awaitable[None]]] = None
         # Live status provider used to re-sync a (re)connecting HUD immediately.
         self._live_status_provider: Optional[Callable[[], Optional[Dict[str, Any]]]] = None
+        self._system_telemetry_provider: Optional[Callable[[], Dict[str, Any]]] = None
 
     def set_live_status_provider(
         self, provider: Callable[[], Optional[Dict[str, Any]]]
     ) -> None:
         """Register a callback returning the current live_status payload."""
         self._live_status_provider = provider
+
+    def set_system_telemetry_provider(
+        self, provider: Callable[[], Dict[str, Any]]
+    ) -> None:
+        """Register a callback returning the current cockpit telemetry snapshot."""
+        self._system_telemetry_provider = provider
+
+    def telemetry_snapshot(self) -> Dict[str, Any]:
+        """Return recent tool and audio metrics without exposing input arguments."""
+        with self._telemetry_lock:
+            age = time.time() - self._audio_levels_updated_at
+            audio = dict(self._audio_levels) if age <= 2.0 else {"mic": 0.0, "speaker": 0.0}
+            return {
+                "tools_run_count": self._tools_run_count,
+                "mcp_calls_count": self._mcp_calls_count,
+                "recent_tools": [dict(event) for event in self._recent_tool_events[-12:]],
+                "audio_rms": audio,
+            }
 
     def set_state_callback(self, callback: Callable[[str], None]) -> None:
         self._state_change_callback = callback
@@ -233,30 +260,69 @@ class OverlayWebSocketServer:
             ).to_json()
         )
 
-    def send_subtitle_delta(self, text: str, *, reset: bool = False) -> None:
-        """Stream incremental spoken subtitle delta to the overlay (never raw tool leaks)."""
+    def send_subtitle_update(
+        self,
+        speaker: str,
+        text: str,
+        *,
+        action_badge: str = "",
+        is_final: bool = False,
+        reset: bool = False,
+    ) -> None:
+        """Broadcast redacted speech text to the cockpit and native overlay."""
+        if not self._subtitles_enabled:
+            return
         chunk = str(text or "")
-        if not chunk and not reset:
+        speaker = "user" if str(speaker or "").lower() == "user" else "nexus"
+        if not chunk:
             return
         try:
-            from nexus_brain.orchestrator import contains_tool_leak
             from nexus_tools.security_guard import redact_secrets
 
-            if contains_tool_leak(chunk):
-                return
+            if speaker == "nexus":
+                from nexus_brain.orchestrator import contains_tool_leak
+
+                if contains_tool_leak(chunk):
+                    return
             chunk = redact_secrets(chunk)
-        except Exception:
-            pass
-        self._enqueue(
-            json.dumps(
-                {
-                    "type": "subtitle_delta",
-                    "text": chunk,
-                    "reset": bool(reset),
-                    "timestamp": time.time(),
-                }
+        except Exception as exc:
+            logger.warning("Subtitle redaction unavailable; dropping subtitle: %s", exc)
+            return
+        payload = {
+            "type": "subtitle_update",
+            "speaker": speaker,
+            "text": chunk[:1000],
+            "action_badge": str(action_badge or "")[:20],
+            "is_final": bool(is_final),
+            "reset": bool(reset),
+            "timestamp": time.time(),
+        }
+        self._enqueue(json.dumps(payload, ensure_ascii=False))
+        try:
+            from nexus_ui.agent_cursor import get_agent_cursor
+
+            get_agent_cursor().set_subtitle(
+                speaker,
+                chunk,
+                action_badge=action_badge,
+                is_final=is_final,
             )
-        )
+        except Exception as exc:
+            logger.warning("Native subtitle overlay update failed: %s", exc)
+
+    def set_subtitles_enabled(self, enabled: bool) -> None:
+        self._subtitles_enabled = bool(enabled)
+        if not self._subtitles_enabled:
+            try:
+                from nexus_ui.agent_cursor import get_agent_cursor
+
+                get_agent_cursor().clear_subtitle()
+            except Exception as exc:
+                logger.warning("Native subtitle overlay clear failed: %s", exc)
+
+    def send_subtitle_delta(self, text: str, *, reset: bool = False) -> None:
+        """Compatibility wrapper for incremental assistant speech callbacks."""
+        self.send_subtitle_update("nexus", text, reset=reset)
 
     def send_approval_request(self, action: Dict[str, Any]) -> None:
         """Emit an interactive approval card request over the WebSocket bridge."""
@@ -347,15 +413,71 @@ class OverlayWebSocketServer:
         )
 
     def send_tool_event(
-        self, tool: str, status: str, duration_ms: Optional[float] = None
+        self,
+        tool: str,
+        status: str,
+        duration_ms: Optional[float] = None,
+        *,
+        action: str = "",
+        is_ui: bool = False,
     ) -> None:
         """Push a compact tool execution status event to the overlay (non-blocking)."""
         if not tool:
             return
+        now = time.time()
+        safe_action = redact_secrets(str(action or ""))[:64]
+        tool_name = str(tool).lower()
+        if status == "running" and (
+            is_ui
+            or tool_name == "desktop_automation"
+            or tool_name == "web_tools"
+            and str(action or "").lower() in ("browser_ghost", "launch_debug_browser")
+        ):
+            self.send_minimize_command()
+        event = {
+            "name": str(tool)[:80],
+            "action": safe_action,
+            "duration_ms": round(float(duration_ms), 1) if duration_ms is not None else None,
+            "status": str(status)[:24],
+            "ts": now,
+        }
+        with self._telemetry_lock:
+            if status == "running":
+                self._tools_run_count += 1
+                if "mcp" in str(tool).lower():
+                    self._mcp_calls_count += 1
+                self._recent_tool_events.append(event)
+                self._recent_tool_events = self._recent_tool_events[-12:]
+            else:
+                running_index = next(
+                    (
+                        index for index in range(len(self._recent_tool_events) - 1, -1, -1)
+                        if self._recent_tool_events[index]["name"] == str(tool)
+                        and self._recent_tool_events[index]["status"] == "running"
+                    ),
+                    None,
+                )
+                if running_index is None:
+                    self._recent_tool_events.append(event)
+                    self._recent_tool_events = self._recent_tool_events[-12:]
+                else:
+                    prior = self._recent_tool_events[running_index]
+                    self._recent_tool_events[running_index] = {
+                        **prior,
+                        "duration_ms": event["duration_ms"],
+                        "status": event["status"],
+                        "ts": now,
+                    }
         payload = {"type": "tool_event", "tool": tool, "status": status}
+        if safe_action:
+            payload["action"] = safe_action
         if duration_ms is not None:
             payload["duration_ms"] = round(float(duration_ms), 1)
         self._enqueue(json.dumps(payload))
+
+    def send_minimize_command(self) -> bool:
+        """Ask the webview process to get out of the way before desktop automation."""
+        return self._enqueue(json.dumps({"type": "minimize_cockpit", "timestamp": time.time()}))
 
     def send_json(self, payload: Dict[str, Any]) -> None:
         """Send an arbitrary Mission Control or diagnostics frame."""
@@ -406,6 +528,9 @@ class OverlayWebSocketServer:
 
         level = max(0.0, min(1.0, float(level)))
         bins = [max(0.0, min(1.0, float(b))) for b in bins[: self._config.fft_bins]]
+        with self._telemetry_lock:
+            self._audio_levels["mic" if source == "mic" else "speaker"] = level
+            self._audio_levels_updated_at = now
 
         self._enqueue(
             OverlayMessage(
@@ -589,6 +714,18 @@ class OverlayWebSocketServer:
             except Exception as exc:
                 logger.debug("Live status re-sync skipped: %s", exc)
 
+        telemetry_provider = self._system_telemetry_provider
+        if telemetry_provider is not None:
+            try:
+                self._enqueue(json.dumps(telemetry_provider()))
+            except Exception as exc:
+                logger.warning("Cockpit telemetry re-sync failed: %s", exc)
+
+        if self._control_callback is not None:
+            await self._schedule_callback(
+                websocket, self._control_callback, "HUD status", "request_status"
+            )
+
         try:
             async for message in websocket:
                 await self._handle_incoming_message(websocket, message)
@@ -690,6 +827,12 @@ class OverlayWebSocketServer:
             if self._control_callback:
                 await self._schedule_callback(
                     websocket, self._control_callback, "Live status", "get_live_status"
+                )
+
+        elif msg_type == "request_status":
+            if self._control_callback:
+                await self._schedule_callback(
+                    websocket, self._control_callback, "HUD status", "request_status"
                 )
 
         elif msg_type == "stop_speaking":

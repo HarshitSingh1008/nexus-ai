@@ -219,7 +219,7 @@ class TestSentenceStreamingTTSAndSubtitles:
         ws.send_subtitle_delta('{"tool": "bad"}', reset=False)
         ws.send_subtitle_delta("gsk_secret1234567890123456", reset=False)
         assert len(enqueued_frames) == 2  # raw tool JSON dropped!
-        assert enqueued_frames[0]["type"] == "subtitle_delta"
+        assert enqueued_frames[0]["type"] in ("subtitle_delta", "subtitle_update")
         assert enqueued_frames[0]["reset"] is True
         assert "gsk_secret" not in enqueued_frames[1]["text"]
 

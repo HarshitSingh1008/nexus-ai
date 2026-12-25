@@ -217,11 +217,31 @@ class OverlayVoiceMixin:
         except Exception:
             return False
 
+    @staticmethod
+    def _is_nexus_window_title(title: str) -> bool:
+        return str(title or "").strip().upper().startswith("NEXUS")
+
+    @staticmethod
+    def _foreground_window_title() -> str:
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if hwnd:
+                title = ctypes.create_unicode_buffer(512)
+                user32.GetWindowTextW(hwnd, title, len(title))
+                return title.value
+        except Exception as exc:
+            logger.debug("Foreground window title lookup failed: %s", exc)
+        return ""
+
     def _hold_to_talk_loop(self, hotkey: str) -> None:
-        """Poll global key state; on press start capture, on release finalize immediately."""
+        """Poll voice and cockpit shortcuts without stealing focused cockpit keys."""
         primary_vk, mod_vk = self._hold_hotkey_vk(hotkey)
         was_down = False
         alt_d_was_down = False
+        escape_was_down = False
         time.sleep(0.5)
         while self._hold_running:
             try:
@@ -234,10 +254,15 @@ class OverlayVoiceMixin:
 
                 alt_d_down = self._is_vk_down(0x12) and self._is_vk_down(0x44)  # Alt+D
                 if alt_d_down and not alt_d_was_down:
-                    live = getattr(self, "_live_session", None)
-                    if live is not None and hasattr(live, "toggle_mic_mode"):
-                        live.toggle_mic_mode()
+                    if not self._is_nexus_window_title(self._foreground_window_title()):
+                        self._ws_server.send_summon_command()
                 alt_d_was_down = alt_d_down
+
+                escape_down = self._is_vk_down(0x1B)
+                if escape_down and not escape_was_down:
+                    if not self._is_nexus_window_title(self._foreground_window_title()):
+                        self._ws_server.send_minimize_command()
+                escape_was_down = escape_down
             except Exception as e:
                 logger.debug("Hold-to-talk loop error: %s", e)
             time.sleep(0.03)

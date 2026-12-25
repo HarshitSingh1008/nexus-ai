@@ -21,6 +21,7 @@ from typing import Optional, Dict, Any, List
 from functools import lru_cache
 
 from nexus_overlay.control_handlers import OverlayControlMixin
+from nexus_overlay.cockpit_mixin import OverlayCockpitMixin
 from nexus_overlay.voice_input import OverlayVoiceMixin
 
 from nexus_overlay.config import get_overlay_config
@@ -63,7 +64,7 @@ class HudStateMachine:
             return True
 
 
-class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
+class OverlayIntegration(OverlayCockpitMixin, OverlayControlMixin, OverlayVoiceMixin):
     """
     Central integration point for the ring overlay.
 
@@ -153,6 +154,8 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
         self._ws_server.set_control_callback(self._handle_control)
         if hasattr(self._ws_server, "set_live_status_provider"):
             self._ws_server.set_live_status_provider(self._current_live_status)
+        if hasattr(self._ws_server, "set_system_telemetry_provider"):
+            self._ws_server.set_system_telemetry_provider(self._collect_system_telemetry)
 
         # main.py initializes twice (early UI boot, then with real components).
         # Never clobber an existing/connecting Live session on the second call.
@@ -220,12 +223,6 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
             def on_state(state: str) -> None:
                 self.set_state(state)
 
-            def on_user_transcript(text: str) -> None:
-                self._ws_server.send_message("user", text, source="voice")
-
-            def on_subtitle_delta(text: str, reset: bool) -> None:
-                self._ws_server.send_subtitle_delta(text, reset=bool(reset))
-
             def on_tool_event(tool: str, status: str, duration_ms) -> None:
                 self._ws_server.send_tool_event(tool, status, duration_ms)
 
@@ -244,8 +241,8 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
                 cfg,
                 callbacks=LiveSessionCallbacks(
                     on_state=on_state,
-                    on_user_transcript=on_user_transcript,
-                    on_subtitle_delta=on_subtitle_delta,
+                    on_user_transcript=self._on_live_user_transcript,
+                    on_subtitle_delta=self._on_live_subtitle_delta,
                     on_tool_event=on_tool_event,
                     on_status=self._push_live_status,
                     on_vision_status=self._push_vision_status,
@@ -422,9 +419,7 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
                 return
             self._current_state = state
         if state in ("listening", "thinking", "processing", "speaking"):
-            self.summon_overlay()
-        elif state == "idle":
-            self.schedule_demote()
+            self.cancel_demote()
         if self._wake_word_daemon:
             setter = getattr(self._wake_word_daemon, "set_nexus_state", None)
             if callable(setter):
@@ -581,6 +576,7 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
                         self.set_state("idle")
                 if ticks % 10 == 0:
                     self._ws_server.send_state(self._current_state)
+                self._maybe_publish_system_telemetry(ticks)
             except Exception as e:
                 logger.debug("Monitor state push error: %s", e)
             ticks += 1
@@ -649,8 +645,7 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
                 return
         except Exception:
             pass
-        if hasattr(self._ws_server, "send_subtitle_delta"):
-            self._ws_server.send_subtitle_delta(text, reset=is_first)
+        self._ws_server.send_subtitle_delta(text, reset=is_first)
 
     async def _on_ui_state_change(self, event) -> None:
         raw_state = getattr(event, "state", None)
@@ -680,6 +675,7 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
         if not cleaned:
             return
         self._ws_server.send_message("assistant", cleaned)
+        self._send_final_subtitle(cleaned)
 
     async def _on_user_message(self, event: UserMessage) -> None:
         text = (getattr(event, "content", "") or "").strip()
@@ -687,11 +683,14 @@ class OverlayIntegration(OverlayControlMixin, OverlayVoiceMixin):
             return
         source = getattr(event, "source", "text")
         self._ws_server.send_message("user", text, source=source)
-
     async def _on_tool_call(self, event) -> None:
         tool_name = getattr(event, "tool_name", "")
         if tool_name:
-            self._ws_server.send_tool_event(tool_name, "running")
+            arguments = getattr(event, "arguments", {}) or {}
+            action = str(arguments.get("action") or "") if isinstance(arguments, dict) else ""
+            self._ws_server.send_tool_event(
+                tool_name, "running", action=action, is_ui=bool(getattr(event, "is_ui", False))
+            )
             sources = [{"kind": "tool", "name": tool_name, "status": "reading"}]
 
             def _knowledge_sources() -> List[Dict[str, str]]:

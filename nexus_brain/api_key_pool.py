@@ -132,6 +132,8 @@ class ApiKeyPool:
         kw: Dict[str, Any] = {"api_key": key}
         if http_options is not None:
             kw["http_options"] = http_options
+        elif client_factory is None:
+            kw["http_options"] = {"api_version": "v1beta"}
         if client_factory is not None:
             return slot, client_factory(**kw)
         from google import genai
@@ -142,7 +144,9 @@ class ApiKeyPool:
         last_exc: Optional[Exception] = None
         all_slots = list(range(1, self.slot_count() + 1)) if self.slot_count() > 0 else []
         avail = [s for s in all_slots if self.is_slot_model_available(s, model)]
-        iter_slots = avail if avail else ([0] if not all_slots else [self.get_active_key()[0]])
+        if all_slots and not avail:
+            raise RuntimeError(f"All Gemini API key slots cooled down for {model or 'default'}")
+        iter_slots = avail if avail else [0]
         for slot in iter_slots:
             if slot in tried:
                 continue

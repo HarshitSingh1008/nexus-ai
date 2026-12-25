@@ -472,6 +472,8 @@ def cdp_type(text: str, *, target: Optional[str] = None, mark_id: Optional[int] 
     tab = ctx["active_tab"]
     prep = _eval_tab(tab["ws_url"], f"({JS_PREPARE_EDITABLE})({json.dumps({'target': target, 'mark_id': mark_id, 'clear_first': False})})")
     if not isinstance(prep, dict) or not prep.get("ok"):
+        if target is None and mark_id is None:
+            return None
         return {
             "success": False, "verified": False, "unverified_claim_guard": True,
             "error": (prep or {}).get("error", "No editable DOM element focused"),

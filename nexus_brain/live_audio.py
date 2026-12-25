@@ -254,6 +254,8 @@ class LiveAudioMixin:
         elif phase == "up":
             if not self._activity_active:
                 return
+            had_real_speech = bool(self._speech_seen and self._speech_ms >= 240) or bool(getattr(self, "_last_input_transcript", "").strip())
+            was_auto = self._auto_stop_on_silence
             self._activity_active = False
             self._auto_stop_on_silence = False
             self._activity_generation += 1
@@ -261,8 +263,12 @@ class LiveAudioMixin:
                 await session.send_realtime_input(activity_end=types.ActivityEnd())
             except Exception as exc:
                 logger.debug("Live activity_end failed: %s", exc)
-            self._set_state("thinking")
-            self._start_thinking_watchdog()
+            if was_auto and not had_real_speech:
+                self._cancel_thinking_watchdog()
+                self._set_state("idle")
+            else:
+                self._set_state("thinking")
+                self._start_thinking_watchdog()
         self._emit_status()
 
     async def toggle_activity(self) -> bool:
@@ -302,70 +308,20 @@ class LiveAudioMixin:
             except Exception as exc:
                 logger.warning("Live output stream close failed: %s", exc)
             self._output_stream = None
+        audio_out = getattr(self, "_audio_out", None)
+        if audio_out is not None and self._owns_output_stream:
+            audio_out.stop()
 
     def _ensure_output_stream(self) -> None:
         if self._output_stream is not None or not self._owns_output_stream:
             return
-        try:
-            import sounddevice as sd
+        audio_out = getattr(self, "_audio_out", None)
+        if audio_out is not None:
+            audio_out.ensure_started()
 
-            candidate_rates = []
-            for sample_rate in (24000, 48000):
-                try:
-                    sd.check_output_settings(
-                        samplerate=sample_rate, channels=1, dtype="int16"
-                    )
-                    candidate_rates.append(sample_rate)
-                except Exception as exc:
-                    logger.info(
-                        "Live output does not support %s Hz: %s", sample_rate, exc
-                    )
-
-            try:
-                output_device = sd.query_devices(kind="output")
-                default_rate = int(float(output_device.get("default_samplerate") or 0))
-                if default_rate and default_rate not in candidate_rates:
-                    sd.check_output_settings(
-                        samplerate=default_rate, channels=1, dtype="int16"
-                    )
-                    candidate_rates.append(default_rate)
-            except Exception as exc:
-                logger.info("Live output default-rate probe failed: %s", exc)
-
-            for sample_rate in candidate_rates:
-                stream = None
-                try:
-                    stream = sd.RawOutputStream(
-                        samplerate=sample_rate,
-                        channels=1,
-                        dtype="int16",
-                        blocksize=max(1, int(round(sample_rate * 0.04))),
-                        latency=0.15,
-                        callback=self._audio_output_callback,
-                    )
-                    stream.start()
-                    self._output_stream = stream
-                    self._output_sample_rate = sample_rate
-                    self._prebuffer_bytes = int(sample_rate * 0.12) * 2
-                    logger.info(
-                        "Live PCM output started at %s Hz", sample_rate
-                    )
-                    return
-                except Exception as exc:
-                    logger.warning(
-                        "Live output stream failed at %s Hz: %s", sample_rate, exc
-                    )
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except Exception as close_exc:
-                            logger.warning(
-                                "Failed Live output stream close after open error: %s",
-                                close_exc,
-                            )
-            logger.warning("No supported Live PCM output sample rate was found")
-        except Exception as exc:
-            logger.warning("Live PCM output unavailable: %s", exc)
+    def _on_audio_turn_finished(self) -> None:
+        self._set_state("idle")
+        self._emit_status()
 
     async def check_sleep_wake_jump(
         self,
@@ -397,7 +353,8 @@ class LiveAudioMixin:
             return False
         self._stop_output_stream()
         self._ensure_output_stream()
-        if self._output_stream is None:
+        audio_out = getattr(self, "_audio_out", None)
+        if self._output_stream is None and (audio_out is None or audio_out._stream is None):
             with self._buf_lock:
                 self._callback_active_audio = False
                 self._pcm_buf.clear()
@@ -410,20 +367,16 @@ class LiveAudioMixin:
     def enqueue_audio(self, pcm: bytes) -> None:
         if not pcm:
             return
-        if self._owns_output_stream:
-            stream = self._output_stream
-            if stream is None or getattr(stream, "active", True) is False:
-                self._reopen_output_stream()
-        data = bytes(pcm)
-        if len(data) % 2:
-            data = data[:-1]
-        if not data:
-            return
-        with self._buf_lock:
-            generation = self._playback_generation
-            output_rate = self._output_sample_rate
-        if output_rate != 24000:
-            try:
+        if self._output_stream is not None and not self._owns_output_stream:
+            data = bytes(pcm)
+            if len(data) % 2:
+                data = data[:-1]
+            if not data:
+                return
+            with self._buf_lock:
+                generation = self._playback_generation
+                output_rate = self._output_sample_rate
+            if output_rate != 24000:
                 import numpy as np
 
                 samples = np.frombuffer(data, dtype=np.int16)
@@ -431,36 +384,68 @@ class LiveAudioMixin:
                     resampled = np.empty(samples.size * 2, dtype=np.int16)
                     resampled[::2] = samples
                     if samples.size > 1:
-                        mids = (
-                            samples[:-1].astype(np.int32)
-                            + samples[1:].astype(np.int32)
-                        ) / 2.0
+                        mids = (samples[:-1].astype(np.int32) + samples[1:].astype(np.int32)) / 2.0
                         resampled[1:-1:2] = np.rint(mids).astype(np.int16)
                     resampled[-1] = samples[-1]
                 else:
-                    output_count = max(
-                        1, int(round(samples.size * output_rate / 24000))
-                    )
-                    source_positions = np.arange(samples.size, dtype=np.float64)
-                    target_positions = (
-                        np.arange(output_count, dtype=np.float64) * 24000 / output_rate
-                    )
+                    output_count = max(1, int(round(samples.size * output_rate / 24000)))
                     resampled = np.interp(
-                        target_positions, source_positions, samples
+                        np.arange(output_count, dtype=np.float64) * 24000 / output_rate,
+                        np.arange(samples.size, dtype=np.float64),
+                        samples,
                     ).astype(np.int16)
                 data = resampled.tobytes()
-            except Exception as exc:
-                logger.warning("Live PCM resampling failed: %s", exc)
-                return
+            with self._buf_lock:
+                if generation != self._playback_generation:
+                    return
+                if self._turn_audio_done or self._prebuffer_bytes == 0:
+                    self._priming = True
+                    self._turn_audio_done = False
+                    if self._prebuffer_bytes == 0 and output_rate:
+                        self._prebuffer_bytes = int(output_rate * 0.12) * 2
+                self._pcm_buf.extend(data)
+            return
+        audio_out = getattr(self, "_audio_out", None)
+        if audio_out is not None:
+            audio_out.write(bytes(pcm))
+
+    def _audio_output_callback(self, outdata: Any, frames: int, time_info: Any, status: Any) -> None:
+        """Legacy injected-stream callback for unit tests."""
+        needed = max(0, int(frames)) * 2
+        played = b""
         with self._buf_lock:
-            if generation != self._playback_generation:
+            if self._priming and (len(self._pcm_buf) >= self._prebuffer_bytes or self._turn_audio_done):
+                self._priming = False
+            if self._priming:
+                output = b"\x00" * needed
+                self._callback_active_audio = False
+            else:
+                take = min(needed, len(self._pcm_buf))
+                played = bytes(self._pcm_buf[:take])
+                output = played + b"\x00" * (needed - take)
+                del self._pcm_buf[:take]
+                self._callback_active_audio = take > 0
+            outdata[:needed] = output
+            finished = self._turn_audio_done and not self._pcm_buf and not self._callback_active_audio
+        if played:
+            self._emit_played_audio(played)
+        if finished:
+            self._set_state("idle")
+            self._emit_status()
+
+    def _emit_played_audio(self, pcm: bytes) -> None:
+        try:
+            import numpy as np
+
+            samples = np.frombuffer(pcm, dtype=np.int16)
+            if samples.size == 0:
                 return
-            if self._turn_audio_done or self._prebuffer_bytes == 0:
-                self._priming = True
-                self._turn_audio_done = False
-                if self._prebuffer_bytes == 0 and output_rate:
-                    self._prebuffer_bytes = int(output_rate * 0.12) * 2
-            self._pcm_buf.extend(data)
+            output_count = max(1, int(round(samples.size * 16000 / self._output_sample_rate)))
+            positions = np.arange(output_count, dtype=np.float64) * self._output_sample_rate / 16000
+            resampled = np.interp(positions, np.arange(samples.size, dtype=np.float64), samples.astype(np.float64)).astype(np.int16)
+            self._emit("on_audio_output", resampled.tobytes())
+        except Exception:
+            pass
 
     def flush_playback(self) -> float:
         """Clear pending PCM and abort active audio output buffer immediately."""
@@ -481,99 +466,23 @@ class LiveAudioMixin:
                 logger.debug("Live output stream abort/start failed (%s); reopening", exc)
                 self._stop_output_stream()
                 self._ensure_output_stream()
+        audio_out = getattr(self, "_audio_out", None)
+        if audio_out is not None and self._owns_output_stream:
+            audio_out.flush()
         self._last_barge_ms = (time.perf_counter() - started) * 1000.0
         return self._last_barge_ms
 
     def is_playing(self) -> bool:
+        audio_out = getattr(self, "_audio_out", None)
         with self._buf_lock:
-            return bool(self._pcm_buf) or self._callback_active_audio
-
-    def _audio_output_callback(
-        self, outdata: Any, frames: int, time_info: Any, status: Any
-    ) -> None:
-        """Drain buffered PCM into sounddevice without blocking the audio callback."""
-        if status:
-            with self._buf_lock:
-                has_active_audio = self._callback_active_audio or bool(self._pcm_buf)
-            if has_active_audio:
-                now = time.monotonic()
-                if now - getattr(self, "_last_underflow_warn_at", 0.0) >= 5.0:
-                    self._last_underflow_warn_at = now
-                    logger.warning("Live output callback status: %s", status)
-            else:
-                logger.debug("Live output callback idle status: %s", status)
-        needed = max(0, int(frames)) * 2
-        played = b""
-        try:
-            with self._buf_lock:
-                if self._priming and (
-                    len(self._pcm_buf) >= self._prebuffer_bytes
-                    or self._turn_audio_done
-                ):
-                    self._priming = False
-                if self._priming:
-                    output = b"\x00" * needed
-                    self._callback_active_audio = False
-                else:
-                    take = min(needed, len(self._pcm_buf))
-                    played = bytes(self._pcm_buf[:take])
-                    output = played + b"\x00" * (needed - take)
-                    del self._pcm_buf[:take]
-                    self._callback_active_audio = take > 0
-                outdata[:needed] = output
-                finished = (
-                    self._turn_audio_done
-                    and not self._pcm_buf
-                    and not self._callback_active_audio
-                )
-            if played:
-                self._emit_played_audio(played)
-            if finished:
-                self._set_state("idle")
-                self._emit_status()
-        except Exception as exc:
-            logger.warning("Live output callback failed: %s", exc, exc_info=True)
-            try:
-                outdata[:] = b"\x00" * len(outdata)
-            except Exception as silence_exc:
-                logger.warning(
-                    "Live output callback could not zero-fill: %s", silence_exc
-                )
-            with self._buf_lock:
-                self._callback_active_audio = False
-                finished = self._turn_audio_done and not self._pcm_buf
-            if "portaudio" in str(exc).lower() or "device" in str(exc).lower() or not getattr(self._output_stream, "active", True):
-                self._reopen_output_stream()
-            if finished:
-                self._set_state("idle")
-                self._emit_status()
-
-    def _emit_played_audio(self, pcm: bytes) -> None:
-        """Forward audio to the FFT tap at the rate it is actually played."""
-        try:
-            import numpy as np
-
-            samples = np.frombuffer(pcm, dtype=np.int16)
-            if samples.size == 0:
-                return
-            output_count = max(
-                1, int(round(samples.size * 16000 / self._output_sample_rate))
-            )
-            positions = (
-                np.arange(output_count, dtype=np.float64)
-                * self._output_sample_rate
-                / 16000
-            )
-            resampled = np.interp(
-                positions,
-                np.arange(samples.size, dtype=np.float64),
-                samples.astype(np.float64),
-            ).astype(np.int16)
-            self._emit("on_audio_output", resampled.tobytes())
-        except Exception as exc:
-            logger.warning("Live playback audio tap failed: %s", exc)
+            buf_playing = bool(self._pcm_buf) or self._callback_active_audio
+        return buf_playing or bool(audio_out and audio_out.is_playing())
 
     def _mark_output_turn_complete(self) -> None:
+        audio_out = getattr(self, "_audio_out", None)
+        if audio_out is not None and self._output_stream is None:
+            audio_out.mark_turn_complete()
+            return
         with self._buf_lock:
             self._turn_audio_done = True
             finished = not self._pcm_buf and not self._callback_active_audio

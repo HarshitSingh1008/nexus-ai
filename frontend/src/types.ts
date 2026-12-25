@@ -1,45 +1,97 @@
 export type State = 'idle' | 'listening' | 'thinking' | 'speaking' | 'error'
+export type HudTheme = 'cyber_cobalt' | 'crimson_sovereign' | 'stealth_obsidian'
+export type CursorMode = 'agent_cursor' | 'system_cursor'
+export type CursorSpeed = 'slow' | 'balanced' | 'fast'
+export type CursorAccent = 'sovereign_crimson' | 'skydive_cobalt'
 
-export interface StateConfig {
-  color: string
-  accent: string
-  speed: number
+export interface AudioDataStore {
+  current: { level: number; bins: number[] }
+  listeners: Set<(bins: number[]) => void>
 }
 
-export interface Config {
-  ringCount: number
-  ringBaseRadiusRatio: number
-  ringMultipliers: number[]
-  ringLineWidths: number[]
-  ringDashPatterns: [number, number][]
-  ringRotationSpeeds: number[]
-  ringGlobalAlphas: number[]
-  barCount: number
-  barBaseRadiusRatio: number
-  barMinLength: number
-  barMaxLength: number
-  barLineWidth: number
-  barShadowBlur: number
-  coreRadiusRatio: number
-  coreShadowBlur: number
-  particleBurstCount: number
-  particleBaseSpeed: number
-  particleSpeedVariance: number
-  particleBaseLife: number
-  particleDecayMin: number
-  particleDecayMax: number
-  particleSize: number
-  particleShadowBlur: number
-  idleBreatheSpeed: number
-  idleBreatheAmplitude: number
-  activeBreatheFactor: number
-  sweepSpeedFactor: number
-  sweepArcAngle: number
-  errorJitterProbability: number
-  errorJitterAlpha: number
-  bloomStrength: number
-  bloomThreshold: number
-  bloomRadius: number
+export interface AudioDeviceInfo {
+  index: number
+  name: string
+  hostapi: string
+  channels: number
+  default_samplerate: number
+  is_default: boolean
+}
+
+export interface McpServer {
+  id?: string
+  name?: string
+  status?: string
+  transport?: string
+  connected?: boolean
+  ready?: boolean
+}
+
+export interface HudTelemetry {
+  audio_devices: AudioDeviceInfo[]
+  active_audio_device: { index: number | null; name: string; hostapi: string; sample_rate: number }
+  speaker_muted: boolean
+  mic_muted: boolean
+  key_pool: { slot_count: number; active_slot: number; env_names: string[]; total_slots?: number; healthy_slots?: number; slots?: Array<{ slot: number; state: string }> }
+  mcp_hub: {
+    ready: number
+    total: number
+    ready_count?: number
+    total_count?: number
+    servers: McpServer[]
+  }
+  hud_config: { theme: HudTheme; cursor_mode: CursorMode; cursor_speed: CursorSpeed; cursor_accent: CursorAccent }
+  phone_remote: boolean
+}
+
+export interface SystemTelemetry {
+  type: 'system_telemetry'
+  brain_state: string
+  active_engine: 'gemini-4-live' | 'thinking_executor'
+  key_pool: {
+    active_slot: number
+    total_slots: number
+    healthy_slots: number
+    slots: Array<{ slot: number; state: string }>
+  }
+  tools_armed: number
+  tools_run_count: number
+  mcp_calls_count: number
+  recent_tools: Array<{
+    name: string
+    action: string
+    duration_ms: number | null
+    status: string
+    ts: number
+  }>
+  task_progress?: {
+    active: boolean
+    phase: 'IDLE' | 'PLANNING' | 'EXECUTING' | 'VERIFYING' | 'VERIFIED' | 'FAILED'
+    step_current: number
+    step_total: number
+    current_tool: string
+    label: string
+    can_abort: boolean
+    cpu_pct?: number
+    ram_pct?: number
+  }
+  runtime: {
+    rss_mb: number
+    eye_rollover_pct: number
+    eye_enabled: boolean
+    phone_remote_active: boolean
+    active_window_title: string
+    cursor_xy: [number, number]
+  }
+  audio_rms: { mic: number; speaker: number }
+}
+
+export interface SubtitleUpdate {
+  speaker: 'user' | 'nexus'
+  text: string
+  action_badge: string
+  is_final: boolean
+  reset?: boolean
 }
 
 export interface ToolActivity {
