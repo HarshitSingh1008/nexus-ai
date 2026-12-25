@@ -669,10 +669,16 @@ def main():
         signal.signal(signal.SIGTERM, signal_handler)
 
     # ─── Step 13: Print Boot Greeting ────────────────────────────────────────
+    try:
+        from nexus_brain.api_key_pool import get_api_key_pool
+        _slots = get_api_key_pool().slot_count()
+    except Exception:
+        _slots = 0
+    _mode = "Overlay" if (hasattr(args, "no_overlay") and not args.no_overlay) else "Headless"
     print()
     print("╔══════════════════════════════════════════════════════════╗")
-    print("║  NEXUS AI v4.0 — Autonomous Desktop Omni-Agent         ║")
-    print("║  Hardware: i3 7th Gen · 12GB RAM · Ollama + Groq API   ║")
+    print("║  NEXUS AI v5.5 — Sovereign HUD · Dual-Brain Cloud Agent  ║")
+    print(f"║  Runtime: {_mode:<8} · Active Key Slots: {_slots:<2}                ║")
     print("╚══════════════════════════════════════════════════════════╝")
     print()
 
@@ -865,8 +871,8 @@ def _run_headless_ui(orchestrator, loop: asyncio.AbstractEventLoop):
     loop_thread = _start_background_loop(loop)
 
     print("╔══════════════════════════════════════════════════════════╗")
-    print("║  JARVIS v4.0 — Autonomous Desktop Omni-Agent           ║")
-    print("║  Hardware: i3 7th Gen · 12GB RAM · Ollama + Groq API   ║")
+    print("║  NEXUS AI v5.5 — Sovereign HUD · Dual-Brain Cloud Agent  ║")
+    print("║  Runtime: Headless CLI                                   ║")
     print("╚══════════════════════════════════════════════════════════╝")
     print()
     print("Type 'exit' to quit.\n")
