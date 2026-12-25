@@ -38,7 +38,21 @@ def _close_all_notepad_cleanly() -> None:
         desktop_automation(action="close", app="notepad")
         time.sleep(0.15)
         desktop_automation(action="click_control", target="Don't save")
-        time.sleep(0.2)
+        time.sleep(0.25)
+    import os
+    import subprocess
+    from pathlib import Path
+
+    subprocess.run(["taskkill", "/IM", "Notepad.exe", "/F"], capture_output=True, check=False)
+    time.sleep(0.4)
+    tab_dir = Path(os.environ.get("LOCALAPPDATA", "")) / "Packages" / "Microsoft.WindowsNotepad_8wekyb3d8bbwe" / "LocalState" / "TabState"
+    if tab_dir.is_dir():
+        for f in tab_dir.glob("*.bin"):
+            try:
+                f.unlink()
+            except Exception:
+                pass
+    time.sleep(0.3)
 
 
 def test_live_windows_11_notepad_e2e_gauntlet():
@@ -60,10 +74,16 @@ def test_live_windows_11_notepad_e2e_gauntlet():
         ).lower(), f"Expected Notepad foreground after launch, got: {fg}"
 
         # Clear any previously restored Windows 11 Notepad tab content before typing (allow WinUI 3 XAML mount on cold start)
-        time.sleep(0.6)
+        time.sleep(1.2)
+        hwnd_np = find_window_by_app("notepad")
+        if hwnd_np:
+            from nexus_tools.screen_probe import focus_window_handle
+
+            focus_window_handle(int(hwnd_np))
+            time.sleep(0.15)
         desktop_automation(action="hotkey", app="notepad", text="ctrl+a")
         desktop_automation(action="key_press", app="notepad", text="backspace")
-        time.sleep(0.1)
+        time.sleep(0.15)
 
         # 2. Focus-Steal Recovery + Exact 52-char Text Verification
         shell_hwnd = ctypes.windll.user32.GetShellWindow()

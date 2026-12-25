@@ -15,6 +15,8 @@ import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from nexus_tools.browser_cdp_js import (
+    JS_DISPATCH_TYPE_EVENTS,
+    JS_FIND_ANY_VISIBLE_ELEMENT,
     JS_LOCATE_ELEMENT,
     JS_PREPARE_EDITABLE,
     JS_READ_TEXT,
@@ -22,6 +24,7 @@ from nexus_tools.browser_cdp_js import (
     JS_SELECT_OPTION,
     JS_SOM_COLLECT,
     JS_VIDEO_TELEMETRY,
+    JS_VISIBLE_ALERTS,
 )
 
 logger = logging.getLogger("nexus.browser_cdp")
@@ -136,7 +139,7 @@ def _run_coro(coro: Any) -> Any:
 
     t = threading.Thread(target=_runner, name="nexus-cdp-sync", daemon=True)
     t.start()
-    t.join(timeout=8.0)
+    t.join(timeout=12.0)
     if "err" in holder:
         raise holder["err"]
     return holder.get("res")
@@ -150,14 +153,16 @@ async def _cdp_rpc(ws_url: str, calls: List[Tuple[str, Dict[str, Any]]]) -> List
         for idx, (method, params) in enumerate(calls, start=1):
             await ws.send(json.dumps({"id": idx, "method": method, "params": params}))
             while True:
-                raw = await asyncio.wait_for(ws.recv(), timeout=4.0)
+                raw = await asyncio.wait_for(ws.recv(), timeout=8.0)
                 msg = json.loads(raw)
                 if msg.get("id") == idx:
                     if "error" in msg:
                         raise RuntimeError(str(msg["error"]))
                     results.append(msg.get("result") or {})
                     break
-            if method == "Input.dispatchMouseEvent":
+            if method == "Page.bringToFront":
+                await asyncio.sleep(0.05)
+            elif method == "Input.dispatchMouseEvent":
                 await asyncio.sleep(0.02)
     return results
 
@@ -240,6 +245,10 @@ def cdp_close_tab(query: str) -> Optional[Dict[str, Any]]:
         return {"success": False, "verified": False, "unverified_claim_guard": True, "error": f"Ambiguous tab close '{query}': matched {[m['title'] for m in matches]}"}
     target = matches[0]
     prev_active_id = str(ctx.get("active_tab", {}).get("id") or "")
+    for t in tabs:
+        if t["id"] == _ACTIVE_TAB_ID:
+            prev_active_id = t["id"]
+            break
     _http_text(f"http://127.0.0.1:{ctx['port']}/json/close/{target['id']}", timeout_s=0.5)
     if _ACTIVE_TAB_ID == target["id"]:
         _ACTIVE_TAB_ID = ""
@@ -253,8 +262,14 @@ def cdp_close_tab(query: str) -> Optional[Dict[str, Any]]:
             break
     prev_tab_still_active = any(t["id"] == prev_active_id and t.get("active") for t in remaining)
     if closed_ok and prev_active_id and prev_active_id != target["id"] and any(t["id"] == prev_active_id for t in remaining) and not prev_tab_still_active:
-        _http_text(f"http://127.0.0.1:{ctx['port']}/json/activate/{prev_active_id}", timeout_s=0.5)
-        _ACTIVE_TAB_ID = prev_active_id
+        time.sleep(0.12)
+        for _ in range(2):
+            _http_text(f"http://127.0.0.1:{ctx['port']}/json/activate/{prev_active_id}", timeout_s=0.5)
+            _ACTIVE_TAB_ID = prev_active_id
+            prev_obj = next((t for t in (list_tabs(ctx["port"]) or []) if t["id"] == prev_active_id), None)
+            if prev_obj and _eval_tab(prev_obj["ws_url"], "document.visibilityState") == "visible":
+                break
+            time.sleep(0.08)
     return {
         "success": closed_ok,
         "verified": closed_ok,
@@ -297,7 +312,11 @@ def cdp_set_of_mark(max_elements: int = 40) -> Optional[Dict[str, Any]]:
 
 def _dispatch_cdp_click(ws_url: str, css_x: int, css_y: int, clicks: int = 1, button: str = "left") -> None:
     btn = "right" if button == "right" else "left"
-    calls: List[Tuple[str, Dict[str, Any]]] = [("Page.bringToFront", {})]
+    calls: List[Tuple[str, Dict[str, Any]]] = [
+        ("Page.bringToFront", {}),
+        ("Emulation.setFocusEmulationEnabled", {"enabled": True}),
+        ("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": float(css_x), "y": float(css_y), "button": "none", "buttons": 0}),
+    ]
     for c in range(1, max(1, int(clicks)) + 1):
         calls.append(("Input.dispatchMouseEvent", {"type": "mousePressed", "x": float(css_x), "y": float(css_y), "button": btn, "buttons": 1, "clickCount": c}))
         calls.append(("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": float(css_x), "y": float(css_y), "button": btn, "buttons": 0, "clickCount": c}))
@@ -376,6 +395,7 @@ def cdp_click(
     active_controls = [{"mark_id": e["id"], "name": e["name"], "role": e["control_type"]} for e in refreshed.get("elements", [])]
     title_after = str(post_loc.get("title") or tab["title"])
     url_after = str(post_loc.get("url") or tab["url"])
+    visible_alerts = str(_eval_tab(tab["ws_url"], JS_VISIBLE_ALERTS) or "").strip()
     ev: Dict[str, Any] = {
         "foreground_verified": True,
         "clicked_element": {"name": loc.get("name", ""), "role": loc.get("role", ""), "tag": loc.get("tag", "")},
@@ -383,14 +403,42 @@ def cdp_click(
     }
     if checked_before is not None:
         ev["toggle_changed"] = bool(toggle_changed)
+    post_st: Dict[str, Any] = {"foreground_title": title_after, "url": url_after, "checked": checked_after, "active_controls": active_controls}
+    if visible_alerts:
+        post_st["visible_alerts"] = visible_alerts
+        return {
+            "success": True,
+            "verified": False,
+            "validation_error": visible_alerts,
+            "unverified_claim_guard": True,
+            "result": f"CDP clicked '{loc.get('name') or target or mark_id}' at ({px}, {py}) [validation_error: {visible_alerts}]",
+            "hint": f"Form/action rejected with validation error: '{visible_alerts}'. Fix the offending field (use clear_first=True to replace invalid text) before clicking submit again.",
+            "post_state": post_st,
+            "active_controls": active_controls,
+            "evidence": ev,
+        }
     return {
         "success": True,
         "verified": True,
         "result": f"CDP clicked '{loc.get('name') or target or mark_id}' at ({px}, {py})",
-        "post_state": {"foreground_title": title_after, "url": url_after, "checked": checked_after, "active_controls": active_controls},
+        "post_state": post_st,
         "active_controls": active_controls,
         "evidence": ev,
     }
+
+
+def cdp_find_element_rect(target: str) -> Optional[Dict[str, Any]]:
+    """Locate any visible on-screen DOM node (including non-interactive badges) for zero-click annotate."""
+    ctx = cdp_available_for_foreground(require_fg=False)
+    if not ctx or not str(target or "").strip():
+        return None
+    tab = ctx["active_tab"]
+    res = _eval_tab(tab["ws_url"], f"({JS_FIND_ANY_VISIBLE_ELEMENT})({json.dumps(str(target))})")
+    if not isinstance(res, dict) or "cx" not in res:
+        return None
+    px, py = _css_to_physical(ctx["hwnd"], int(res["cx"]), int(res["cy"]), float(res.get("dpr") or 1.0), int(res.get("outer_h") or 0), int(res.get("inner_h") or 0))
+    rad = max(24, int(max(int(res.get("w") or 24), int(res.get("h") or 24)) * 0.6))
+    return {"px": px, "py": py, "radius": rad, "tag": res.get("tag", ""), "name": res.get("name", "")}
 
 
 def cdp_select_option(*, target: Optional[str] = None, mark_id: Optional[int] = None, text: str = "") -> Optional[Dict[str, Any]]:
@@ -417,17 +465,20 @@ def cdp_select_option(*, target: Optional[str] = None, mark_id: Optional[int] = 
     }
 
 
-def cdp_type(text: str, *, target: Optional[str] = None, mark_id: Optional[int] = None, clear_first: bool = False) -> Optional[Dict[str, Any]]:
+def cdp_type(text: str, *, target: Optional[str] = None, mark_id: Optional[int] = None, clear_first: bool = False, press_enter: bool = False) -> Optional[Dict[str, Any]]:
     ctx = cdp_available_for_foreground(require_fg=True)
     if not ctx:
         return None
     tab = ctx["active_tab"]
-    prep = _eval_tab(tab["ws_url"], f"({JS_PREPARE_EDITABLE})({json.dumps({'target': target, 'mark_id': mark_id, 'clear_first': clear_first})})")
+    prep = _eval_tab(tab["ws_url"], f"({JS_PREPARE_EDITABLE})({json.dumps({'target': target, 'mark_id': mark_id, 'clear_first': False})})")
     if not isinstance(prep, dict) or not prep.get("ok"):
         return {
             "success": False, "verified": False, "unverified_claim_guard": True,
             "error": (prep or {}).get("error", "No editable DOM element focused"),
         }
+    text_before = str(prep.get("current_text") or "")
+    if clear_first:
+        _eval_tab(tab["ws_url"], f"({JS_PREPARE_EDITABLE})({json.dumps({'target': target, 'mark_id': mark_id, 'clear_first': True})})")
     px, py = _css_to_physical(ctx["hwnd"], int(prep["cx"]), int(prep["cy"]), float(prep.get("dpr") or 1.0), int(prep.get("outer_h") or 0), int(prep.get("inner_h") or 0))
     _animate_cursor(px, py, status="ok")
     _run_coro(_cdp_rpc(tab["ws_url"], [("Input.insertText", {"text": str(text)})]))
@@ -436,15 +487,27 @@ def cdp_type(text: str, *, target: Optional[str] = None, mark_id: Optional[int] 
     if str(text) not in cur_text:
         after = _eval_tab(tab["ws_url"], f"({JS_PREPARE_EDITABLE})({json.dumps({'target': target, 'mark_id': mark_id, 'clear_first': clear_first, 'fallback_text': str(text)})})") or {}
         cur_text = str(after.get("current_text") or "")
+    ev_info = _eval_tab(tab["ws_url"], f"({JS_DISPATCH_TYPE_EVENTS})({json.dumps({'press_enter': press_enter})})") or {}
+    visible_alerts = str(_eval_tab(tab["ws_url"], JS_VISIBLE_ALERTS) or "").strip() if press_enter else ""
     entered = str(text) in cur_text
-    return {
-        "success": entered, "verified": entered,
-        **({} if entered else {"unverified_claim_guard": True}),
+    ps: Dict[str, Any] = {"value_after": cur_text[:200], "chars_typed": len(str(text))}
+    if isinstance(ev_info, dict) and ev_info.get("visible_links"):
+        ps["visible_links"] = ev_info["visible_links"]
+    out: Dict[str, Any] = {
+        "success": entered,
+        "verified": entered and not visible_alerts,
+        **({} if (entered and not visible_alerts) else {"unverified_claim_guard": True}),
         "result": f"CDP typed {len(str(text))} chars" if entered else None,
         "error": None if entered else "CDP text verification failed after insertText",
-        "post_state": {"value_after": cur_text[:200], "chars_typed": len(str(text))},
-        "evidence": {"foreground_verified": True, "text_entered": entered},
+        "post_state": ps,
+        "evidence": {"foreground_verified": True, "text_entered": entered, "text_before": text_before[:200], "text_after": cur_text[:200], "cleared": bool(clear_first)},
     }
+    if not clear_first and text_before.strip():
+        out["note"] = "Appended to existing text. Pass clear_first=True to replace existing content completely."
+    if visible_alerts:
+        out["validation_error"] = visible_alerts
+        ps["visible_alerts"] = visible_alerts
+    return out
 
 
 def cdp_scroll(scroll_amount: int = -12) -> Optional[Dict[str, Any]]:

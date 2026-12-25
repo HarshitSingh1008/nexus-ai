@@ -110,35 +110,23 @@ def handle_annotate(
     if (x is None or y is None) and (target or label):
         hint = str(target or label).strip()
         try:
-            from nexus_tools.browser_cdp import _css_to_physical, _eval_tab, cdp_available_for_foreground
+            from nexus_tools.browser_cdp import cdp_find_element_rect
 
-            ctx = cdp_available_for_foreground(require_fg=False)
-            if ctx:
-                tab = ctx["active_tab"]
-                loc = _eval_tab(
-                    tab["ws_url"],
-                    f"""(() => {{
-                        const q = {json.dumps(hint.lower())};
-                        for (const el of document.querySelectorAll('a,button,span,div,input,h1,h2,h3,p,label')) {{
-                            const t = (el.innerText || el.getAttribute('aria-label') || '').trim().toLowerCase();
-                            if (t && (t === q || t.includes(q))) {{
-                                const r = el.getBoundingClientRect();
-                                if (r.width >= 4 && r.height >= 4) {{
-                                    return {{cx: Math.round(r.left + r.width/2), cy: Math.round(r.top + r.height/2), dpr: window.devicePixelRatio||1, oh: window.outerHeight||window.innerHeight, ih: window.innerHeight}};
-                                }}
-                            }}
-                        }}
-                        return null;
-                    }})()""",
-                )
-                if isinstance(loc, dict) and "cx" in loc:
-                    px, py = _css_to_physical(ctx["hwnd"], int(loc["cx"]), int(loc["cy"]), float(loc.get("dpr") or 1.0), int(loc.get("oh") or 0), int(loc.get("ih") or 0))
-                    ann = cur.add_annotation(shape=sh, x=px, y=py, radius=int(radius or 32), label=str(label or ""), color=str(color or "#00E5FF"), duration_s=float(duration_s or 12.0))
-                    return {"success": True, "verified": True, "result": f"Annotated {sh} on '{hint}' at ({px}, {py})", "post_state": {"annotation": ann, "active_count": len(cur.get_active_annotations())}}
+            rect_info = cdp_find_element_rect(hint)
+            if isinstance(rect_info, dict) and "px" in rect_info:
+                px, py = int(rect_info["px"]), int(rect_info["py"])
+                rad = int(radius or rect_info.get("radius") or 32)
+                ann = cur.add_annotation(shape=sh, x=px, y=py, radius=rad, label=str(label or ""), color=str(color or "#00E5FF"), duration_s=float(duration_s or 12.0))
+                return {"success": True, "verified": True, "result": f"Annotated {sh} on '{hint}' at ({px}, {py})", "post_state": {"annotation": ann, "active_count": len(cur.get_active_annotations())}}
         except Exception:
             pass
     if x is None or y is None:
-        return {"success": False, "verified": False, "error": "x and y (or target) required for annotate"}
+        return {
+            "success": False,
+            "verified": False,
+            "unverified_claim_guard": True,
+            "error": "annotate requires either target='<visible element text or badge>' OR explicit (x, y) coordinates. Retry with target or (x, y).",
+        }
     px, py = resolve_screen_coords(x, y, coord_space=coord_space)
     px2, py2 = resolve_screen_coords(x2, y2, coord_space=coord_space) if (x2 is not None and y2 is not None) else (None, None)
     ann = cur.add_annotation(

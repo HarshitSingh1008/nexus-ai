@@ -231,10 +231,24 @@ JS_PREPARE_EDITABLE = r"""
   el.focus();
   if (spec.clear_first) {
     if (isInput) {
-      el.value = '';
+      const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) desc.set.call(el, '');
+      else el.value = '';
       el.dispatchEvent(new Event('input', { bubbles: true }));
     } else {
+      el.innerHTML = '';
       el.textContent = '';
+      try {
+        const sel = window.getSelection();
+        if (sel) {
+          const rng = document.createRange();
+          rng.selectNodeContents(el);
+          rng.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(rng);
+        }
+      } catch (_e) {}
       el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
     }
   }
@@ -383,4 +397,96 @@ JS_VIDEO_TELEMETRY = r"""
     src: String(playing.currentSrc || playing.src || '')
   };
 })()
+"""
+
+JS_FIND_ANY_VISIBLE_ELEMENT = r"""
+((target) => {
+  const q = String(target || '').trim().toLowerCase();
+  if (!q) return null;
+  const tokens = q.split(/\s+/).filter(Boolean);
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+  let best = null;
+  let bestScore = -1;
+  for (const el of document.querySelectorAll('body *')) {
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.02) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.right < 0 || r.top > vh || r.left > vw) continue;
+    const hay = [
+      el.innerText || '', el.getAttribute('aria-label') || '', el.getAttribute('title') || '',
+      el.id || '', typeof el.className === 'string' ? el.className : '', el.getAttribute('data-testid') || ''
+    ].join(' ').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!hay) continue;
+    let sc = 0;
+    if (hay === q) sc = 1000;
+    else if (hay.includes(q)) sc = 500;
+    else if (tokens.every(t => hay.includes(t))) sc = 250;
+    else {
+      const hits = tokens.filter(t => t.length >= 4 && hay.includes(t)).length;
+      if (hits > 0) sc = 100 * hits;
+      else continue;
+    }
+    const area = Math.max(1, r.width * r.height);
+    sc -= Math.min(200, Math.log10(area) * 30);
+    if (sc > bestScore) {
+      bestScore = sc;
+      best = {
+        cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2),
+        w: Math.round(r.width), h: Math.round(r.height),
+        tag: el.tagName.toLowerCase(),
+        name: (el.innerText || el.getAttribute('aria-label') || el.id || '').trim().slice(0, 80),
+        dpr: window.devicePixelRatio || 1,
+        outer_h: window.outerHeight || window.innerHeight,
+        inner_h: window.innerHeight
+      };
+    }
+  }
+  return best;
+})
+"""
+
+JS_VISIBLE_ALERTS = r"""
+(() => {
+  const sels = ['[role="alert"]', '[aria-live]', '.error', '.invalid-feedback', '.alert-danger', '#err', '#error'];
+  const out = [];
+  for (const el of document.querySelectorAll(sels.join(','))) {
+    const st = window.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden') continue;
+    const t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (t && !out.includes(t)) out.push(t);
+  }
+  return out.join(' | ').slice(0, 240);
+})()
+"""
+
+JS_DISPATCH_TYPE_EVENTS = r"""
+((spec) => {
+  const el = document.activeElement;
+  if (!el) return { visible_links: [] };
+  for (const ev of ['input', 'change', 'keyup']) {
+    try { el.dispatchEvent(new Event(ev, { bubbles: true })); } catch (_e) {}
+  }
+  if (spec && spec.press_enter) {
+    for (const k of ['keydown', 'keypress', 'keyup']) {
+      try { el.dispatchEvent(new KeyboardEvent(k, { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true })); } catch (_e) {}
+    }
+  }
+  const isSearch = Boolean(
+    (el.type || '').toLowerCase() === 'search' ||
+    ((el.getAttribute('aria-label') || el.placeholder || el.id || '').toLowerCase().includes('search'))
+  );
+  const links = [];
+  if (isSearch) {
+    for (const a of document.querySelectorAll('a[href], [role="link"], .result')) {
+      const r = a.getBoundingClientRect();
+      if (r.width >= 4 && r.height >= 4) {
+        const t = (a.innerText || '').replace(/\s+/g, ' ').trim();
+        if (t) links.push(t.slice(0, 80));
+      }
+      if (links.length >= 6) break;
+    }
+  }
+  return { visible_links: links };
+})
 """

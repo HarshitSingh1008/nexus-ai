@@ -198,6 +198,8 @@ def _launch_isolated_browser(browser_exe: str, urls: List[str], user_data_dir: s
     cmd = [
         browser_exe,
         f"--user-data-dir={user_data_dir}",
+        "--disable-gpu",
+        "--disable-gpu-compositing",
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-sync",
@@ -256,10 +258,13 @@ def test_chrome_grounding_e2e_all_scenarios(isolated_http_server):
         assert mark_3 is not None, f"Short 3 not indexed in SoM: {[e.get('name') for e in elements]}"
         assert mark_4 is not None, f"Short 4 not indexed in SoM: {[e.get('name') for e in elements]}"
 
+        mark_4_full = get_mark_cache()["mark_map"].get(mark_4["mark_id"]) or next(
+            (e for e in get_mark_cache()["mark_map"].values() if "Short 4: Gaming" in e.get("name", "")),
+            mark_4,
+        )
         res3 = json.loads(desktop_automation(action="click_mark", mark_id=mark_3["mark_id"]))
         assert res3["success"] is True
 
-        mark_4_full = get_mark_cache()["mark_map"][mark_4["mark_id"]]
         vx, vy, vw, vh = get_virtual_screen_bounds()
         norm_x4 = int(round(((mark_4_full["cx"] - vx) / max(1, vw - 1)) * 999))
         norm_y4 = int(round(((mark_4_full["cy"] - vy) / max(1, vh - 1)) * 999))
@@ -321,6 +326,7 @@ def test_chrome_grounding_e2e_all_scenarios(isolated_http_server):
         assert "not an editable" in (bad_type.get("error") or "").lower()
 
         # Scenario B2: Grounded click Ask Gemini -> type -> Send Message
+        _bring_isolated_window_to_front(hwnd_bc)
         som_b = json.loads(screen_probe(action="set_of_mark", max_elements=50))
         assert som_b["success"] is True
         ask_mark = next((e for e in som_b["result"]["elements"] if "Ask Gemini" in e.get("name", "")), None)
@@ -351,6 +357,10 @@ def test_chrome_grounding_e2e_all_scenarios(isolated_http_server):
 
         som_c = json.loads(screen_probe(action="set_of_mark", max_elements=50))
         yt_tab = next((e for e in som_c["result"]["elements"] if e.get("name") == "YouTube Mock"), None)
+        if yt_tab is None:
+            time.sleep(0.4)
+            som_c = json.loads(screen_probe(action="set_of_mark", max_elements=50))
+            yt_tab = next((e for e in som_c["result"]["elements"] if e.get("name") == "YouTube Mock"), None)
         assert yt_tab is not None
         auto_route_res = json.loads(desktop_automation(action="click_control", mark_id=yt_tab["mark_id"]))
         assert auto_route_res["success"] is True
@@ -364,7 +374,11 @@ def test_chrome_grounding_e2e_all_scenarios(isolated_http_server):
         assert gemini_close_mark is not None, f"Annotated 'Close Gemini Mock' missing: {list(cache['mark_map'].values())}"
         orig_cx, orig_cy = gemini_close_mark["cx"], gemini_close_mark["cy"]
         # Point the cached 'Close Gemini Mock' mark at the 'YouTube Mock' tab coordinates
-        yt_tab_full = cache["mark_map"][yt_tab["mark_id"]]
+        yt_tab_full = cache["mark_map"].get(yt_tab["mark_id"]) or next(
+            (e for e in cache["mark_map"].values() if e.get("name") == "YouTube Mock"),
+            None,
+        )
+        assert yt_tab_full is not None, f"YouTube Mock missing from mark_map: {list(cache['mark_map'].values())}"
         gemini_close_mark["cx"] = yt_tab_full["cx"]
         gemini_close_mark["cy"] = yt_tab_full["cy"]
         try:

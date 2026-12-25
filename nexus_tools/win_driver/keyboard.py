@@ -175,13 +175,13 @@ def win32_hotkey(keys: List[str]) -> None:
                 _send_vk(mvk, key_up=False)
                 pressed_mods.append(mvk)
             if mods and mains:
-                time.sleep(0.025)
+                time.sleep(0.04)
             for k in mains:
                 vk = _to_vk(k)
                 _send_vk(vk, key_up=False)
                 _send_vk(vk, key_up=True)
             if pressed_mods:
-                time.sleep(0.025)
+                time.sleep(0.04)
         finally:
             for mvk in reversed(pressed_mods):
                 try:

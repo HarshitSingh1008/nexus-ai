@@ -308,7 +308,7 @@ def check_editable_focus() -> Tuple[bool, Optional[Dict[str, Any]], Optional[str
     fg = get_foreground_window()
     proc = str(fg.get("process") or "").strip().lower()
     browser_non_editable = {"document", "group", "text", "custom", "listitem", "image", "hyperlink"}
-    is_non_editable = role in _NON_EDITABLE_ROLES or (proc in _BROWSER_PROCS and role in browser_non_editable)
+    is_non_editable = (role in _NON_EDITABLE_ROLES and not (proc == "notepad.exe" and role == "window")) or (proc in _BROWSER_PROCS and role in browser_non_editable)
     if is_non_editable:
         warn = (
             f"Refused to type: focused element '{focused.get('role', 'Unknown')}: {focused.get('name', '')}' "

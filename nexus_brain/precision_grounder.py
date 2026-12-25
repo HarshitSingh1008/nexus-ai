@@ -101,27 +101,30 @@ def _default_vlm_call(image: Image.Image, prompt: str) -> str:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         return str(data["choices"][0]["message"]["content"])
 
-    api_key = _get_api_key()
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured for precision_grounder")
-    from google import genai
     from google.genai import types
+    from nexus_brain.api_key_pool import get_api_key_pool
 
-    client = genai.Client(api_key=api_key)
+    pool = get_api_key_pool()
+    if pool.slot_count() == 0 and not _get_api_key():
+        raise RuntimeError("GEMINI_API_KEY is not configured for precision_grounder")
     models = [
         os.environ.get("NEXUS_GROUNDER_MODEL", "").strip() or "gemini-2.5-flash",
         "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
     ]
     last_err: Optional[Exception] = None
     for model in dict.fromkeys(models):
         try:
             cfg_kwargs: Dict[str, Any] = {"temperature": 0.0, "max_output_tokens": 128}
-            if hasattr(types, "ThinkingConfig"):
+            if hasattr(types, "ThinkingConfig") and "lite" not in model:
                 cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-            resp = client.models.generate_content(
+            _slot, resp = pool.run_with_key_failover(
+                lambda _s, c, m=model, ck=cfg_kwargs: c.models.generate_content(
+                    model=m,
+                    contents=[types.Part.from_bytes(data=img_bytes, mime_type="image/png"), prompt],
+                    config=types.GenerateContentConfig(**ck),
+                ),
                 model=model,
-                contents=[types.Part.from_bytes(data=img_bytes, mime_type="image/png"), prompt],
-                config=types.GenerateContentConfig(**cfg_kwargs),
             )
             if getattr(resp, "text", None):
                 return str(resp.text)

@@ -75,6 +75,9 @@ def test_zero_bloat_startup_and_no_raw_mcp_schemas_in_live_config():
     cat = hub.list_catalog()["servers"]
     names = {s["name"] for s in cat}
     assert {"github", "context7", "notion", "google_workspace", "serena", "blender", "sqlite", "postgres"} <= names
+    by_name = {s["name"]: s for s in cat}
+    assert by_name["google_workspace"]["status"] == "ready"
+    assert by_name["sqlite"]["status"] == "ready"
     assert len(hub._conns) == 0
     sys_prompt = build_system_instruction()
     assert "mcp-server-sqlite" not in sys_prompt

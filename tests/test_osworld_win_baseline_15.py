@@ -441,6 +441,8 @@ def _launch_browser(exe: str, urls: List[str], user_dir: str) -> subprocess.Pope
             exe,
             f"--remote-debugging-port={cdp_port}",
             f"--user-data-dir={user_dir}",
+            "--disable-gpu",
+            "--disable-gpu-compositing",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-sync",

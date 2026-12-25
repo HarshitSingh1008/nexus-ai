@@ -63,14 +63,14 @@ def watch_video(
         if local_path.stat().st_size > 100 * 1024 * 1024:
             return {"success": False, "error": "Video file exceeds 100 MB limit"}
 
-    api_key = _get_api_key()
-    if not api_key and client_factory is None:
+    from google.genai import types
+    from nexus_brain.api_key_pool import get_api_key_pool
+
+    pool = get_api_key_pool()
+    if pool.slot_count() == 0 and not _get_api_key() and client_factory is None:
         return {"success": False, "error": "GEMINI_API_KEY is not configured for watch_video"}
 
-    from google import genai
-    from google.genai import types
-
-    client = client_factory(api_key=api_key) if client_factory is not None else genai.Client(api_key=api_key)
+    _slot, client = pool.get_genai_client(client_factory=client_factory)
     prompt = (
         f"Goal: {goal.strip() or 'Extract every actionable configuration or workflow step shown in this video.'}\n"
         "Watch the video carefully and read all on-screen text, values, and actions.\n"
@@ -97,14 +97,19 @@ def watch_video(
         models = [
             os.environ.get("NEXUS_VIDEO_MODEL", "").strip() or "gemini-2.5-flash",
             "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
         ]
         last_err: Optional[Exception] = None
         for model in dict.fromkeys(models):
             try:
-                resp = client.models.generate_content(
+                _s, resp = pool.run_with_key_failover(
+                    lambda _sl, c, m=model: c.models.generate_content(
+                        model=m,
+                        contents=[video_part, prompt],
+                        config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=1024),
+                    ),
                     model=model,
-                    contents=[video_part, prompt],
-                    config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=1024),
+                    client_factory=client_factory,
                 )
                 text = str(getattr(resp, "text", "") or "")
                 if text:

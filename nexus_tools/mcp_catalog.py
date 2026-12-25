@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -123,6 +124,21 @@ def load_catalog(extra_servers: Optional[Dict[str, Dict[str, Any]]] = None) -> D
     return catalog
 
 
+def resolve_command_path(cmd: str) -> Optional[str]:
+    """Resolve executable from PATH or the active venv Scripts/bin directory."""
+    c = str(cmd or "").strip()
+    if not c:
+        return None
+    if Path(c).exists():
+        return str(Path(c))
+    venv_dir = Path(sys.executable).parent
+    for cand_name in (c, f"{c}.exe"):
+        cand = venv_dir / cand_name
+        if cand.exists():
+            return str(cand)
+    return shutil.which(c)
+
+
 def inspect_server_status(
     name: str,
     spec: Dict[str, Any],
@@ -138,7 +154,7 @@ def inspect_server_status(
         transport = str(spec.get("transport") or "stdio").lower()
         if transport == "stdio":
             cmd = str(spec.get("command") or "").strip()
-            has_cmd = bool(cmd and (Path(cmd).exists() or shutil.which(cmd)))
+            has_cmd = bool(resolve_command_path(cmd))
             if not has_cmd:
                 status = "missing_runtime"
             elif missing_env:

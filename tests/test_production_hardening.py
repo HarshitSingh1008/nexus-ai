@@ -550,3 +550,19 @@ async def test_duplicate_failure_loop_breaker_blocks_and_resets():
         guard.reset_turn()
         if old_tool is not None:
             reg._tools["desktop_automation"] = old_tool
+
+
+def test_loop_guard_blocks_repeated_validation_error_and_annotate_missing_args():
+    from nexus_tools.loop_guard import DuplicateFailureLoopGuard
+    from nexus_tools.win_driver.creative_actions import handle_annotate
+
+    lg = DuplicateFailureLoopGuard()
+    inp = {"action": "click_control", "target": "Submit Portal"}
+    lg.record_result("desktop_automation", inp, {"success": True, "verified": False, "validation_error": "Prefix NX- required"})
+    blk = lg.check_before_execute("desktop_automation", inp)
+    assert blk is not None and blk["loop_blocked"] is True
+    assert "Prefix NX- required" in blk["error"]
+
+    ann_err = handle_annotate(shape="circle", color="green")
+    assert ann_err["success"] is False and ann_err["unverified_claim_guard"] is True
+    assert "target=" in ann_err["error"] and "(x, y)" in ann_err["error"]

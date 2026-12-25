@@ -18,6 +18,7 @@ import psutil
 from nexus_tools.mcp_catalog import (
     list_catalog_statuses,
     load_catalog,
+    resolve_command_path,
     resolve_env_placeholders,
 )
 
@@ -286,9 +287,11 @@ class MCPHub:
             if transport == "http":
                 conn = _HttpMcpConn(server, str(spec["url"]), headers=spec.get("headers"))
             else:
+                raw_cmd = str(spec["command"])
+                cmd_path = resolve_command_path(raw_cmd) or raw_cmd
                 conn = _StdioMcpConn(
                     server,
-                    str(spec["command"]),
+                    cmd_path,
                     [str(a) for a in (spec.get("args") or [])],
                     env=spec.get("env"),
                 )

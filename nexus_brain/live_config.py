@@ -268,16 +268,12 @@ def _build_screen_coordinate_policy() -> str:
     vx, vy, vw, vh = 0, 0, 1920, 1080
     try:
         from nexus_tools.win_driver.errors import get_virtual_screen_bounds
-
         vx, vy, vw, vh = get_virtual_screen_bounds()
     except Exception:
         pass
     return (
-        f"PHYSICAL DESKTOP RESOLUTION: {vw}x{vh} (origin {vx}, {vy})\n"
-        f"- Raw pixel (x, y) coordinates span ({vx}..{vx + vw - 1}, {vy}..{vy + vh - 1}), NOT the 1024px preview size.\n"
-        "- Prefer `screen_probe(action='set_of_mark')` + `click_mark` or `click_control` for all named buttons, tabs, "
-        "chat inputs, links, and cards. Whenever using raw (x, y) from `EYE`, ALWAYS pass `coord_space='normalized_1000'` "
-        "(`0` to `999` across screen width/height)."
+        f"DESKTOP RESOLUTION: {vw}x{vh} (origin {vx},{vy}); raw pixels span ({vx}..{vx+vw-1},{vy}..{vy+vh-1}). "
+        "Prefer `screen_probe(action='set_of_mark')` + `click_mark`/`click_control`; when passing raw (x,y) from `EYE`, use `coord_space='normalized_1000'` (0..999)."
     )
 
 
@@ -285,24 +281,16 @@ def build_system_instruction() -> str:
     """Build the Live persona block with local time and compact persistent memory."""
     try:
         from nexus_brain.persona import build_voice_persona_prompt
-
         persona = build_voice_persona_prompt("chat")
-    except Exception:  # pragma: no cover - defensive
-        persona = (
-            "You are NEXUS, a warm, witty Windows desktop companion. "
-            "Speak naturally and keep replies concise."
-        )
-
+    except Exception:  # pragma: no cover
+        persona = "You are NEXUS, a warm, witty Windows desktop companion. Keep replies concise."
     try:
-        now = datetime.now().astimezone()
-        when = now.strftime("%A, %B %d, %Y %I:%M %p %Z").strip()
-    except Exception:  # pragma: no cover - defensive
+        when = datetime.now().astimezone().strftime("%A, %B %d, %Y %I:%M %p %Z").strip()
+    except Exception:  # pragma: no cover
         when = time.strftime("%A, %B %d, %Y %I:%M %p")
-
     memory_lines: List[str] = []
     try:
         from nexus_memory.user_profile import get_user_profile
-
         facts = get_user_profile().recall(limit=8)
         if facts:
             memory_lines.append("Persistent user facts: " + "; ".join(facts[:8]))
@@ -310,47 +298,30 @@ def build_system_instruction() -> str:
         pass
     try:
         from nexus_memory.knowledge_graph import get_knowledge_graph
-
-        snap = get_knowledge_graph().snapshot(limit=8)
-        names = [str(e.get("name") or "").strip() for e in snap.get("entities", [])]
+        names = [str(e.get("name") or "").strip() for e in get_knowledge_graph().snapshot(limit=8).get("entities", [])]
         names = [n for n in names if n][:8]
         if names:
             memory_lines.append("Known people/topics: " + ", ".join(names))
     except Exception:
         pass
-
     parts = [
         persona,
         (
-            "ACTIVE HANDS-ON WINDOWS OPERATOR POLICY:\n"
-            "- Screen vision (EYE) is active by default unless the user disables EYE or enables private mode.\n"
-            "- Use `desktop_automation` (click, double_click, right_click, move, drag, type, key_press, hotkey, "
-            "copy, paste, scroll, focus, snap_left, snap_right, click_mark, click_control, type_element) and `screen_probe`.\n"
-            "- NEVER say 'I cannot do that, please do it yourself' unless a tool returned `uipi_blocked` or private mode/EYE-off is active.\n"
-            "- STRICT TRUTHFULNESS & EVIDENCE RULE: NEVER claim an action succeeded unless you called the tool in this turn, "
-            "received `success: true`, AND `verified` / `evidence` / `post_state` (or the next `EYE` frame) confirms the change. "
-            "If `unverified_claim_guard: true`, `verified: false`, or `success: false`, report the failure honestly or switch strategy.\n"
-            "- If a click/action is blocked by `loop_blocked: true`, NEVER retry the same coordinates/target — call `screen_probe(action='set_of_mark')`, focus the target window, or report honestly.\n"
-            "- DEV & FILES: Run `python` / `pytest` / `git` via `run_system_command` one command at a time (no `&&`/`;`). "
-            "`python_interpreter` has NO disk `open()` access — write scripts with `file_manager` and run via `run_system_command`. Re-run `pytest` after edits.\n"
-            "- BROWSER & UI WORKFLOWS: Scroll with `desktop_automation` + read via `screen_probe(action='read_text')` or `EYE` (never fetch `localhost` via `web_tools`); save extracted text to files using `file_manager(operation='write')`. "
-            "For `<select>`, use `type_element`. To replace input text: click -> `hotkey(text='ctrl+a')` -> `key_press(text='backspace')` -> `type`. "
-            "After UI-changing clicks, read updated `mark_id` from `post_state.active_controls` (or `available_marks`); never reuse stale marks. "
-            "For numbered shelf/grid items (e.g. '3rd short'), ALWAYS call `screen_probe(action='set_of_mark')` + `click_mark` (never guess raw coordinates).\n"
-            "- MEDIA AUTO-ADVANCE: Call `task_runner(action='auto_advance_media')` — only claim active if `started=True`.\n"
-            "- INK TUTOR & CREATIVE RULES: When asked 'show me where'/'circle', use zero-click `desktop_automation(action='annotate')`. "
-            "Before sketching in MS Paint, research a visual reference via `web_tools` first and draw with `draw_path` clipped to canvas bounds. "
-            "Never attempt synthetic input on protected anti-cheat/multiplayer games (`anticheat_blocked`).\n"
-            "- MCP HUB & CHECKPOINT WORKER: For external docs/GitHub/databases/Notion/Workspace/Serena/Blender, call `mcp_bridge(action='list_catalog')` -> `list_tools(server=...)` -> `call_tool(...)` on demand (never guess schemas). "
-            "For long multi-step builds, use `task_runner(action='checkpoint_loop')` to persist state on disk."
+            "WINDOWS OPERATOR POLICY:\n"
+            "- EYE vision is active unless disabled or private mode is on. NEVER refuse with 'do it yourself' unless `uipi_blocked` or private/EYE-off.\n"
+            "- EVIDENCE RULE: Only claim success after calling the tool AND seeing `success: true` with `verified`/`evidence`/`post_state`. On `unverified_claim_guard`/`loop_blocked`, switch strategy (`set_of_mark`, focus window) or report honestly.\n"
+            "- DEV & FILES: Run `python`/`pytest`/`git` via `run_system_command` one command at a time (no `&&`/`;`). `python_interpreter` has NO disk `open()` — write files via `file_manager(operation='write', content=...)` and re-run `pytest` after edits.\n"
+            "- BROWSER & UI: Scroll via `desktop_automation` + read via `screen_probe(action='read_text')` (never fetch `localhost` via `web_tools`). "
+            "For `<select>`, use `type_element(target/mark_id, text='<option>')`. To replace text: click -> `ctrl+a` -> `backspace` -> `type`. "
+            "After UI-changing clicks, use refreshed `post_state.active_controls`/`available_marks`; use `set_of_mark` + `click_mark` for numbered items.\n"
+            "- MEDIA, INK & SAFETY: Use `task_runner(action='auto_advance_media')` for media; zero-click `desktop_automation(action='annotate', shape='circle', target='...')` when asked to circle/show; `web_tools` reference before Paint `draw_path`; never automate protected anti-cheat games (`anticheat_blocked`).\n"
+            "- MCP HUB & CHECKPOINT: Call `mcp_bridge(action='list_catalog')` -> `list_tools(server=...)` -> `call_tool(...)` on demand; use `task_runner(action='checkpoint_loop')` for long multi-step builds."
         ),
         _build_screen_coordinate_policy(),
         f"CURRENT LOCAL DATE/TIME/TIMEZONE: {when}",
     ]
     if memory_lines:
-        parts.append(
-            "COMPACT PERSISTENT MEMORY (use only when relevant):\n" + "\n".join(memory_lines)
-        )
+        parts.append("COMPACT PERSISTENT MEMORY (use only when relevant):\n" + "\n".join(memory_lines))
     return "\n\n".join(parts)
 
 
@@ -531,6 +502,9 @@ class LiveToolMixin:
 
         duration_ms = (time.perf_counter() - started) * 1000.0
         logger.info("Live tool call: %s(%s) -> status=%s (%.0fms)", name, list(args.keys()), status, duration_ms)
+        if hasattr(self, "_turn_tool_history"):
+            from nexus_brain.completion_verifier import record_tool_outcome
+            record_tool_outcome(self._turn_tool_history, name, args, status, result)
         self._emit("on_tool_event", name, status, duration_ms)
         try:
             from nexus_memory.memory_store import get_memory_store

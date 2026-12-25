@@ -106,6 +106,9 @@ def test_cdp_real_chromium_e2e(monkeypatch):
 <select id="prio"><option value="Low">Low</option><option value="High">High</option></select>
 <input type="checkbox" id="agree" aria-label="Agree Terms" />
 <div id="ce" role="textbox" contenteditable="true" aria-label="Draft Box">old broken draft</div>
+<span id="status_badge" class="badge">SYSTEM READY</span>
+<div id="alert_box" role="alert" style="display:none">Validation Error: Prefix required</div>
+<button id="val_btn" onclick="document.getElementById('alert_box').style.display='block'">Validate</button>
 <p>Reference token: ORDER_REF_7841 total $1,490</p>
 <div style="height:1800px"></div>
 <p id="bottom">Bottom Token: FINAL_999</p>
@@ -130,6 +133,8 @@ def test_cdp_real_chromium_e2e(monkeypatch):
             exe,
             f"--remote-debugging-port={cdp_port}",
             f"--user-data-dir={prof_dir}",
+            "--disable-gpu",
+            "--disable-gpu-compositing",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-sync",
@@ -148,6 +153,7 @@ def test_cdp_real_chromium_e2e(monkeypatch):
         from nexus_tools.browser_cdp import (
             cdp_click,
             cdp_close_tab,
+            cdp_find_element_rect,
             cdp_list_tabs,
             cdp_read_text,
             cdp_scroll,
@@ -215,12 +221,25 @@ def test_cdp_real_chromium_e2e(monkeypatch):
             assert chk and chk["success"] is True
             assert chk["evidence"].get("toggle_changed") is True
 
-            # 4. contenteditable clear & replace without touching document.body
+            # 4. contenteditable clear & replace without touching document.body + append warning when clear_first=False
             tp = cdp_type("clean replacement text", target="Draft Box", clear_first=True)
             assert tp and tp["success"] is True
             assert tp["evidence"]["text_entered"] is True
+            assert tp["evidence"]["cleared"] is True
+            assert tp["evidence"]["text_before"] == "old broken draft"
+            assert tp["evidence"]["text_after"] == "clean replacement text"
+            tp_app = cdp_type(" + extra", target="Draft Box", clear_first=False)
+            assert tp_app and "clear_first=True" in tp_app.get("note", "")
 
-            # 5. Exact innerText extraction preserving underscores & currency + scroll
+            # 5. Non-interactive badge rect lookup for zero-click annotate + inline alert surfacing on cdp_click
+            badge = cdp_find_element_rect("SYSTEM READY")
+            assert badge and badge["px"] > 0 and badge["py"] > 0 and badge["tag"] == "span"
+            val_clk = cdp_click(target="Validate")
+            assert val_clk and "Validation Error: Prefix required" in val_clk.get("validation_error", "")
+            assert val_clk["verified"] is False
+            assert "Validation Error: Prefix required" in val_clk["post_state"].get("visible_alerts", "")
+
+            # 6. Exact innerText extraction preserving underscores & currency + scroll
             txt = cdp_read_text()
             assert txt and "ORDER_REF_7841" in txt["text"]
             assert "$1,490" in txt["text"]

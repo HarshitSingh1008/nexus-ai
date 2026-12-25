@@ -72,9 +72,13 @@ def desktop_automation(
     clip_to_rect: Optional[List[int]] = None, cursor_speed: Optional[str] = None,
     text_color: Optional[str] = None, bg_color: Optional[str] = None, border_color: Optional[str] = None,
     font_size: Optional[int] = None, active_border: Optional[bool] = None, key: Optional[str] = None,
-    step_ms: int = 5,
+    step_ms: int = 5, clear_first: bool = False,
 ) -> str:
-    """Control mouse, keyboard, clipboard, windows, and UIA controls on Windows."""
+    """Control mouse, keyboard, clipboard, windows, and UIA controls on Windows.
+
+    For action='annotate': pass shape ('circle'/'box'/'arrow'/'callout'/'clear'), target (visible element text/badge) or (x, y), color, and label.
+    For action='type' or 'type_element': pass clear_first=True to replace existing text cleanly.
+    """
     start_time = time.perf_counter()
     action = (action or "").strip().lower()
     if action == "scroll_down":
@@ -133,7 +137,8 @@ def desktop_automation(
             if action == "batch":
                 return json.dumps(handle_batch_action(steps, app, window_title, control_mode))
             if action == "annotate":
-                return json.dumps(handle_annotate(shape=shape or "circle", x=x, y=y, x2=end_x or x2, y2=end_y or y2, radius=radius, label=label or text or "", color=color or "#00E5FF", coord_space=coord_space, duration_s=float(duration or 12.0), target=target))
+                ann_dur = 12.0 if (duration is None or abs(float(duration) - 0.2) < 1e-6) else float(duration)
+                return json.dumps(handle_annotate(shape=shape or "circle", x=x, y=y, x2=end_x or x2, y2=end_y or y2, radius=radius, label=label or text or "", color=color or "#00E5FF", coord_space=coord_space, duration_s=ann_dur, target=target))
             if action == "set_overlay_style":
                 return json.dumps(handle_set_overlay_style(cursor_speed=cursor_speed, text_color=text_color, bg_color=bg_color, border_color=border_color, font_size=font_size, active_border=active_border))
             if action == "draw_path":
@@ -159,6 +164,12 @@ def desktop_automation(
             elif action == "type":
                 if not text:
                     return _err("Text required for type action")
+                if clear_first and not app and not window_title:
+                    from nexus_tools.browser_cdp import cdp_available_for_foreground, cdp_type
+                    if cdp_available_for_foreground():
+                        cdp_res = cdp_type(str(text), target=target, mark_id=mark_id, clear_first=True)
+                        if cdp_res is not None:
+                            return json.dumps(cdp_res)
                 out = handle_type_action(text, interval, app, window_title)
                 if not out.get("success"):
                     return json.dumps(out)

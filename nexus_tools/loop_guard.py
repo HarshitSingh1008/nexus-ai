@@ -13,11 +13,13 @@ class DuplicateFailureLoopGuard:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._last_failed_fp: Optional[Tuple[str, str, str]] = None
+        self._last_validation_error: str = ""
 
     def reset_turn(self) -> None:
         """Reset failure memory on a new user turn."""
         with self._lock:
             self._last_failed_fp = None
+            self._last_validation_error = ""
 
     @staticmethod
     def compute_fingerprint(tool_name: str, tool_input: Dict[str, Any]) -> Tuple[str, str, str]:
@@ -47,6 +49,17 @@ class DuplicateFailureLoopGuard:
         fp = self.compute_fingerprint(tool_name, tool_input)
         with self._lock:
             if self._last_failed_fp is not None and fp == self._last_failed_fp:
+                if self._last_validation_error:
+                    return {
+                        "success": False,
+                        "loop_blocked": True,
+                        "verified": False,
+                        "unverified_claim_guard": True,
+                        "error": (
+                            f"Blocked repeated click: the page rejected this with '{self._last_validation_error}'. "
+                            "Read the error, fix the form field with clear_first=True, and only then resubmit."
+                        ),
+                    }
                 summary = f"{fp[0]}:{fp[1]} {fp[2]}".strip()
                 return {
                     "success": False,
@@ -78,12 +91,15 @@ class DuplicateFailureLoopGuard:
             return
 
         fp = self.compute_fingerprint(tool_name, tool_input)
-        ok = bool(parsed.get("success")) and (parsed.get("verified") is not False)
+        val_err = str(parsed.get("validation_error") or "").strip()
+        ok = bool(parsed.get("success")) and (parsed.get("verified") is not False) and not val_err
         with self._lock:
             if ok:
                 self._last_failed_fp = None
+                self._last_validation_error = ""
             else:
                 self._last_failed_fp = fp
+                self._last_validation_error = val_err
 
 
 _LOOP_GUARD = DuplicateFailureLoopGuard()

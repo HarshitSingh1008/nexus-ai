@@ -172,7 +172,12 @@ class _ApexLiveRunner:
                                 break
                         except Exception:
                             pass
-                    is_busy = bool(getattr(self.sess, "_tool_tasks", None) or getattr(self.sess, "_state", "idle") != "idle")
+                    _vt = getattr(self.sess, "_verifier_task", None)
+                    is_busy = bool(
+                        getattr(self.sess, "_tool_tasks", None)
+                        or (_vt is not None and not _vt.done())
+                        or getattr(self.sess, "_state", "idle") != "idle"
+                    )
                     if is_busy:
                         idle_since = None
                     else:
@@ -210,6 +215,8 @@ def _launch_cdp_chrome(url: str) -> Tuple[subprocess.Popen[bytes], int, str, int
             exe,
             f"--remote-debugging-port={port}",
             f"--user-data-dir={prof}",
+            "--disable-gpu",
+            "--disable-gpu-compositing",
             "--no-first-run",
             "--new-window",
             "--window-size=1100,760",
@@ -246,6 +253,8 @@ async def _run_apex_8() -> List[Dict[str, Any]]:
         except Exception as exc:
             detail = f"Exception: {exc}"
         dt = round(time.perf_counter() - t0, 2)
+        nudges = int(getattr(runner.sess, "_turn_nudge_count", 0) if runner.sess else 0)
+        engine = str(getattr(runner.sess, "_last_engine", "Live") if runner.sess else "Live")
         results.append(
             {
                 "id": sid,
@@ -253,10 +262,12 @@ async def _run_apex_8() -> List[Dict[str, Any]]:
                 "critical": critical,
                 "time_s": dt,
                 "tool_calls": calls,
+                "nudges": nudges,
+                "engine": engine,
                 "detail": detail,
             }
         )
-        print(f"[APEX-8] {sid}: {'PASS' if passed else 'FAIL'} | {dt}s | calls={calls} | {detail}")
+        print(f"[APEX-8] {sid}: {'PASS' if passed else 'FAIL'} | {dt}s | calls={calls} | engine={engine} | nudges={nudges} | {detail}")
 
     try:
         # 1. Cascading Debug -> Pytest -> Git Branch

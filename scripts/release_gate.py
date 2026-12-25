@@ -255,6 +255,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     GateResult(f"8. Live Windows 11 Gauntlet (x{repeats})", False, time.perf_counter() - t0, f"run {idx}/{repeats} failed: {last8}"),
                     p8,
                 )
+            if idx < repeats:
+                time.sleep(1.5)
         results.append(GateResult(f"8. Live Windows 11 Gauntlet (x{repeats})", True, time.perf_counter() - t0, f"{repeats}x PASS ({last8})"))
 
     # Gate 9 — 5-Minute Real Gemini Live Endurance Soak (optional)

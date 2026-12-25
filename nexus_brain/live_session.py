@@ -15,22 +15,11 @@ from websockets.exceptions import ConnectionClosed
 
 from nexus_brain.live_audio import LiveAudioMixin
 from nexus_brain.live_config import (
-    BLOCKING_TOOLS,
-    LOCAL_FUNCTION_TOOLS,
-    NON_BLOCKING_TOOLS,
-    TOOL_DESCRIPTIONS,
-    VALID_STATES,
-    LiveRuntimeConfig,
-    LiveSessionCallbacks,
-    LiveToolMixin,
-    _ensure_tool_schemas_loaded,
-    _tool_json_schema,
-    _tool_properties,
-    build_live_connect_config,
-    build_system_instruction,
-    build_tool_declarations,
-    genai,
-    types,
+    BLOCKING_TOOLS, LOCAL_FUNCTION_TOOLS, NON_BLOCKING_TOOLS, TOOL_DESCRIPTIONS,
+    VALID_STATES, LiveRuntimeConfig, LiveSessionCallbacks, LiveToolMixin,
+    _ensure_tool_schemas_loaded, _tool_json_schema, _tool_properties,
+    build_live_connect_config, build_system_instruction, build_tool_declarations,
+    genai, types,
 )
 from nexus_brain.live_vision import LiveVisionMixin
 
@@ -115,14 +104,18 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
 
         # Vision watch flags (Upgrade #4: EYE frame diffing + rollover)
         self._vision_watch = False
-        self._vision_watch_enabled = False  # Persistent flag across rollover
+        self._vision_watch_enabled = False
         self._eye_muted_by_user = False
-        self._video_session_started_at: Optional[float] = None  # monotonic time of first video frame
-        self._last_sent_thumbnail: Optional[Any] = None  # 64x36 grayscale for diffing
-        
+        self._video_session_started_at: Optional[float] = None
+        self._last_sent_thumbnail: Optional[Any] = None
         self._user_text = ""
         self._assistant_text = ""
         self._output_turn_started = False
+        self._current_user_prompt = ""
+        self._turn_tool_history: list[Dict[str, Any]] = []
+        self._turn_nudge_count = 0
+        self._total_nudges_used = 0
+        self._verifier_task: Optional[asyncio.Task] = None
         self._last_input_transcript = ""
         self._memory_tasks: set[asyncio.Task] = set()
         self._offline = False
@@ -375,10 +368,9 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
             )
         if genai is None:  # pragma: no cover
             raise RuntimeError("google-genai is not installed")
-        return genai.Client(
-            api_key=self.config.api_key,
-            http_options={"api_version": "v1beta"},
-        )
+        from nexus_brain.api_key_pool import get_api_key_pool
+        key = get_api_key_pool().get_active_key()[1] or self.config.api_key
+        return genai.Client(api_key=key, http_options={"api_version": "v1beta"})
 
     async def _connect_with_fallback(self) -> Tuple[Any, Any]:
         candidates = [self.config.model]
@@ -636,6 +628,13 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
         if getattr(content, "turn_complete", False):
             self._cancel_thinking_watchdog()
             self._output_turn_started = False
+            self._verifier_task = asyncio.create_task(self._finalize_or_nudge_turn())
+
+    async def _finalize_or_nudge_turn(self) -> None:
+        from nexus_brain.completion_verifier import maybe_nudge_session_completion
+        if await maybe_nudge_session_completion(self):
+            return
+        if self._running:
             self._mark_output_turn_complete()
             self._schedule_memory_extraction()
 
@@ -648,9 +647,13 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
             if not self._user_text:
                 from nexus_tools.loop_guard import get_loop_guard
                 get_loop_guard().reset_turn()
+                self._current_user_prompt = ""
+                self._turn_tool_history.clear()
+                self._turn_nudge_count = 0
             self._last_input_transcript = text
             if input_tx is not None:
                 self._user_text += text
+                self._current_user_prompt = self._user_text
             self._emit("on_user_transcript", text)
             try:
                 from nexus_memory.memory_store import get_memory_store
@@ -694,39 +697,40 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
     async def _extract_memory(self, user: str, assistant: str) -> None:
         try:
             u_clean = (user or "").strip()
-            if len(u_clean) < 20:
-                return
-            if os.environ.get("NEXUS_LIVE_BG_MEMORY", "0") != "1":
+            if len(u_clean) < 20 or os.environ.get("NEXUS_LIVE_BG_MEMORY", "0") != "1":
                 return
             u_low = u_clean.lower()
-            _FACT_SIGNALS = (
-                "my ", "i am ", "i'm ", "i live", "i like", "i prefer",
-                "remember", "call me", "work at", "study ", "my name",
-            )
+            _FACT_SIGNALS = ("my ", "i am ", "i'm ", "i live", "i like", "i prefer", "remember", "call me", "work at", "study ", "my name")
             if not any(sig in u_low for sig in _FACT_SIGNALS):
                 return
             now = time.monotonic()
-            last = getattr(self, "_last_memory_extract_at", 0.0)
-            if now - last < 30.0:
+            if now - getattr(self, "_last_memory_extract_at", 0.0) < 30.0:
                 return
             self._last_memory_extract_at = now
             from nexus_memory.fact_extractor import FactExtractor
             from nexus_memory.user_profile import get_user_profile
-
             facts = await FactExtractor().extract_async(user, assistant)
-            if not facts:
-                return
-            profile = get_user_profile()
-            for fact in facts[:10]:
-                await asyncio.to_thread(profile.remember, fact)
+            if facts:
+                profile = get_user_profile()
+                for fact in facts[:10]:
+                    await asyncio.to_thread(profile.remember, fact)
         except Exception as exc:
             logger.debug("Live memory extraction skipped: %s", exc)
 
-    async def send_text_turn(self, text: str) -> bool:
+    async def send_text_turn(self, text: str, force_live: bool = False) -> bool:
         if not text or self._session is None:
             return False
+        from nexus_brain.completion_verifier import is_compound_request
         from nexus_tools.loop_guard import get_loop_guard
         get_loop_guard().reset_turn()
+        self._current_user_prompt = str(text)
+        self._turn_tool_history.clear()
+        self._turn_nudge_count = 0
+        if not force_live and os.environ.get("NEXUS_DUAL_BRAIN", "1") != "0" and is_compound_request(str(text)):
+            from nexus_brain.thinking_executor import run_thinking_turn
+            self._verifier_task = asyncio.create_task(run_thinking_turn(self, str(text)))
+            return True
+        self._last_engine = "Live"
         try:
             await self._session.send_client_content(
                 turns={"role": "user", "parts": [{"text": json.loads(json.dumps(text))}]},
@@ -736,9 +740,6 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
         except Exception as exc:
             logger.warning("Live text turn failed: %s", exc)
             return False
-
-    # ── Diagnostics (used by selftest / tests) ─────────────────────────────────
-
     def setup_frame(self) -> Dict[str, Any]:
         """Serialized setup frame with all None fields removed."""
         config = build_live_connect_config(self.config)

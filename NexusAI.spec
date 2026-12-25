@@ -73,6 +73,8 @@ hiddenimports = [
     'nexus_tools.mcp_catalog',
     'nexus_tools.mcp_hub',
     'nexus_brain.checkpoint_worker',
+    'nexus_brain.completion_verifier',
+    'nexus_brain.thinking_executor',
     'nexus_tools.screen_probe',
     'nexus_tools.win_driver',
     'nexus_tools.win_driver.errors',
