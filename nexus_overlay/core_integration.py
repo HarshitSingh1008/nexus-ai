@@ -624,6 +624,7 @@ class OverlayIntegration(OverlayCockpitMixin, OverlayControlMixin, OverlayVoiceM
                 history.append({"role": "user", "content": text})
             if final_resp:
                 history.append({"role": "assistant", "content": final_resp})
+                self._send_final_subtitle(final_resp)
             if len(history) > 24:
                 del history[:-24]
             return final_resp

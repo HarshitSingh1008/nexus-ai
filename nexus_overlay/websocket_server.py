@@ -717,7 +717,7 @@ class OverlayWebSocketServer:
         telemetry_provider = self._system_telemetry_provider
         if telemetry_provider is not None:
             try:
-                self._enqueue(json.dumps(telemetry_provider()))
+                await self._send_to_client(websocket, telemetry_provider())
             except Exception as exc:
                 logger.warning("Cockpit telemetry re-sync failed: %s", exc)
 

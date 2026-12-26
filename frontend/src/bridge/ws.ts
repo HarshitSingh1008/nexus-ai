@@ -30,8 +30,8 @@ export class WsClient {
 
   constructor(options: WsClientOptions = {}) {
     this.url = options.url ?? 'ws://127.0.0.1:8765/nexus/overlay'
-    this.reconnectInitialDelay = options.reconnectInitialDelay ?? 1000
-    this.reconnectMaxDelay = options.reconnectMaxDelay ?? 30000
+    this.reconnectInitialDelay = options.reconnectInitialDelay ?? 500
+    this.reconnectMaxDelay = options.reconnectMaxDelay ?? 2500
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 10000
     this.onMessage = options.onMessage
     this.onOpen = options.onOpen

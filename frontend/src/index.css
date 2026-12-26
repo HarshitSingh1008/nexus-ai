@@ -136,19 +136,19 @@ button { color: inherit; }
 .icon-action { padding: 5px; color: var(--accent); white-space: nowrap; }
 .icon-action span { margin-left: 3px; color: var(--text); }
 .voice-check { color: var(--accent); }
-.minimize-action {
+.minimize-action, .maximize-action {
   border: 0;
   background: transparent;
   cursor: pointer;
   width: 22px;
   height: 24px;
-  font-size: 16px;
+  font-size: 15px;
   color: var(--muted);
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
-.minimize-action:hover { color: var(--accent); }
+.minimize-action:hover, .maximize-action:hover { color: var(--accent); }
 .close-action { width: 22px; height: 24px; font-size: 19px; color: var(--muted); }
 .close-action:hover { color: var(--danger); }
 
@@ -363,7 +363,7 @@ button { color: inherit; }
 .orbital-panel.verified .orbital-value, .orbital-panel.verified .orbital-label { fill: var(--ok, #10b981); color: var(--ok, #10b981); }
 .orbital-panel.failed .orbital-progress { stroke: var(--danger); }
 .orbital-panel.failed .orbital-value, .orbital-panel.failed .orbital-label { fill: var(--danger); color: var(--danger); }
-.subtitle-stream { width: min(96%, 500px); max-height: 40px; overflow: hidden; color: var(--text); text-align: center; font-size: 11px; line-height: 1.45; }
+.subtitle-stream { width: min(96%, 500px); max-height: 54px; overflow-y: auto; color: var(--text); text-align: center; font-size: 11px; line-height: 1.45; }
 .subtitle-stream b { color: var(--accent); font: 500 9px 'DM Mono', Consolas, monospace; }
 .muted-copy { color: var(--muted); font: 8px 'DM Mono', Consolas, monospace; letter-spacing: .12em; }
 

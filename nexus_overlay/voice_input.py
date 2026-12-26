@@ -419,17 +419,27 @@ class OverlayVoiceMixin:
                 self._hold_active = False
                 self._hold_started_at = 0.0
 
+    async def _call_on_live_loop(self, coro_factory):
+        """Run a GeminiLiveSession coroutine on the loop that owns live._session."""
+        live = getattr(self, "_live_session", None)
+        live_loop = getattr(live, "_running_loop", None) or getattr(self, "_main_loop", None)
+        cur_loop = asyncio.get_running_loop()
+        if live_loop is not None and live_loop.is_running() and live_loop is not cur_loop:
+            fut = asyncio.run_coroutine_threadsafe(coro_factory(), live_loop)
+            return await asyncio.wrap_future(fut)
+        return await coro_factory()
+
     async def _handle_mic_toggle_inner(self, action: str) -> None:
         self.on_user_turn_start()
         live = getattr(self, "_live_session", None)
         if live is not None and not live.private_mode and self._live_enabled():
             if not live.connected and action != "mic_stop":
-                await self._ensure_live_for_voice()
+                await self._call_on_live_loop(self._ensure_live_for_voice)
             if live.connected:
                 if action == "mic_stop":
-                    await live.hold_activity("up")
+                    await self._call_on_live_loop(lambda: live.hold_activity("up"))
                 else:
-                    await live.toggle_activity()
+                    await self._call_on_live_loop(live.toggle_activity)
                 self.set_state("listening" if live.activity_active else "thinking")
                 return
 

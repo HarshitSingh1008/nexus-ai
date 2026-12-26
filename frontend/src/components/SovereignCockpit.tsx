@@ -34,6 +34,8 @@ interface Props {
   theme: HudTheme
   visionWatch: boolean
   stealthEnabled: boolean
+  deleteGateEnabled: boolean
+  maximized: boolean
   subtitlesEnabled: boolean
   dropped: boolean
   onTheme: (theme: HudTheme) => void
@@ -44,6 +46,7 @@ interface Props {
   onDrop: () => void
   onRecall: () => void
   onMinimize: () => void
+  onToggleMaximize: () => void
   onClose: () => void
   onApproval: (id: string, decision: 'approve' | 'deny') => void
   onToggleVision: () => void
@@ -150,7 +153,6 @@ export function SovereignCockpit(props: Props) {
   const [command, setCommand] = useState('')
   const [audioOpen, setAudioOpen] = useState(false)
   const [serverOpen, setServerOpen] = useState(false)
-  const [deleteGateOpen, setDeleteGateOpen] = useState(false)
   const [idleShowLoad, setIdleShowLoad] = useState(false)
   const live = props.systemTelemetry ?? props.preview
   const hud = props.telemetry
@@ -219,8 +221,8 @@ export function SovereignCockpit(props: Props) {
   return (
     <main className="cockpit">
       <header className="topbar">
-        <div className="brand-lockup"><span className={`connection-dot ${props.connected ? 'connected' : ''}`} /><strong>NEXUS AI</strong><span>// v5.5 SOVEREIGN COCKPIT</span>{!props.connected && <b className="preview-tag">PREVIEW</b>}</div>
-        <div className="target-readout">DUAL-BRAIN ONLINE <i /> ZERO-CAPTURE OVERLAY</div>
+        <div className="brand-lockup pywebview-drag-region"><span className={`connection-dot ${props.connected ? 'connected' : ''}`} /><strong>NEXUS AI</strong><span>// v5.5 SOVEREIGN COCKPIT</span>{!props.connected && <b className="preview-tag">PREVIEW</b>}</div>
+        <div className="target-readout pywebview-drag-region">DUAL-BRAIN ONLINE <i /> ZERO-CAPTURE OVERLAY</div>
         <div className="top-actions">
           <div className="theme-switch" aria-label="Cockpit theme">
             {THEMES.map((item) => <button key={item.id} className={props.theme === item.id ? 'selected' : ''} onClick={() => props.onTheme(item.id)}>{item.label}</button>)}
@@ -228,6 +230,7 @@ export function SovereignCockpit(props: Props) {
           <button className="icon-action voice-check" onClick={props.onTestVoice} title="Test voice output">♫ <span>VOICE CHECK</span></button>
           <button className="icon-action" onClick={props.onDrop} title="Drop to Desktop (Alt+D)">↘ <span>DROP TO DESKTOP</span></button>
           <button className="minimize-action" onClick={props.onMinimize} aria-label="Minimize cockpit" title="Minimize to taskbar">—</button>
+          <button className="maximize-action" onClick={props.onToggleMaximize} aria-label={props.maximized ? 'Restore window' : 'Maximize window'} title={props.maximized ? 'Restore down' : 'Maximize'}>{props.maximized ? '❐' : '☐'}</button>
           <button className="close-action" onClick={props.onClose} aria-label="Close cockpit">×</button>
         </div>
       </header>
@@ -268,7 +271,10 @@ export function SovereignCockpit(props: Props) {
                 <Segment active={cfg.cursor_mode === 'system_cursor'} label="SYSTEM" onClick={() => props.onHudConfig({ cursor_mode: 'system_cursor' })} />
               </div>
               <div className="segment-row">
-                {(['slow', 'balanced', 'fast'] as const).map((speed) => <Segment key={speed} active={cfg.cursor_speed === speed} label={speed.toUpperCase()} onClick={() => props.onHudConfig({ cursor_speed: speed })} />)}
+                {(['slow', 'balanced', 'fast'] as const).map((speed) => {
+                  const active = cfg.cursor_speed === speed || (speed === 'slow' && cfg.cursor_speed === 'deliberate')
+                  return <Segment key={speed} active={active} label={speed.toUpperCase()} onClick={() => props.onHudConfig({ cursor_speed: speed === 'slow' ? 'deliberate' : speed })} />
+                })}
               </div>
               <div className="segment-row">
                 <Segment active={cfg.cursor_accent === 'skydive_cobalt'} label="COBALT" onClick={() => props.onHudConfig({ cursor_accent: 'skydive_cobalt' })} />
@@ -279,7 +285,7 @@ export function SovereignCockpit(props: Props) {
               <div className="panel-heading"><span>04 / SAFETY & VISION</span><span>GUARDRAILS</span></div>
               <div className="toggle-grid">
                 <ToggleChip active={props.visionWatch} label="EYE VISION" onClick={props.onToggleVision} />
-                <ToggleChip active onClick={() => { setDeleteGateOpen((open) => !open); props.onControl('get_approvals') }} label={deleteGateOpen ? 'DELETE · REVIEW' : 'DELETE GATE'} />
+                <ToggleChip active={props.deleteGateEnabled} onClick={() => props.onControl('toggle_delete_gate')} label={props.deleteGateEnabled ? 'DELETE GATE' : 'DELETE AUTO'} />
                 <ToggleChip active={props.subtitlesEnabled} label="SUBTITLES" onClick={props.onToggleSubtitles} />
                 <ToggleChip active={props.stealthEnabled} label="CAPTURE HIDE" onClick={props.onToggleStealth} />
               </div>
@@ -287,8 +293,8 @@ export function SovereignCockpit(props: Props) {
             <article className="hud-panel mini-panel quick-panel chamfer">
               <div className="panel-heading"><span>05 / QUICK OPS</span><span>LOCAL</span></div>
               <div className="quick-ops">
-                <button onClick={() => props.onCommand('/ink')}>✎ <span>INK GUIDE</span></button>
-                <button onClick={() => props.onCommand('/checkpoint')}>◈ <span>CHECKPOINT</span></button>
+                <button onClick={() => { props.onControl('ink_guide'); setCommand('/ink ') }}>✎ <span>INK GUIDE</span></button>
+                <button onClick={() => props.onControl('checkpoint_save')}>◈ <span>CHECKPOINT</span></button>
                 <button onClick={props.onDrop}>↘ <span>DROP DESKTOP</span></button>
               </div>
             </article>

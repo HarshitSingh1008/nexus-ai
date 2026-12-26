@@ -1,7 +1,7 @@
 export type State = 'idle' | 'listening' | 'thinking' | 'speaking' | 'error'
 export type HudTheme = 'cyber_cobalt' | 'crimson_sovereign' | 'stealth_obsidian'
 export type CursorMode = 'agent_cursor' | 'system_cursor'
-export type CursorSpeed = 'slow' | 'balanced' | 'fast'
+export type CursorSpeed = 'slow' | 'balanced' | 'fast' | 'deliberate'
 export type CursorAccent = 'sovereign_crimson' | 'skydive_cobalt'
 
 export interface AudioDataStore {

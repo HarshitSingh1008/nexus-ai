@@ -252,6 +252,18 @@ def _load_overlay_config():
         return None
 
 
+def compute_work_area_bounds(rc_work: Tuple[int, int, int, int], maximized: bool = True) -> Tuple[int, int, int, int]:
+    """Return flush rcWork bounds when maximized, or centered 85% bounds when restored."""
+    left, top, right, bottom = rc_work
+    ww = max(640, int(right - left))
+    wh = max(480, int(bottom - top))
+    if maximized:
+        return int(left), int(top), ww, wh
+    rw = max(640, int(ww * 0.85))
+    rh = max(480, int(wh * 0.85))
+    return int(left + (ww - rw) // 2), int(top + (wh - rh) // 2), rw, rh
+
+
 def _get_work_area_bounds() -> Tuple[int, int, int, int]:
     """Return primary monitor work area (x, y, width, height) excluding the Windows taskbar."""
     if sys.platform == "win32":
@@ -261,9 +273,7 @@ def _get_work_area_bounds() -> Tuple[int, int, int, int]:
             rect = w.RECT()
             user32 = _get_user32()
             if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
-                ww = max(640, int(rect.right - rect.left))
-                wh = max(480, int(rect.bottom - rect.top))
-                return int(rect.left), int(rect.top), ww, wh
+                return compute_work_area_bounds((rect.left, rect.top, rect.right, rect.bottom), maximized=True)
         except Exception:
             pass
     sw, sh = _get_screen_bounds()
@@ -312,11 +322,32 @@ class _WindowApi:
     def __init__(self, initial_stealth: bool = False) -> None:
         self._window = None
         self._stealth_enabled = initial_stealth
+        self._maximized = True
+        self._companion = None
 
     def bind(self, window) -> None:
         self._window = window
 
+    def bind_companion(self, companion) -> None:
+        self._companion = companion
+
+    def _apply_bounds(self, maximized: bool) -> None:
+        hwnd = _resolve_window_hwnd(self._window)
+        if not hwnd or sys.platform != "win32":
+            return
+        try:
+            import ctypes.wintypes as w
+            rect = w.RECT()
+            u32 = _get_user32()
+            if u32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                rx, ry, rw, rh = compute_work_area_bounds((rect.left, rect.top, rect.right, rect.bottom), maximized=maximized)
+                u32.SetWindowPos(int(hwnd), 0, rx, ry, rw, rh, 0x0004 | 0x0010)
+        except Exception:
+            pass
+
     def minimize(self) -> None:
+        if self._companion is not None:
+            self._companion.show()
         if self._window is not None:
             try:
                 self._window.minimize()
@@ -330,7 +361,35 @@ class _WindowApi:
             except Exception:
                 pass
 
+    def toggle_maximize(self) -> dict:
+        self._maximized = not self._maximized
+        self._apply_bounds(self._maximized)
+        return {"maximized": self._maximized}
+
+    def restore_from_companion(self) -> None:
+        if self._companion is not None:
+            self._companion.hide()
+        hwnd = _resolve_window_hwnd(self._window)
+        if hwnd and sys.platform == "win32":
+            try:
+                u32 = _get_user32()
+                u32.ShowWindow(int(hwnd), 9)  # SW_RESTORE
+                self._apply_bounds(self._maximized)
+            except Exception:
+                pass
+        elif self._window is not None:
+            try:
+                self._window.restore()
+            except Exception:
+                pass
+
+    def sync_companion(self, brain_state: str = "STANDBY", mic_rms: float = 0.0, speaker_rms: float = 0.0, theme: str = "cyber_cobalt") -> None:
+        if self._companion is not None:
+            self._companion.update_telemetry(brain_state=brain_state, mic_rms=mic_rms, speaker_rms=speaker_rms, theme=theme)
+
     def close(self) -> None:
+        if self._companion is not None:
+            self._companion.shutdown()
         if self._window is not None:
             self._window.destroy()
 
@@ -353,10 +412,16 @@ class _WindowApi:
         }
 
     def summon_overlay(self) -> dict:
+        if self._companion is not None:
+            self._companion.hide()
         hwnd = _resolve_window_hwnd(self._window)
-        return summon_overlay(hwnd=hwnd)
+        res = summon_overlay(hwnd=hwnd)
+        self._apply_bounds(self._maximized)
+        return res
 
     def demote_overlay(self) -> dict:
+        if self._companion is not None:
+            self._companion.show()
         hwnd = _resolve_window_hwnd(self._window)
         return demote_overlay(hwnd=hwnd)
 
@@ -415,6 +480,11 @@ def _bust_stale_webview_cache(dist: Path, storage_dir: Path) -> bool:
 def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = None) -> int:
     if webview is None:
         raise RuntimeError("pywebview is required")
+    try:
+        from nexus_tools.win_driver.errors import enable_dpi_awareness
+        enable_dpi_awareness()
+    except Exception:
+        pass
 
     cfg = _load_overlay_config()
     if stealth is None:
@@ -471,6 +541,25 @@ def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = 
     api.bind(window)
     global _ACTIVE_WINDOW
     _ACTIVE_WINDOW = window
+    try:
+        from nexus_ui.corner_companion import CornerCompanion, send_ws_action
+        comp = CornerCompanion(
+            on_left_click=lambda: send_ws_action({"type": "mic_toggle"}),
+            on_open_fullscreen=api.restore_from_companion,
+            on_test_voice=lambda: send_ws_action({"type": "control", "action": "test_voice"}),
+            on_close_app=api.close,
+        )
+        api.bind_companion(comp)
+    except Exception:
+        pass
+
+    def _on_shown_flush() -> None:
+        api._apply_bounds(True)
+
+    try:
+        window.events.shown += _on_shown_flush
+    except Exception:
+        pass
 
     if stealth:
         def _apply_initial_stealth() -> None:

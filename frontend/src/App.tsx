@@ -19,6 +19,8 @@ declare global {
     pywebview?: {
       api?: {
         minimize?: () => void
+        toggle_maximize?: () => Promise<{ maximized?: boolean }>
+        sync_companion?: (brain_state?: string, mic_rms?: number, speaker_rms?: number, theme?: string) => void
         close?: () => void
         toggle_stealth?: (enabled?: boolean) => Promise<{ supported?: boolean; enabled?: boolean; reason?: string }>
         get_stealth_status?: () => Promise<{ supported?: boolean; enabled?: boolean; reason?: string }>
@@ -92,6 +94,8 @@ export default function App() {
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([])
   const [visionWatch, setVisionWatch] = useState(false)
   const [stealthEnabled, setStealthEnabled] = useState(false)
+  const [deleteGateEnabled, setDeleteGateEnabled] = useState(true)
+  const [maximized, setMaximized] = useState(true)
   const [subtitlesEnabled, setSubtitlesEnabled] = useState(true)
   const [dropped, setDropped] = useState(false)
   const wsRef = useRef<WsClient | null>(null)
@@ -146,7 +150,9 @@ export default function App() {
         if (data.type === 'state' && (data.value || data.state)) {
           setState((data.value || data.state) as State)
         } else if (data.type === 'system_telemetry') {
-          setSystemTelemetry(data as SystemTelemetry)
+          const st = data as SystemTelemetry
+          setSystemTelemetry(st)
+          window.pywebview?.api?.sync_companion?.(st.brain_state, st.audio_rms?.mic ?? 0, st.audio_rms?.speaker ?? 0, theme)
         } else if (data.type === 'audio') {
           setSystemTelemetry((previous) => ({
             ...(previous ?? PREVIEW_TELEMETRY),
@@ -167,7 +173,7 @@ export default function App() {
             if (incoming.reset || !previous || previous.speaker !== incoming.speaker) return incoming
             return { ...incoming, text: previous.text + incoming.text }
           })
-        } else if (data.type === 'subtitle_delta' || data.type === 'response') {
+        } else if (data.type === 'subtitle_delta') {
           const incoming = String(data.text || '')
           setSubtitle((previous) => ({
             speaker: 'nexus',
@@ -175,6 +181,17 @@ export default function App() {
             action_badge: 'NEXUS // VOICE',
             is_final: false,
           }))
+        } else if (data.type === 'response' || (data.type === 'message' && data.role === 'assistant')) {
+          const incoming = String(data.text || '').trim()
+          if (incoming) {
+            setSubtitle({
+              speaker: 'nexus',
+              text: incoming,
+              action_badge: 'NEXUS // REPLY',
+              is_final: true,
+              reset: true,
+            })
+          }
         } else if (data.type === 'tool_event' && data.tool) {
           setToolEvents((previous) => {
             const index = previous.findIndex((entry) => entry.tool === data.tool && entry.status === 'running')
@@ -217,6 +234,8 @@ export default function App() {
           setTelemetry((previous) => previous ? { ...previous, mic_muted: Boolean(data.muted) } : previous)
         } else if (data.type === 'stealth_status') {
           setStealthEnabled(Boolean(data.enabled))
+        } else if (data.type === 'delete_gate_status') {
+          setDeleteGateEnabled(Boolean(data.enabled))
         } else if (data.type === 'subtitle_preference') {
           setSubtitlesEnabled(Boolean(data.enabled))
         } else if (data.type === 'summon_overlay') {
@@ -242,11 +261,7 @@ export default function App() {
     }
   }, [])
 
-  useEffect(() => {
-    if (!subtitle?.is_final) return
-    const timer = window.setTimeout(() => setSubtitle(null), 2500)
-    return () => window.clearTimeout(timer)
-  }, [subtitle])
+  // Keep latest model response visible in subtitle box until next turn replaces it
 
   function setHudConfig(patch: HudConfigPatch) {
     if (patch.theme) setTheme(patch.theme)
@@ -282,6 +297,8 @@ export default function App() {
       theme={theme}
       visionWatch={visionWatch}
       stealthEnabled={stealthEnabled}
+      deleteGateEnabled={deleteGateEnabled}
+      maximized={maximized}
       subtitlesEnabled={subtitlesEnabled}
       dropped={dropped}
       onTheme={updateTheme}
@@ -293,6 +310,11 @@ export default function App() {
       onRecall={recall}
       onMinimize={() => {
         if (window.pywebview?.api?.minimize) window.pywebview.api.minimize()
+      }}
+      onToggleMaximize={() => {
+        if (window.pywebview?.api?.toggle_maximize) {
+          void window.pywebview.api.toggle_maximize().then((res) => setMaximized(Boolean(res?.maximized)))
+        }
       }}
       onClose={() => {
         if (window.pywebview?.api?.close) window.pywebview.api.close()

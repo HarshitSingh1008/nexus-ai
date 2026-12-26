@@ -253,6 +253,13 @@ class OverlayControlMixin:
         return ...
 
     async def _ctrl_live_and_vision(self, action: str, live: Any) -> Any:
+        async def _on_live_loop(coro_factory) -> Any:
+            live_loop = getattr(live, "_running_loop", None) or getattr(self, "_main_loop", None)
+            cur_loop = asyncio.get_running_loop()
+            if live_loop is not None and live_loop.is_running() and live_loop is not cur_loop:
+                return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro_factory(), live_loop))
+            return await coro_factory()
+
         if action == "get_live_status":
             status = self._current_live_status()
             self._push_live_status(status)
@@ -274,7 +281,7 @@ class OverlayControlMixin:
                 if raw
                 else (not bool(live.private_mode) if action == "toggle_private_mode" else True)
             )
-            status = await live.set_private_mode(enabled)
+            status = await _on_live_loop(lambda: live.set_private_mode(enabled))
             self._private_mode = bool(status.get("private_mode", enabled))
             self._push_live_status(status)
             self._push_vision_status(False)
@@ -284,12 +291,12 @@ class OverlayControlMixin:
             if live is None:
                 return {"type": "live_status", "enabled": False, "connected": False}
             if live.private_mode:
-                status = await live.set_private_mode(False)
+                status = await _on_live_loop(lambda: live.set_private_mode(False))
             elif live.connected:
-                await live.stop()
+                await _on_live_loop(live.stop)
                 status = live._status()
             else:
-                await live.start()
+                await _on_live_loop(live.start)
                 status = live._status()
             self._private_mode = bool(status.get("private_mode", False))
             self._push_live_status(status)
@@ -301,11 +308,11 @@ class OverlayControlMixin:
                 self._push_vision_status(False)
                 return {"type": "vision_status", "enabled": False, "reason": "private_mode"}
             if mode == "toggle":
-                enabled = await live.set_vision_watch(not bool(getattr(live, "_vision_watch", False)))
+                enabled = await _on_live_loop(lambda: live.set_vision_watch(not bool(getattr(live, "_vision_watch", False))))
             elif mode == "watch":
-                enabled = await live.set_vision_watch(True)
+                enabled = await _on_live_loop(lambda: live.set_vision_watch(True))
             else:
-                enabled = await live.send_screen_frame(watch=False)
+                enabled = await _on_live_loop(lambda: live.send_screen_frame(watch=False))
             self._push_vision_status(bool(enabled))
             return {"type": "vision_status", "enabled": bool(enabled)}
 
@@ -562,7 +569,8 @@ class OverlayControlMixin:
             if "cursor_mode" in patch:
                 cfg_patch["cursor_mode"] = str(patch["cursor_mode"])
             if "cursor_speed" in patch:
-                cfg_patch["cursor_speed"] = str(patch["cursor_speed"])
+                sp = str(patch["cursor_speed"]).lower()
+                cfg_patch["cursor_speed"] = "deliberate" if sp == "slow" else sp
             if "cursor_accent" in patch:
                 cfg_patch["cursor_accent"] = str(patch["cursor_accent"])
             saved = _write_cfg(cfg_patch)
@@ -597,6 +605,46 @@ class OverlayControlMixin:
                 except Exception:
                     pass
             return {"type": "steer_ack", "text": steer_txt}
+
+        if action in ("toggle_listen", "start_listening", "stop_listening"):
+            mic_fn = getattr(self, "_handle_mic_toggle", None)
+            if callable(mic_fn):
+                cmd = "mic_stop" if action == "stop_listening" else ("mic_start" if action == "start_listening" else "mic_toggle")
+                await mic_fn(cmd)
+            return {"type": "listen_toggled", "state": getattr(self, "_current_state", "idle")}
+
+        if action == "toggle_delete_gate":
+            cfg = _read_cfg()
+            next_enabled = not bool(cfg.get("delete_gate_enabled", True))
+            _write_cfg({"delete_gate_enabled": next_enabled})
+            try:
+                from nexus_config.runtime_spec import load_runtime_spec
+                load_runtime_spec().agents.approval_mode = "delete_only" if next_enabled else "auto"
+            except Exception:
+                pass
+            return {"type": "delete_gate_status", "enabled": next_enabled}
+
+        if action == "ink_guide":
+            try:
+                from nexus_ui.agent_cursor import get_agent_cursor
+                cur = get_agent_cursor()
+                cur.set_mode_border("ink")
+                cur.show_thought_pill("Ink Tutor Active — Ask me to circle or guide", duration_s=3.5)
+            except Exception:
+                pass
+            return {"type": "ink_guide_status", "active": True}
+
+        if action == "checkpoint_save":
+            cp_id = "ready"
+            try:
+                from nexus_memory.undo_journal import get_undo_journal
+                cp_id = str(get_undo_journal().record("checkpoint", {"source": "sovereign_cockpit"}))
+            except Exception:
+                pass
+            ws = getattr(self, "_ws_server", None)
+            if ws is not None and hasattr(ws, "send_tool_event"):
+                ws.send_tool_event("checkpoint", "success", 1.0, action=f"saved:{cp_id}")
+            return {"type": "checkpoint_saved", "id": cp_id}
 
         if action == "emergency_stop":
             try:
