@@ -369,21 +369,45 @@ class _WindowApi:
     def restore_from_companion(self) -> None:
         if self._companion is not None:
             self._companion.hide()
+        if self._window is not None:
+            for fn_name in ("restore", "show"):
+                fn = getattr(self._window, fn_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
+            rx, ry, rw, rh = _get_work_area_bounds()
+            if not self._maximized:
+                rx, ry, rw, rh = compute_work_area_bounds((rx, ry, rx + rw, ry + rh), maximized=False)
+            for fn_name, args in (("move", (rx, ry)), ("resize", (rw, rh))):
+                fn = getattr(self._window, fn_name, None)
+                if callable(fn):
+                    try:
+                        fn(*args)
+                    except Exception:
+                        pass
+            eval_js = getattr(self._window, "evaluate_js", None)
+            if callable(eval_js):
+                try:
+                    eval_js("window.dispatchEvent(new Event('resize'))")
+                except Exception:
+                    pass
         hwnd = _resolve_window_hwnd(self._window)
         if hwnd and sys.platform == "win32":
             try:
+                import ctypes.wintypes as w
                 u32 = _get_user32()
-                u32.ShowWindow(int(hwnd), 9)  # SW_RESTORE
-                self._apply_bounds(self._maximized)
-            except Exception:
-                pass
-        elif self._window is not None:
-            try:
-                self._window.restore()
+                u32.ShowWindow(int(hwnd), 9)
+                rect = w.RECT()
+                if u32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                    rx, ry, rw, rh = compute_work_area_bounds((rect.left, rect.top, rect.right, rect.bottom), maximized=self._maximized)
+                    u32.SetWindowPos(int(hwnd), 0, rx, ry, rw, rh, 0x0020 | 0x0040 | 0x0004)
+                u32.SetForegroundWindow(int(hwnd))
             except Exception:
                 pass
 
-    def sync_companion(self, brain_state: str = "STANDBY", mic_rms: float = 0.0, speaker_rms: float = 0.0, theme: str = "cyber_cobalt") -> None:
+    def sync_companion(self, brain_state: Optional[str] = None, mic_rms: Optional[float] = None, speaker_rms: Optional[float] = None, theme: Optional[str] = None) -> None:
         if self._companion is not None:
             self._companion.update_telemetry(brain_state=brain_state, mic_rms=mic_rms, speaker_rms=speaker_rms, theme=theme)
 

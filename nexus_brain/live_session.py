@@ -315,7 +315,7 @@ class GeminiLiveSession(LiveAudioMixin, LiveVisionMixin, LiveToolMixin):
         self._offline = False
         self._running = True
         self._video_session_started_at = time.monotonic()
-        self._ensure_output_stream()
+        await asyncio.to_thread(self._ensure_output_stream)
         self._receive_task = asyncio.create_task(self._receive_loop(), name="nexus-live-receive")
         self._audio_task = asyncio.create_task(self._audio_pump_loop(), name="nexus-live-audio")
         if self.config.vision_enabled and not self._private_mode and not getattr(self, "_eye_muted_by_user", False):

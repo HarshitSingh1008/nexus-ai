@@ -138,7 +138,7 @@ def test_wake_word_callback_summons_overlay_and_starts_voice_turn():
     cb = captured_cb["cb"]
 
     cb(WakeWordEvent(type="wake", text="hey nexus", state=WakeWordState.WAKE_DETECTED))
-    integ._ws_server.send_summon_command.assert_called()
+    integ._ws_server.send_summon_command.assert_not_called()
 
     cb(WakeWordEvent(type="transcription", text="hey nexus open notepad", state=WakeWordState.IDLE))
     integ._process_text_input.assert_called_once_with("hey nexus open notepad", input_type="voice")

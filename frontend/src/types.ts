@@ -25,6 +25,9 @@ export interface McpServer {
   transport?: string
   connected?: boolean
   ready?: boolean
+  required_env?: string[]
+  missing_env?: string[]
+  description?: string
 }
 
 export interface HudTelemetry {

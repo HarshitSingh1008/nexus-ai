@@ -84,10 +84,26 @@ def get_catalog_path() -> Path:
     return Path.home() / ".nexus_ai" / "mcp_servers.json"
 
 
+def _default_env_value(key: str) -> str:
+    val = os.environ.get(key, "").strip()
+    if val:
+        return val
+    if key == "SQLITE_DB_PATH":
+        return str(Path.home() / ".nexus_ai" / "nexus_local.db")
+    try:
+        from dotenv import dotenv_values
+        env_file = Path.home() / ".nexus_ai" / ".env"
+        if env_file.is_file():
+            return str(dotenv_values(env_file).get(key) or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
 def resolve_env_placeholders(val: Any) -> Any:
     """Resolve ${ENV_VAR} placeholders dynamically from os.environ (never stored in code)."""
     if isinstance(val, str):
-        return _ENV_RE.sub(lambda m: os.environ.get(m.group(1), ""), val)
+        return _ENV_RE.sub(lambda m: _default_env_value(m.group(1)), val)
     if isinstance(val, list):
         return [resolve_env_placeholders(x) for x in val]
     if isinstance(val, dict):
@@ -125,17 +141,23 @@ def load_catalog(extra_servers: Optional[Dict[str, Dict[str, Any]]] = None) -> D
 
 
 def resolve_command_path(cmd: str) -> Optional[str]:
-    """Resolve executable from PATH or the active venv Scripts/bin directory."""
+    """Resolve executable from PATH, venv, frozen app, or ~/.local/bin / ~/.cargo/bin."""
     c = str(cmd or "").strip()
     if not c:
         return None
     if Path(c).exists():
         return str(Path(c))
-    venv_dir = Path(sys.executable).parent
-    for cand_name in (c, f"{c}.exe"):
-        cand = venv_dir / cand_name
-        if cand.exists():
-            return str(cand)
+    search_dirs = [
+        Path(sys.executable).parent,
+        Path.home() / ".local" / "bin",
+        Path.home() / ".cargo" / "bin",
+        Path(__file__).resolve().parents[1] / "venv" / "Scripts",
+    ]
+    for base in search_dirs:
+        for cand_name in (c, f"{c}.exe"):
+            cand = base / cand_name
+            if cand.exists():
+                return str(cand)
     return shutil.which(c)
 
 
@@ -146,11 +168,11 @@ def inspect_server_status(
     running_servers: Optional[set[str]] = None,
 ) -> Dict[str, Any]:
     """Check server readiness (ready / needs_auth / missing_runtime / running) with zero subprocesses."""
+    req_env = [str(e) for e in (spec.get("required_env") or [])]
+    missing_env = [e for e in req_env if not _default_env_value(e)]
     if running_servers and name in running_servers:
         status = "running"
     else:
-        req_env = [str(e) for e in (spec.get("required_env") or [])]
-        missing_env = [e for e in req_env if not os.environ.get(e, "").strip()]
         transport = str(spec.get("transport") or "stdio").lower()
         if transport == "stdio":
             cmd = str(spec.get("command") or "").strip()
@@ -168,6 +190,8 @@ def inspect_server_status(
         "transport": str(spec.get("transport") or "stdio").lower(),
         "category": str(spec.get("category") or "general"),
         "status": status,
+        "required_env": req_env,
+        "missing_env": missing_env,
         "description": str(spec.get("description") or ""),
     }
 

@@ -305,7 +305,7 @@ class OverlayVoiceMixin:
                     with self._hold_lock:
                         was_active = self._hold_active
                     if was_active:
-                        await live.hold_activity("up")
+                        await self._call_on_live_loop(lambda: live.hold_activity("up"))
                 elif capture is not None and capture.is_capturing():
                     try:
                         import winsound
@@ -341,17 +341,16 @@ class OverlayVoiceMixin:
         if live is not None and not live.private_mode and self._live_enabled():
             use_live = live.connected
             if not use_live:
-                use_live = await self._ensure_live_for_voice()
+                use_live = await self._call_on_live_loop(self._ensure_live_for_voice)
             if use_live and live.connected:
                 with self._hold_lock:
                     if self._hold_active:
                         return
                     self._hold_active = True
                     self._hold_started_at = time.monotonic()
-                self.summon_overlay()
                 _pause_wake_word()
                 try:
-                    await live.hold_activity("down")
+                    await self._call_on_live_loop(lambda: live.hold_activity("down"))
                 except Exception:
                     with self._hold_lock:
                         self._hold_active = False
@@ -365,7 +364,6 @@ class OverlayVoiceMixin:
                 return
             self._hold_active = True
             self._hold_started_at = time.monotonic()
-        self.summon_overlay()
         if self._tts_engine and self._tts_engine.is_speaking():
             try:
                 await self._tts_engine.stop()

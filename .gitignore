@@ -71,3 +71,8 @@ Thumbs.db
 /run_method.py
 /new_run_method.py
 /scaffold.py
+
+# Local Repomix audit dumps
+NEXUS_V5*.md
+NEXUS_DEBUG*.md
+nexus-ai-*.md

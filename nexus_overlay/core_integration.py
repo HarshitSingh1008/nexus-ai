@@ -121,48 +121,33 @@ class OverlayIntegration(OverlayCockpitMixin, OverlayControlMixin, OverlayVoiceM
     def initialize(
         self, orchestrator=None, wake_word_daemon=None, tts_engine=None
     ) -> bool:
-        """
-        Initialize integration with core components.
-
-        Called after components are created but before they are started.
-        """
-        if getattr(self, "_initialized", False):
-            return True
+        """Idempotent two-stage initialization (early UI boot, then late core attachment)."""
         self._initialized = True
-        self._orchestrator = orchestrator
-        self._wake_word_daemon = wake_word_daemon
-        self._tts_engine = tts_engine
-
-        if wake_word_daemon:
+        if wake_word_daemon is not None and self._wake_word_daemon is None:
+            self._wake_word_daemon = wake_word_daemon
             self._audio_tap.set_wake_word_daemon(wake_word_daemon)
             self._hook_wake_word_callback()
-
-        if tts_engine:
+        if tts_engine is not None and self._tts_engine is None:
+            self._tts_engine = tts_engine
             self._audio_tap.set_tts_engine(tts_engine)
             self._hook_tts_engine()
-
-        # Wire orchestrator state changes to overlay
-        if orchestrator:
+        if orchestrator is not None and self._orchestrator is None:
+            self._orchestrator = orchestrator
             self._hook_orchestrator()
             if hasattr(self, "_ready_event"):
                 self._ready_event.set()
-
-        # Wire websocket callbacks (text, mic toggle, voice audio, controls)
-        self._ws_server.set_input_callback(self._process_text_input)
-        self._ws_server.set_mic_callback(self._handle_mic_toggle)
-        self._ws_server.set_voice_input_callback(self._handle_voice_input)
-        self._ws_server.set_control_callback(self._handle_control)
-        if hasattr(self._ws_server, "set_live_status_provider"):
-            self._ws_server.set_live_status_provider(self._current_live_status)
-        if hasattr(self._ws_server, "set_system_telemetry_provider"):
-            self._ws_server.set_system_telemetry_provider(self._collect_system_telemetry)
-
-        # main.py initializes twice (early UI boot, then with real components).
-        # Never clobber an existing/connecting Live session on the second call.
+        if not getattr(self, "_ws_wired", False):
+            self._ws_wired = True
+            self._ws_server.set_input_callback(self._process_text_input)
+            self._ws_server.set_mic_callback(self._handle_mic_toggle)
+            self._ws_server.set_voice_input_callback(self._handle_voice_input)
+            self._ws_server.set_control_callback(self._handle_control)
+            if hasattr(self._ws_server, "set_live_status_provider"):
+                self._ws_server.set_live_status_provider(self._current_live_status)
+            if hasattr(self._ws_server, "set_system_telemetry_provider"):
+                self._ws_server.set_system_telemetry_provider(self._collect_system_telemetry)
         if self._live_session is None:
             self._build_live_session()
-
-        # Subscribe to EventBus once to broadcast clean final messages & tool status to overlay
         if not getattr(self, "_bus_subscribed", False):
             try:
                 bus = get_event_bus()
@@ -507,7 +492,6 @@ class OverlayIntegration(OverlayCockpitMixin, OverlayControlMixin, OverlayVoiceM
             from nexus_audio.wake_word import WakeWordState
 
             if event.type == "wake":
-                self.summon_overlay()
                 self.set_state("listening")
             elif event.type == "transcription":
                 text = getattr(event, "text", "").strip()
@@ -521,7 +505,6 @@ class OverlayIntegration(OverlayCockpitMixin, OverlayControlMixin, OverlayVoiceM
                     ):
                         import re
 
-                        self.summon_overlay()
                         stripped = re.sub(
                             r"^(?:hey\s+nexus|hey\s+next\s+us|a\s+nexus|hey\s+lexus|nexus|ultron)[\s,!?.:-]*",
                             "",
@@ -582,24 +565,28 @@ class OverlayIntegration(OverlayCockpitMixin, OverlayControlMixin, OverlayVoiceM
             ticks += 1
             time.sleep(0.5)
 
-    async def _process_text_input(
-        self, text: str, input_type: str = "text"
-    ) -> str:
+    async def _process_text_input(self, text: str, input_type: str = "text") -> str:
+        """Route transcribed or typed text through Gemini Live (when online) or orchestrator."""
         self.on_user_turn_start()
-        """Route transcribed or typed text through the orchestrator."""
+        if not isinstance(text, str) or not text.strip():
+            self.set_state("idle")
+            return ""
+        live = getattr(self, "_live_session", None)
+        if input_type == "text" and live is not None and not live.private_mode and live.connected and self._live_enabled():
+            try:
+                ok = await self._call_on_live_loop(lambda: live.send_text_turn(text))
+                if ok:
+                    return ""
+            except Exception as exc:
+                logger.debug("Live text turn failed, falling back to orchestrator: %s", exc)
         if not self._orchestrator:
             ready_ev = getattr(self, "_ready_event", None)
             if ready_ev is not None:
                 await asyncio.to_thread(ready_ev.wait, 15.0)
         if not self._orchestrator:
-            logger.error("Handoff[ws->orchestrator] failed: orchestrator not initialized after wait")
-            self._ws_server.send_message(
-                "system", "NEXUS core is still initializing or failed to start; please retry."
-            )
+            self._ws_server.send_message("system", "NEXUS core is still initializing or failed to start; please retry.")
             self.set_state("error")
             return ""
-        if not isinstance(text, str) or not text.strip():
-            logger.warning("Handoff[ws->orchestrator] rejected empty text")
             self.set_state("idle")
             return ""
         logger.debug("Handoff[bridge->orchestrator] forwarding %d chars", len(text.strip()))

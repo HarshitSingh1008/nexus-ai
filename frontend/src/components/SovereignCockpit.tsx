@@ -152,7 +152,7 @@ function AudioSpline({ mic, speaker }: { mic: number; speaker: number }) {
 export function SovereignCockpit(props: Props) {
   const [command, setCommand] = useState('')
   const [audioOpen, setAudioOpen] = useState(false)
-  const [serverOpen, setServerOpen] = useState(false)
+  const [selectedMcp, setSelectedMcp] = useState<McpServer | null>(null)
   const [idleShowLoad, setIdleShowLoad] = useState(false)
   const live = props.systemTelemetry ?? props.preview
   const hud = props.telemetry
@@ -353,10 +353,16 @@ export function SovereignCockpit(props: Props) {
               {servers.slice(0, 8).map((server, index) => {
                 const name = server.name || server.id || PREVIEW_SERVERS[index]
                 const ready = server.status === 'ready' || server.status === 'running' || server.ready || server.connected
-                return <button key={server.id || name} className={`mcp-led ${ready ? 'ready' : 'needs-auth'}`} onClick={() => setServerOpen((open) => !open)} title={`${name} · ${server.transport || 'lazy'}`}><span>{name.replaceAll('_', ' ').toUpperCase()}</span><i>{ready ? 'READY' : server.status === 'needs_auth' ? 'NEEDS AUTH' : (server.status || 'OFFLINE').toUpperCase()}</i></button>
+                const badge = ready ? 'READY' : server.missing_env?.length ? 'ADD KEY' : server.status === 'needs_auth' ? 'NEEDS AUTH' : (server.status || 'OFFLINE').toUpperCase()
+                return <button key={server.id || name} className={`mcp-led ${ready ? 'ready' : 'needs-auth'}`} onClick={() => setSelectedMcp((cur) => (cur?.name === server.name ? null : server))} title={`${name} · ${server.transport || 'lazy'}`}><span>{name.replaceAll('_', ' ').toUpperCase()}</span><i>{badge}</i></button>
               })}
             </div>
-            {serverOpen && <div className="mcp-detail">Catalog metadata only · no process started · choose an MCP action from the command dock.</div>}
+            {selectedMcp && (
+              <div className="mcp-detail">
+                {selectedMcp.description ? `${selectedMcp.description} ` : ''}
+                {selectedMcp.missing_env?.length ? `Set ${selectedMcp.missing_env.join(', ')} in ~/.nexus_ai/.env to enable.` : 'Lazy-loaded on demand (0 idle processes).'}
+              </div>
+            )}
           </section>
 
           <section className="hud-panel radar-panel chamfer">
@@ -381,7 +387,7 @@ export function SovereignCockpit(props: Props) {
         {props.approvals.slice(0, 1).map((approval) => <div className="hazard-bar" key={approval.id}><strong>REVIEW REQUIRED · {approval.action_type}</strong><span>{approval.description}</span><button onClick={() => props.onApproval(approval.id, 'approve')}>APPROVE ↵</button><button onClick={() => props.onControl('steer_turn:Please review this action')}>STEER</button><button className="hazard-abort" onClick={() => props.onApproval(approval.id, 'deny')}>ABORT ESC</button></div>)}
         <div className="dock-quick-chips">
           <button onClick={() => props.onCommand('/ink')}>✎ INK GUIDE</button>
-          <button onClick={() => { setServerOpen((open) => !open); props.onControl('request_status') }}>◈ MCP MATRIX</button>
+          <button onClick={() => { setSelectedMcp((cur) => cur ?? servers[0] ?? null); props.onControl('request_status') }}>◈ MCP MATRIX</button>
           <button onClick={props.onTestVoice}>♫ VOICE CHECK</button>
           <button onClick={props.onDrop}>⬇ DESKTOP OVERLAY</button>
         </div>

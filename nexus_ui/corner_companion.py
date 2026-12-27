@@ -100,15 +100,23 @@ def render_companion_bgra(size: int, comp: CompanionState, *, now: Optional[floa
     cx = cy = ss // 2
     st = comp.brain_state.upper()
     c1, c2 = _THEME_PALETTES.get(comp.theme, _THEME_PALETTES["cyber_cobalt"])
-    if st == "THINKING":
+    if st == "LISTENING":
+        c2 = (125, 211, 252)
+    elif st == "THINKING":
         c2 = (251, 146, 60)
 
     rms = comp.mic_rms if st == "LISTENING" else (comp.speaker_rms if st == "SPEAKING" else 0.0)
-    pulse = 1.0 + 0.08 * math.sin(comp.phase) + min(0.18, rms * 0.28)
-    glow_alpha = int(min(245, 165 + (60 if st != "STANDBY" else 0) + rms * 80))
+    pulse = 1.0 + 0.08 * math.sin(comp.phase) + min(0.22, rms * 0.34)
+    glow_alpha = int(min(250, 165 + (75 if st != "STANDBY" else 0) + rms * 85))
 
-    ar = int(ss * 0.44 * min(1.06, pulse))
-    draw.ellipse([cx - ar, cy - ar, cx + ar, cy + ar], fill=(c1[0], c1[1], c1[2], 26))
+    ar = int(ss * 0.44 * min(1.08, pulse))
+    draw.ellipse([cx - ar, cy - ar, cx + ar, cy + ar], fill=(c1[0], c1[1], c1[2], 38 if st != "STANDBY" else 24))
+    if st == "LISTENING":
+        lr = int(ss * (0.46 + min(0.03, rms * 0.05)))
+        draw.ellipse([cx - lr, cy - lr, cx + lr, cy + lr], outline=(224, 242, 254, int(180 + rms * 70)), width=2)
+    elif st == "SPEAKING" and rms > 0.04:
+        sr = int(ss * (0.38 + min(0.09, rms * 0.14)))
+        draw.ellipse([cx - sr, cy - sr, cx + sr, cy + sr], outline=(c2[0], c2[1], c2[2], int(140 + rms * 100)), width=3)
 
     ring_specs = [
         (0.43, 5, [(0, 72), (96, 178), (202, 274), (298, 344)], comp.ring_angles[0], c1),
@@ -166,7 +174,7 @@ class CornerCompanion:
         self.state = CompanionState()
         self.on_left_click, self.on_open_fullscreen = on_left_click, on_open_fullscreen
         self.on_test_voice, self.on_close_app = on_test_voice, on_close_app
-        self._lock, self._thread, self._running, self._hwnd, self._wnd_proc_ref = threading.Lock(), None, False, 0, None
+        self._lock, self._thread, self._ws_thread, self._running, self._hwnd, self._wnd_proc_ref = threading.Lock(), None, None, False, 0, None
 
     def show(self) -> None:
         with self._lock:
@@ -176,6 +184,27 @@ class CornerCompanion:
     def hide(self) -> None:
         with self._lock:
             self.state.visible = False
+
+    def apply_ws_payload(self, data: Dict[str, Any]) -> None:
+        """Update companion state immediately from raw state, audio, or system_telemetry WS frames."""
+        mtype = str(data.get("type") or "")
+        if mtype == "state" and (data.get("value") or data.get("state")):
+            raw = str(data.get("value") or data.get("state")).lower()
+            mapped = "STANDBY" if raw == "idle" else raw.upper()
+            self.update_telemetry(brain_state=mapped)
+        elif mtype == "audio":
+            lvl = max(0.0, min(1.0, float(data.get("level") or 0.0)))
+            if data.get("source") == "mic":
+                self.update_telemetry(mic_rms=lvl)
+            else:
+                self.update_telemetry(speaker_rms=lvl)
+        elif mtype == "system_telemetry":
+            rms = data.get("audio_rms") or {}
+            self.update_telemetry(
+                brain_state=str(data.get("brain_state") or "STANDBY"),
+                mic_rms=float(rms.get("mic") or 0.0),
+                speaker_rms=float(rms.get("speaker") or 0.0),
+            )
 
     def update_telemetry(self, *, brain_state: Optional[str] = None, mic_rms: Optional[float] = None, speaker_rms: Optional[float] = None, theme: Optional[str] = None) -> None:
         with self._lock:
@@ -206,19 +235,42 @@ class CornerCompanion:
 
     def shutdown(self) -> None:
         self._running = False
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=1.5)
+        for th in (self._thread, self._ws_thread):
+            if th and th.is_alive():
+                th.join(timeout=1.5)
         self._thread = None
+        self._ws_thread = None
 
     def _ensure_thread(self) -> None:
         if sys.platform != "win32" or os.environ.get("NEXUS_HEADLESS_COMPANION") == "1":
             return
         with self._lock:
-            if self._running and self._thread and self._thread.is_alive():
-                return
-            self._running = True
-            self._thread = threading.Thread(target=self._ui_loop, name="nexus-corner-companion", daemon=True)
-            self._thread.start()
+            if not (self._running and self._thread and self._thread.is_alive()):
+                self._running = True
+                self._thread = threading.Thread(target=self._ui_loop, name="nexus-corner-companion", daemon=True)
+                self._thread.start()
+            if not (self._ws_thread and self._ws_thread.is_alive()):
+                self._ws_thread = threading.Thread(target=self._ws_listener_loop, name="nexus-companion-ws", daemon=True)
+                self._ws_thread.start()
+
+    def _ws_listener_loop(self) -> None:
+        """Direct read-only WS listener so minimized WebView2 throttling never delays corner feedback."""
+        while self._running:
+            if not self.state.visible:
+                time.sleep(0.2)
+                continue
+            try:
+                import websockets.sync.client as ws_sync
+                with ws_sync.connect("ws://127.0.0.1:8765/nexus/overlay", open_timeout=1.5, close_timeout=0.5) as conn:
+                    while self._running and self.state.visible:
+                        try:
+                            raw = conn.recv(timeout=0.5)
+                        except TimeoutError:
+                            continue
+                        if isinstance(raw, str):
+                            self.apply_ws_payload(json.loads(raw))
+            except Exception:
+                time.sleep(0.8)
 
     def _ui_loop(self) -> None:
         u32 = ctypes.WinDLL("user32", use_last_error=True)

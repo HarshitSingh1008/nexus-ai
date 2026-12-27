@@ -99,9 +99,12 @@ export default function App() {
   const [subtitlesEnabled, setSubtitlesEnabled] = useState(true)
   const [dropped, setDropped] = useState(false)
   const wsRef = useRef<WsClient | null>(null)
+  const themeRef = useRef<HudTheme>(theme)
+  const lastAudioSyncRef = useRef(0)
   const lastEscapeRef = useRef(0)
 
   useEffect(() => {
+    themeRef.current = theme
     document.documentElement.setAttribute('data-theme', theme)
   }, [theme])
 
@@ -148,17 +151,27 @@ export default function App() {
       },
       onMessage: (data) => {
         if (data.type === 'state' && (data.value || data.state)) {
-          setState((data.value || data.state) as State)
+          const nextState = (data.value || data.state) as State
+          setState(nextState)
+          const mapped = nextState === 'idle' ? 'STANDBY' : nextState.toUpperCase()
+          window.pywebview?.api?.sync_companion?.(mapped, undefined, undefined, themeRef.current)
         } else if (data.type === 'system_telemetry') {
           const st = data as SystemTelemetry
           setSystemTelemetry(st)
-          window.pywebview?.api?.sync_companion?.(st.brain_state, st.audio_rms?.mic ?? 0, st.audio_rms?.speaker ?? 0, theme)
+          window.pywebview?.api?.sync_companion?.(st.brain_state, st.audio_rms?.mic ?? 0, st.audio_rms?.speaker ?? 0, themeRef.current)
         } else if (data.type === 'audio') {
+          const lvl = Math.max(0, Math.min(1, Number(data.level) || 0))
+          const isMic = data.source === 'mic'
+          const now = Date.now()
+          if (now - lastAudioSyncRef.current >= 35) {
+            lastAudioSyncRef.current = now
+            window.pywebview?.api?.sync_companion?.(undefined, isMic ? lvl : undefined, isMic ? undefined : lvl, themeRef.current)
+          }
           setSystemTelemetry((previous) => ({
             ...(previous ?? PREVIEW_TELEMETRY),
             audio_rms: {
               ...(previous ?? PREVIEW_TELEMETRY).audio_rms,
-              [data.source === 'mic' ? 'mic' : 'speaker']: Math.max(0, Math.min(1, Number(data.level) || 0)),
+              [isMic ? 'mic' : 'speaker']: lvl,
             },
           }))
         } else if (data.type === 'subtitle_update') {
@@ -227,7 +240,19 @@ export default function App() {
         } else if (data.type === 'hud_config_updated' && data.hud_config) {
           const savedTheme = THEME_ALIASES[String(data.hud_config.theme || '')]
           if (savedTheme) setTheme(savedTheme)
-          setTelemetry((previous) => previous ? { ...previous, hud_config: { ...previous.hud_config, ...data.hud_config, theme: savedTheme || previous.hud_config.theme } } : previous)
+          setTelemetry((previous) => {
+            const base: HudTelemetry = previous ?? {
+              audio_devices: [],
+              active_audio_device: { index: null, name: 'SYSTEM DEFAULT', hostapi: 'WASAPI', sample_rate: 48000 },
+              speaker_muted: false,
+              mic_muted: false,
+              key_pool: { slot_count: 2, active_slot: 1, total_slots: 2, healthy_slots: 2, env_names: [], slots: [] },
+              mcp_hub: { ready: 0, total: 8, ready_count: 0, total_count: 8, servers: [] },
+              hud_config: { theme: 'cyber_cobalt', cursor_mode: 'agent_cursor', cursor_speed: 'balanced', cursor_accent: 'skydive_cobalt' },
+              phone_remote: false,
+            }
+            return { ...base, hud_config: { ...base.hud_config, ...data.hud_config, theme: savedTheme || base.hud_config.theme } }
+          })
         } else if (data.type === 'speaker_mute_status') {
           setTelemetry((previous) => previous ? { ...previous, speaker_muted: Boolean(data.muted) } : previous)
         } else if (data.type === 'mic_mute_status') {
@@ -252,10 +277,15 @@ export default function App() {
     })
     wsRef.current = client
     client.connect()
-    void window.pywebview?.api?.get_stealth_status?.()
-      .then((result) => setStealthEnabled(Boolean(result.enabled)))
-      .catch((error) => console.error('Could not read capture-hide status:', error))
+    const syncStealth = () => {
+      void window.pywebview?.api?.get_stealth_status?.()
+        .then((result) => setStealthEnabled(Boolean(result.enabled)))
+        .catch(() => {})
+    }
+    syncStealth()
+    window.addEventListener('pywebviewready', syncStealth)
     return () => {
+      window.removeEventListener('pywebviewready', syncStealth)
       client.close()
       wsRef.current = null
     }

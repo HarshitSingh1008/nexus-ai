@@ -132,6 +132,7 @@ class AgentCursor:
             "font_size": int(cfg.get("caption_font_size") or 13),
         }
         self._annotations: List[Dict[str, Any]] = []
+        self._border_enabled_by_config: bool = bool(cfg.get("overlay_border_enabled", False))
         self._active_border: bool = False
         self._caption: Optional[Dict[str, Any]] = None
         self._subtitle: Optional[Dict[str, Any]] = None
@@ -210,9 +211,10 @@ class AgentCursor:
             self._cmd_q.put({"cmd": "refresh"})
         return res
 
-    def set_active_border(self, enabled: bool, color: Optional[str] = None) -> None:
+    def set_active_border(self, enabled: bool, color: Optional[str] = None, *, force: bool = False) -> None:
+        eff = bool(enabled) if (force or getattr(self, "_border_enabled_by_config", False)) else False
         with self._lock:
-            self._active_border = bool(enabled)
+            self._active_border = eff
             if color:
                 self._style["border_color"] = str(color)
         if self._ensure_thread():

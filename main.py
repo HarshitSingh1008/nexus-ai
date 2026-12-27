@@ -37,7 +37,7 @@ def _configure_windows_stdio() -> None:
 
 # ─── Boot Constants ──────────────────────────────────────────────────────────
 
-NEXUS_VERSION = "4.0.0"
+NEXUS_VERSION = "5.5.4"
 LOG_FORMAT = "%(asctime)s | %(name)-30s | %(levelname)-8s | %(message)s"
 
 
@@ -373,6 +373,9 @@ def main():
                 stderr=webview_stderr_fh,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            overlay_proc_ref = [overlay_proc]
+            import threading as _threading
+            _proc_lock = _threading.Lock()
             if "--webview-only" not in cmd:
                 _overlay_job = assign_kill_on_close_job(overlay_proc)
             logger.info("Web UI process launched early (PID: %d)", overlay_proc.pid)
@@ -381,9 +384,11 @@ def main():
                 import tempfile
                 import time as _time
 
-                deadline = _time.monotonic() + 12.0
+                deadline = _time.monotonic() + 25.0
                 while _time.monotonic() < deadline:
-                    if overlay_proc.poll() is not None:
+                    with _proc_lock:
+                        cur = overlay_proc_ref[0]
+                    if cur is not None and cur.poll() is not None:
                         break
                     ws = getattr(overlay_integration, "_ws_server", None)
                     clients = getattr(ws, "_clients", None)
@@ -391,7 +396,9 @@ def main():
                         return
                     _time.sleep(0.5)
 
-                rc = overlay_proc.poll()
+                with _proc_lock:
+                    cur = overlay_proc_ref[0]
+                rc = cur.poll() if cur is not None else None
                 if rc is None:
                     ws = getattr(overlay_integration, "_ws_server", None)
                     clients = getattr(ws, "_clients", None)
@@ -402,30 +409,31 @@ def main():
                 except Exception:
                     tail = []
                 logger.warning(
-                    "Web UI did not connect within 12s (rc=%s). webview_stderr.log tail:\n%s",
+                    "Web UI did not connect within 25s (rc=%s). webview_stderr.log tail:\n%s",
                     rc,
                     "\n".join(tail) if tail else "<empty>",
                 )
-                if rc is None:
-                    try:
-                        overlay_proc.terminate()
-                        overlay_proc.wait(timeout=2)
-                    except Exception:
-                        pass
                 try:
                     retry_env = os.environ.copy()
                     retry_env["NEXUS_OVERLAY_STORAGE_DIR"] = tempfile.mkdtemp(prefix="nexus_wv2_")
-                    subprocess.Popen(
+                    new_proc = subprocess.Popen(
                         cmd,
                         env=retry_env,
                         stderr=webview_stderr_fh,
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
-                    logger.info("Retried Web UI launch with fresh temp storage dir")
+                    with _proc_lock:
+                        overlay_proc_ref[0] = new_proc
+                    logger.info("Retried Web UI launch with fresh temp storage dir (PID: %d)", new_proc.pid)
                 except Exception as retry_exc:
                     logger.warning("Web UI retry launch failed: %s", retry_exc)
-
-            import threading as _threading
+                    return
+                if rc is None and cur is not None:
+                    try:
+                        cur.terminate()
+                        cur.wait(timeout=2)
+                    except Exception:
+                        pass
 
             _threading.Thread(
                 target=_watch_webview_startup,
@@ -674,7 +682,7 @@ def main():
         _slots = get_api_key_pool().slot_count()
     except Exception:
         _slots = 0
-    _mode = "Overlay" if (hasattr(args, "no_overlay") and not args.no_overlay) else "Headless"
+    _mode = "Overlay" if getattr(args, "ui_mode", "web") != "headless" else "Headless"
     print()
     print("╔══════════════════════════════════════════════════════════╗")
     print("║  NEXUS AI v5.5 — Sovereign HUD · Dual-Brain Cloud Agent  ║")
@@ -788,7 +796,7 @@ def main():
         _run_overlay_ui(
             orchestrator,
             overlay_integration,
-            overlay_proc=overlay_proc,
+            overlay_proc=overlay_proc_ref if "overlay_proc_ref" in locals() else overlay_proc,
             dev=bool(getattr(args, "webview_dev", False)),
         )
     else:
@@ -807,7 +815,8 @@ def _run_overlay_ui(orchestrator, overlay_integration, overlay_proc=None, dev: b
 
     logger = logging.getLogger("nexus.boot")
 
-    if overlay_proc is None:
+    proc_ref = overlay_proc if isinstance(overlay_proc, list) else [overlay_proc]
+    if proc_ref[0] is None:
         if getattr(sys, "frozen", False):
             cmd = [sys.executable, "--webview-only"]
         else:
@@ -815,21 +824,31 @@ def _run_overlay_ui(orchestrator, overlay_integration, overlay_proc=None, dev: b
         if dev:
             cmd.append("--dev")
 
-        overlay_proc = subprocess.Popen(
+        proc_ref[0] = subprocess.Popen(
             cmd, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
         )
-        logger.info("Web UI process started (PID: %d)", overlay_proc.pid)
+        logger.info("Web UI process started (PID: %d)", proc_ref[0].pid)
 
     try:
-        rc = overlay_proc.wait()
-        if rc != 0:
-            logger.warning("Web UI process exited with code %d", rc)
+        while True:
+            cur = proc_ref[0]
+            if cur is None:
+                break
+            rc = cur.wait()
+            # If watchdog swapped in a new WebView2 process, keep waiting on it!
+            if proc_ref[0] is not cur:
+                continue
+            if rc != 0:
+                logger.warning("Web UI process exited with code %d", rc)
+            break
     except KeyboardInterrupt:
-        overlay_proc.terminate()
-        try:
-            overlay_proc.wait(timeout=3)
-        except Exception:
-            overlay_proc.kill()
+        cur = proc_ref[0]
+        if cur is not None:
+            cur.terminate()
+            try:
+                cur.wait(timeout=3)
+            except Exception:
+                cur.kill()
 
 
 def _start_background_loop(loop: asyncio.AbstractEventLoop):
