@@ -1,132 +1,83 @@
-# NEXUS AI — Local-First Autonomous Desktop AI OS
+# NEXUS AI `v6.9.0` — Local-First Autonomous Windows Desktop Agent
 
-NEXUS AI is a fast, local-first, leak-free desktop AI assistant organized around **5 clean runtime primitives** (`Intelligence`, `Engine`, `Agents`, `Tools & Memory`, `Learning`) with a hardware-adaptive `nexus.toml` spec, React + Three.js stealth HUD, streaming voice pipeline with real-time VAD barge-in, and closed-loop eval-gated learning.
+NEXUS AI is a fast, local-first, leak-free Windows desktop agent organized around **deterministic 0-LLM fast-paths, native Windows CPU perception, lazy MCP tool execution, SQLite memory & routine compilation, and a 6-lane / 7-key free-tier failover engine** (`nexus.toml`), with a React + Vite Sovereign Cockpit (`pywebview`) and fullscreen GDI+ overlay.
 
 ---
 
-## Architecture (5 Primitives + Privacy Boundaries)
+## Architecture
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────┐
 │                        UI & CHANNELS (Localhost Only)                      │
-│  React 19 + Vite + Three.js HUD (pywebview) │ CustomTkinter Fallback HUD   │
-│  WebSocket Bridge (127.0.0.1:8765)          │ Locked Single-User Telegram  │
-│  Stealth Mode (WDA_EXCLUDEFROMCAPTURE)      │ OpenAI HTTP Endpoint (:8787) │
+│  React 19 + Vite Sovereign Cockpit (pywebview) │ GDI+ Fullscreen Overlay   │
+│  WebSocket Bridge (127.0.0.1:8765)             │ Locked Single-User Telegram│
+│  Stealth Mode (WDA_EXCLUDEFROMCAPTURE)         │ OpenAI HTTP Endpoint (:8787)│
 └───────────────────────────────▲───────────────────────▲────────────────────┘
                                 │ (Bridge Sanitizer)    │ (Privacy & Approval Gates)
 ┌───────────────────────────────┴───────────────────────┴────────────────────┐
-│  1. INTELLIGENCE        nexus_brain/llm_router.py + complexity.py          │
-│     • Fast/Live lane vs Deep/Reasoning lane + complexity token budgets     │
-│     • Resilient failover: Groq -> NIM / OpenRouter :free -> Ollama ->      │
-│       llama.cpp (auto secret scrubbing + Vision Privacy Gate)              │
+│  1. INTELLIGENCE        nexus_brain/provider_failover.py + nexus.toml      │
+│     • 6-lane / 7-key failover: Gemini (Slot 1 & 2) -> NVIDIA NIM ->        │
+│       OpenRouter -> Groq -> SambaNova (+ Cloudflare Workers AI utility)    │
+│     • Vision Privacy Gate + automatic secret scrubbing                     │
 │                                                                            │
-│  2. ENGINE              nexus_config/runtime_spec.py + hardware.py         │
+│  2. ENGINE              nexus_config/runtime_spec.py + model_registry.py   │
 │     • Declarative nexus.toml validated with Pydantic                       │
-│     • `nexus doctor` & `nexus init` auto-size Q4 quantizations & Whisper   │
+│     • `nexus doctor` & `nexus init` hardware & runtime diagnostics         │
 │                                                                            │
-│  3. AGENTS              nexus_brain/orchestrator.py + task_planner.py      │
-│     • Tier 0: ReflexRouter (<50ms deterministic + phonetic STT + clauses)  │
-│     • Serialized `UI_AUTOMATION_LOCK` DAG execution + retry backoff        │
-│     • Propose-before-write ApprovalStore (Approve / Always Allow / Edit)   │
+│  3. AGENTS              nexus_brain/fast_path_router.py + task_kernel.py   │
+│     • 0-LLM OS Fast-Path Router (<50ms local Win32) + Compound Guard       │
+│     • Serialized `UI_AUTOMATION_LOCK` + Postcondition Verifier (`action_verifier.py`) │
+│     • Propose-before-write DELETE GATE & SafetyDiffCard                    │
 │                                                                            │
-│  4. TOOLS & MEMORY      nexus_tools/tool_retriever.py + nexus_memory/      │
-│     • Hybrid BM25 + Semantic RRF Top-K tool retrieval (>70% token savings) │
-│     • KnowledgeGraphMemory + ChiefOfStaff + ChromaDB local vector store    │
-│     • Sub-100ms VAD barge-in, Edge Neural TTS + Windows SAPI5 fallback     │
+│  4. TOOLS & MEMORY      nexus_tools/mcp_hub.py + nexus_memory/             │
+│     • Lazy-loaded MCP Hub (90s idle eviction) + Env Isolation & trust_tier │
+│     • SQLite MemoryStore + KnowledgeGraphMemory + FTS5 + LayoutCache       │
+│     • Native Windows WinRT OCR (`Windows.Media.Ocr`) + 3x Zoom Grounder    │
 │                                                                            │
-│  5. LEARNING            nexus_brain/skill_engine.py + learning_gate.py     │
-│     • Unified agentskills.io `SKILL.md` engine (skills/workflows/playbooks)│
-│     • Closed-loop EvalGate blocking non-verified or regressive promotions  │
+│  5. LEARNING            nexus_brain/routine_observer.py + skill_engine.py  │
+│     • RoutineObserver auto-compiles repeated workflows into 0-LLM routines │
+│     • Unified `SKILL.md` engine + closed-loop verification                 │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## Quickstart
+## What Works 100% Offline
+- **0-LLM OS Fast-Paths:** Volume, mute, app launch, window snap/focus, clipboard read/write, bookmarks, and local file lookup (`Everything` / bounded `scandir`).
+- **Native Windows CPU Perception:** UI Automation (`UIAWorker`), `Windows.Media.Ocr` (`winrt_ocr`), Hybrid SoM, `3x` Zoom Grounder, and SQLite `LayoutCache` — zero PyTorch, zero YOLO, zero local Whisper weights.
+- **Deterministic Postcondition Verifier:** `compute_action_diff()` (blinking-caret rejection via `changed_pixel_pct >= 1.5%`) and `verify_postcondition()` (`file_exists`, `file_contains`, `clipboard_contains`, `window_title_contains`, `uia_value_contains`).
+- **Local Memory & Routines:** SQLite `MemoryStore`, `KnowledgeGraphMemory`, `FTS5` fallback search, and `RoutineObserver` 0-LLM replay.
+- **30-Task Executable Windows Benchmark:** `python -m nexus.task_bench` runs 30 non-mocked local Windows tasks with `0` cloud API spend.
 
-### 1. Setup & Hardware Profiling
+---
 
-```powershell
-# Inspect CPU, RAM, GPU/VRAM, Ollama backends, mic/speakers, and model fit
-python -m nexus_cli.cli doctor
+## 1-Line Paid Escalation (`nexus.toml`)
+Every model ID and lane order is declarative in `nexus.toml`. To enable paid escalation when all free-tier slots are exhausted, set:
 
-# Generate a hardware-tuned nexus.toml
-python -m nexus_cli.cli init --force
+```toml
+paid_escalation = "gemini-4-neon"
 ```
 
-### 2. Frontend Build & Dev UI
+---
+
+## MCP Trust-Tier Security Boundary
+- **Subprocess Env Isolation (`build_safe_mcp_env`):** Stdio MCP child processes receive ONLY a minimal OS allowlist (`PATH`, `SYSTEMROOT`, `TEMP`, `USERPROFILE`, etc.) plus explicit server-scoped `env` vars—never `GEMINI_API_KEY*`, `GROQ_API_KEY`, `NVIDIA_API_KEY`, `OPENROUTER_API_KEY`, `SAMBANOVA_API_KEY`, or `CLOUDFLARE_*`.
+- **Fail-Closed `trust_tier` Gate:** Builtin catalog servers are tagged `builtin_readonly` or `builtin_local`; custom `register_server()` entries default to `external_untrusted` and fail closed (`requires_approval=True`) before any subprocess is spawned when `approved=False`.
+- **Expanded Destructive Gate:** Tools matching `delete|drop|remove|force_push|destroy|truncate|write_file|exec|shell|run_command|eval|kill` require explicit approval.
+
+---
+
+## Quickstart & Verification
 
 ```powershell
-cd frontend
-npm install
-npm run build   # builds into frontend/dist/ for production pywebview
-npm run dev     # optional hot-reload Vite server on http://localhost:5173
-```
-
-### 3. Launch NEXUS AI
-
-```powershell
-# Default React/Three.js WebView HUD (--ui-mode web)
+# Launch React/Vite Sovereign Cockpit (--ui-mode web)
 python main.py
 
-# Or silent background launcher on Windows (no flashing console window)
-.\start-nexus.bat
+# Run 30-Task Real Windows Benchmark
+python -m nexus.task_bench
 
-# Fallback CustomTkinter HUD or headless CLI
-python main.py --ui-mode hud
-python main.py --ui-mode headless
-
-# Optional local OpenAI-compatible HTTP server on 127.0.0.1:8787
-python -m nexus_cli.cli serve
-```
-
-### 4. Offline Benchmark & Test Suite
-
-```powershell
-# Run the 7-metric offline scorecard (registry, reflex <50ms, Top-K recall, leaks, approvals, TTS, E2E)
-python -m nexus.selftest
-
-# Run unit + integration tests & linter
+# Run Seam & Modularity Tests + Linter
 ruff check .
-pytest --ignore=tests/test_5000_complex_workflows.py --ignore=tests/test_ultra_complex_5000.py --ignore=tests/test_exhaustive_stress.py
+pytest -m seam -v
+pytest tests/test_architecture_modularity.py tests/test_v6_9_final_hardening.py -v
 ```
-
----
-
-## WebSocket Bridge Protocol (`ws://127.0.0.1:8765/nexus/overlay`)
-
-### Core -> UI Events
-- `{"type": "state", "value": "idle" | "listening" | "thinking" | "speaking" | "error"}`
-- `{"type": "audio", "source": "mic" | "tts", "level": float, "bins": float[]}`
-- `{"type": "message", "role": "user" | "assistant" | "system", "text": "..."}` — sanitized at bridge (`sanitize_for_chat()`)
-- `{"type": "tool_event", "tool": "...", "status": "running" | "success" | "error", "duration_ms": float}`
-- `{"type": "approval_request", "action": {id, action_type, description, payload, tier, permission_key, status}}`
-- `{"type": "approval_requests", "actions": [...]}` / `{"type": "approval_updated", ...}`
-- `{"type": "context_constellation", "sources": [{kind, name, status}], "query": "..."}`
-- `{"type": "knowledge_graph", "entities": [...], "relations": [...], "due_items": [...]}`
-- `{"type": "ui_pointer", "x": int, "y": int, "label": "...", "duration_ms": int}`
-
-### UI -> Core Commands
-- `{"type": "user_input", "text": "..."}` (also accepts `"input"` for backward compatibility)
-- `{"type": "approval_decision", "action_id": "...", "decision": "approve" | "always_allow" | "deny", "payload": {...}}`
-- `{"type": "get_approvals"}` / `{"type": "get_knowledge_graph"}` / `{"type": "get_models"}` / `{"type": "set_model", "model": "..."}`
-- `{"type": "mic_toggle"}` / `{"type": "stop_speaking"}` / `{"type": "voice_input", "audio": "<b64>", "format": "webm"}`
-- `{"type": "toggle_stealth", "enabled": true | false}`
-
----
-
-## Privacy & Security Guarantees
-- **Local-First Runtime:** Cloud SaaS components are quarantined to optional `extras/cloud_saas/` and excluded from desktop PyInstaller builds.
-- **Secret Scrubbing:** `nexus_tools/security_guard.py` strips API keys, JWTs, private keys, OTPs, labelled secrets, and Luhn-validated cards before any payload hits non-local endpoints while preserving attached local vision images.
-- **Vision Privacy Gate:** `screen_probe` and `LLMRouter` enforce `vision_privacy_gate` (`block_cloud` by default) so screenshots never leave `localhost` unapproved.
-- **Stealth Screen-Share Mode:** On Windows, toggling Stealth Mode calls `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` to conceal the HUD from OBS, Zoom, Teams, and Meet captures (graceful no-op on non-Windows).
-- **Locked Telegram Bridge:** Fails closed when no `TELEGRAM_ALLOWED_USER_ID` / `TELEGRAM_ALLOWED_CHAT_IDS` is set, validates both sender user ID and chat ID, and applies the same approval and redaction gates to voice notes.
-- **Zero-OAuth Email Draft Fallback:** `email_client(action="gmail_draft")` builds and opens a pre-filled Gmail compose URL even without SMTP or OAuth tokens configured.
-
----
-
-## Optional Environment Variables
-Create `~/.nexus_ai/.env` (optional—local Ollama works offline with zero keys):
-- `GROQ_API_KEY`, `NVIDIA_API_KEY`, `OPENROUTER_API_KEY` — optional cloud acceleration/fallback
-- `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD` — optional SMTP/IMAP (not required for `gmail_draft` URL fallback)
-- `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_ID` — optional locked Telegram voice/text bridge

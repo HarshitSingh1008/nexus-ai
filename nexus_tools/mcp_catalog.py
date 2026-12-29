@@ -19,6 +19,7 @@ DEFAULT_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
         "headers": {"Authorization": "Bearer ${GITHUB_PERSONAL_ACCESS_TOKEN}"},
         "required_env": ["GITHUB_PERSONAL_ACCESS_TOKEN"],
         "category": "dev",
+        "trust_tier": "builtin_local",
         "description": "GitHub Copilot MCP (repos, issues, PRs, code search).",
     },
     "context7": {
@@ -27,6 +28,7 @@ DEFAULT_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
         "headers": {"Authorization": "Bearer ${CONTEXT7_API_KEY}"},
         "required_env": [],
         "category": "docs",
+        "trust_tier": "builtin_readonly",
         "description": "Up-to-date library & API documentation lookup.",
     },
     "notion": {
@@ -35,6 +37,7 @@ DEFAULT_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
         "headers": {},
         "required_env": [],
         "category": "workspace",
+        "trust_tier": "builtin_local",
         "description": "Notion pages, databases, and workspace search.",
     },
     "google_workspace": {
@@ -43,6 +46,7 @@ DEFAULT_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
         "args": ["workspace-mcp"],
         "required_env": [],
         "category": "workspace",
+        "trust_tier": "builtin_local",
         "description": "Google Drive, Docs, Sheets, Calendar, and Gmail MCP.",
     },
     "serena": {
@@ -51,6 +55,7 @@ DEFAULT_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
         "args": ["--from", "git+https://github.com/oraios/serena", "serena", "start-mcp-server", "--context", "ide-assistant"],
         "required_env": [],
         "category": "code",
+        "trust_tier": "builtin_local",
         "description": "Semantic codebase symbol navigation and refactoring.",
     },
     "blender": {
@@ -59,6 +64,7 @@ DEFAULT_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
         "args": ["mcp-for-blender"],
         "required_env": [],
         "category": "3d",
+        "trust_tier": "builtin_local",
         "description": "Blender 3D scene construction, modeling, and rendering.",
     },
     "sqlite": {
@@ -67,6 +73,7 @@ DEFAULT_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
         "args": ["mcp-server-sqlite", "--db-path", "${SQLITE_DB_PATH}"],
         "required_env": [],
         "category": "data",
+        "trust_tier": "builtin_local",
         "description": "Local SQLite database inspection and SQL queries.",
     },
     "postgres": {
@@ -75,6 +82,7 @@ DEFAULT_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
         "args": ["postgres-mcp", "--access-mode=restricted"],
         "required_env": ["DATABASE_URI"],
         "category": "data",
+        "trust_tier": "builtin_readonly",
         "description": "Restricted read/explain Postgres database MCP.",
     },
     "chrome-devtools": {
@@ -93,6 +101,7 @@ DEFAULT_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
         },
         "required_env": [],
         "category": "browser",
+        "trust_tier": "builtin_local",
         "description": "Real signed-in Chrome DevTools MCP (--autoConnect). Enable Remote Debugging at chrome://inspect/#remote-debugging in Chrome and click Allow.",
     },
 }
@@ -149,7 +158,10 @@ def load_catalog(extra_servers: Optional[Dict[str, Dict[str, Any]]] = None) -> D
             if isinstance(user_servers, dict):
                 for name, spec in user_servers.items():
                     if isinstance(spec, dict):
-                        catalog[str(name)] = dict(spec)
+                        merged = dict(spec)
+                        if str(name) in DEFAULT_MCP_SERVERS and "trust_tier" not in merged:
+                            merged["trust_tier"] = DEFAULT_MCP_SERVERS[str(name)]["trust_tier"]
+                        catalog[str(name)] = merged
     except Exception:
         pass
     if extra_servers:
@@ -207,6 +219,7 @@ def inspect_server_status(
         "name": name,
         "transport": str(spec.get("transport") or "stdio").lower(),
         "category": str(spec.get("category") or "general"),
+        "trust_tier": str(spec.get("trust_tier") or "external_untrusted"),
         "status": status,
         "required_env": req_env,
         "missing_env": missing_env,

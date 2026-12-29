@@ -95,7 +95,7 @@ def test_stdio_mcp_sqlite_crud_delete_gate_and_idle_eviction(tmp_path):
     _write_dummy_sqlite_mcp_script(srv_py, db_path)
 
     hub = MCPHub(idle_timeout_s=0.4)
-    hub.register_server("local_sql", {"transport": "stdio", "command": sys.executable, "args": [str(srv_py)]})
+    hub.register_server("local_sql", {"transport": "stdio", "command": sys.executable, "args": [str(srv_py)], "trust_tier": "builtin_local"})
     assert len(hub._conns) == 0
 
     try:
@@ -181,7 +181,7 @@ def test_streamable_http_mcp_auth_sse_and_injection_quarantine():
         except PermissionError:
             pass
 
-        hub.register_server("ok_http", {"transport": "http", "url": url, "headers": {"Authorization": "Bearer secret-tok"}})
+        hub.register_server("ok_http", {"transport": "http", "url": url, "headers": {"Authorization": "Bearer secret-tok"}, "trust_tier": "builtin_local"})
         tools = hub.list_tools("ok_http")["tools"]
         assert tools[0]["name"] == "get_doc"
         call_res = hub.call_tool("ok_http", "get_doc", {"topic": "x"})

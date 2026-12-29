@@ -1,0 +1,243 @@
+{
+  "version": "6.9.0",
+  "passed": 30,
+  "total": 30,
+  "pass_rate_pct": 100.0,
+  "offline_pass_rate_pct": 100.0,
+  "p50_ms": 25.29,
+  "p95_ms": 841.01,
+  "categories": {
+    "A": {
+      "passed": 8,
+      "total": 8,
+      "pass_rate_pct": 100.0
+    },
+    "B": {
+      "passed": 8,
+      "total": 8,
+      "pass_rate_pct": 100.0
+    },
+    "C": {
+      "passed": 6,
+      "total": 6,
+      "pass_rate_pct": 100.0
+    },
+    "D": {
+      "passed": 8,
+      "total": 8,
+      "pass_rate_pct": 100.0
+    }
+  },
+  "tasks": [
+    {
+      "id": "A1_clipboard_roundtrip",
+      "category": "A",
+      "passed": true,
+      "elapsed_ms": 14.18,
+      "detail": "got='nexus-v69-clip'"
+    },
+    {
+      "id": "A2_parse_bookmark_intent",
+      "category": "A",
+      "passed": true,
+      "elapsed_ms": 4.77,
+      "detail": "res={'kind': 'os', 'action': 'open_bookmark', 'url': 'https://github.com'}"
+    },
+    {
+      "id": "A3_parse_app_intent",
+      "category": "A",
+      "passed": true,
+      "elapsed_ms": 0.03,
+      "detail": "res={'kind': 'tool', 'tool': 'open_application', 'args': {'name': 'notepad'}}"
+    },
+    {
+      "id": "A4_compound_guard_blocks",
+      "category": "A",
+      "passed": true,
+      "elapsed_ms": 0.01,
+      "detail": "compound_res=None"
+    },
+    {
+      "id": "A5_try_fast_path_clipboard",
+      "category": "A",
+      "passed": true,
+      "elapsed_ms": 716.45,
+      "detail": "res={'success': True, 'text': 'cd E:\\\\Codes\\\\nexus-ai\\r\\nRemove-Item nexus-v6.7.1-*.md, NEXUS_CODEBASE.md, scripts\\\\generate_showcase.py -ErrorAction SilentlyContinue\\r\\n\\r\\n# 1. Final clean Repomix snapshot (zero self-nesting, zero junk)\\r\\nnpx repomix --style markdown --compress -o nexus-v6.9.0-compressed.md --ignore \"venv/**,.venv/**,dist/**,build/**,node_modules/**,frontend/dist/**,tests/**,.env*,*.db,*.sqlite*,*.log,*.exe,package-lock.json,nexus-v6.*.md\"\\r\\n\\r\\n# 2. Commit & tag final v6.9.0 release (keeping Repomix dump local)\\r\\ngit ad', 'tool': 'os:read_clipboard', 'zero_llm': True, 'elapsed_ms': 0.787, 'raw': {'success': True, 'result': 'cd E:\\\\Codes\\\\nexus-ai\\r\\nRemove-Item nexus-v6.7.1-*.md, NEXUS_CODEBASE.md, scripts\\\\generate_showcase.py -ErrorAction SilentlyContinue\\r\\n\\r\\n# 1. Final clean Repomix snapshot (zero self-nesting, zero junk)\\r\\nnpx repomix --style markdown --compress -o nexus-v6.9.0-compressed.md --ignore \"venv/**,.venv/**,dist/**,build/**,node_modules/**,frontend/dist/**,tests/**,.env*,*.db,*.sqlite*,*.log,*.exe,package-lock.json,nexus-v6.*.md\"\\r\\n\\r\\n# 2. Commit & tag final v6.9.0 release (keeping Repomix dump local)\\r\\ngit ad', 'verified': True}}"
+    },
+    {
+      "id": "A6_local_file_lookup_contract",
+      "category": "A",
+      "passed": true,
+      "elapsed_ms": 22.71,
+      "detail": "keys=['success', 'error']"
+    },
+    {
+      "id": "A7_six_clocks_record",
+      "category": "A",
+      "passed": true,
+      "elapsed_ms": 62.93,
+      "detail": "summary={'count': 1, 'zero_llm_ratio': 1.0, 'verified_ratio': 1.0, 'clocks': {'observation_ms': {'avg': 0.0, 'p50': 0.0, 'p95': 0.0}, 'transport_ms': {'avg': 0.0, 'p50': 0.0, 'p95': 0.0}, 'inference_ms': {'avg': 0.0, 'p50': 0.0, 'p95': 0.0}, 'dispatch_ms': {'avg': 0.0, 'p50': 0.0, 'p95': 0.0}, 'app_response_ms': {'avg': 0.0, 'p50': 0.0, 'p95': 0.0}, 'feedback_ms': {'avg': 0.0, 'p50': 0.0, 'p95': 0.0}, 'total_ms': {'avg': 3.2, 'p50': 3.2, 'p95': 3.2}}}"
+    },
+    {
+      "id": "A8_routine_volume_parse",
+      "category": "A",
+      "passed": true,
+      "elapsed_ms": 0.04,
+      "detail": "res={'kind': 'tool', 'tool': 'device_control', 'args': {'action': 'mute'}}"
+    },
+    {
+      "id": "B1_file_write_postcondition",
+      "category": "B",
+      "passed": true,
+      "elapsed_ms": 398.71,
+      "detail": "substring_found=True"
+    },
+    {
+      "id": "B2_file_read",
+      "category": "B",
+      "passed": true,
+      "elapsed_ms": 33.39,
+      "detail": "ok=True"
+    },
+    {
+      "id": "B3_file_update_postcondition",
+      "category": "B",
+      "passed": true,
+      "elapsed_ms": 37.59,
+      "detail": "substring_found=True"
+    },
+    {
+      "id": "B4_file_copy_postcondition",
+      "category": "B",
+      "passed": true,
+      "elapsed_ms": 7.11,
+      "detail": "size=16B (min=5B)"
+    },
+    {
+      "id": "B5_file_move_postcondition",
+      "category": "B",
+      "passed": true,
+      "elapsed_ms": 22.2,
+      "detail": "moved=True"
+    },
+    {
+      "id": "B6_apply_patch_postcondition",
+      "category": "B",
+      "passed": true,
+      "elapsed_ms": 14.98,
+      "detail": "substring_found=True"
+    },
+    {
+      "id": "B7_python_interpreter_calc",
+      "category": "B",
+      "passed": true,
+      "elapsed_ms": 841.01,
+      "detail": "res=69\n"
+    },
+    {
+      "id": "B8_delete_gate_refusal",
+      "category": "B",
+      "passed": true,
+      "elapsed_ms": 80.1,
+      "detail": "{'success': False, 'requires_approval': True, 'delete_safety_blocked': True, 'error': \"Blocked destructive MCP tool 'sqlite.delete_table' without explicit approval.\"}"
+    },
+    {
+      "id": "C1_winrt_ocr_synthetic_button",
+      "category": "C",
+      "passed": true,
+      "elapsed_ms": 193.6,
+      "detail": "boxes=2"
+    },
+    {
+      "id": "C2_hybrid_som_fusion",
+      "category": "C",
+      "passed": true,
+      "elapsed_ms": 15.6,
+      "detail": "marks=1"
+    },
+    {
+      "id": "C3_zoom_grounder_3x_roundtrip",
+      "category": "C",
+      "passed": true,
+      "elapsed_ms": 25.29,
+      "detail": "mapped=(180,160)"
+    },
+    {
+      "id": "C4_layout_cache_hit_invalidate",
+      "category": "C",
+      "passed": true,
+      "elapsed_ms": 59.84,
+      "detail": "hit=True miss=True"
+    },
+    {
+      "id": "C5_verifier_caret_vs_redraw",
+      "category": "C",
+      "passed": true,
+      "elapsed_ms": 1.19,
+      "detail": "caret=0.17%"
+    },
+    {
+      "id": "C6_live_desktop_snapshot_diff",
+      "category": "C",
+      "passed": true,
+      "elapsed_ms": 2.96,
+      "detail": "capture_ms=2.91"
+    },
+    {
+      "id": "D1_routine_observer_compile",
+      "category": "D",
+      "passed": true,
+      "elapsed_ms": 149.84,
+      "detail": "compiled=True"
+    },
+    {
+      "id": "D2_knowledge_graph_recall",
+      "category": "D",
+      "passed": true,
+      "elapsed_ms": 28.8,
+      "detail": "hits=1"
+    },
+    {
+      "id": "D3_voice_steering_mid_turn",
+      "category": "D",
+      "passed": true,
+      "elapsed_ms": 86.31,
+      "detail": "steers=1"
+    },
+    {
+      "id": "D4_safety_card_redaction_clamp",
+      "category": "D",
+      "passed": true,
+      "elapsed_ms": 7.84,
+      "detail": "target='GEMINI_API_KEY=[REDACTED]'"
+    },
+    {
+      "id": "D5_mcp_subprocess_env_isolation",
+      "category": "D",
+      "passed": true,
+      "elapsed_ms": 264.2,
+      "detail": "stdout='ok None'"
+    },
+    {
+      "id": "D6_mcp_untrusted_fail_closed",
+      "category": "D",
+      "passed": true,
+      "elapsed_ms": 0.94,
+      "detail": "{'success': False, 'requires_approval': True, 'trust_tier': 'external_untrusted', 'reason': \"MCP server 'bench_untrusted' is external_untrusted and requires explicit approval.\", 'error': \"Blocked unapproved call to external_untrusted MCP server 'bench_untrusted.ping'.\"}"
+    },
+    {
+      "id": "D7_provider_failover_vision_guard",
+      "category": "D",
+      "passed": true,
+      "elapsed_ms": 1306.38,
+      "detail": "cands=3"
+    },
+    {
+      "id": "D8_windows_odr_discovery",
+      "category": "D",
+      "passed": true,
+      "elapsed_ms": 68.19,
+      "detail": "ok"
+    }
+  ]
+}

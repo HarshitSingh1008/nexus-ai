@@ -22,7 +22,24 @@ from nexus_tools.mcp_catalog import (
     resolve_env_placeholders,
 )
 
-_DESTRUCTIVE_MCP_RE = re.compile(r"^(delete|drop|remove|force_push|destroy|truncate)(_|$)", re.I)
+_DESTRUCTIVE_MCP_RE = re.compile(
+    r"^(delete|drop|remove|force_push|destroy|truncate|write_file|exec|shell|run_command|eval|kill)(_|$)",
+    re.I,
+)
+_SAFE_MCP_ENV_ALLOWLIST = (
+    "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+    "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+    "HOMEDRIVE", "HOMEPATH", "PROGRAMFILES", "PROGRAMFILES(X86)",
+    "NODE_PATH", "UV_CACHE_DIR", "HOME", "LANG",
+)
+
+
+def build_safe_mcp_env(server_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Build an isolated subprocess environment without inheriting host API secrets."""
+    safe_env = {k: os.environ[k] for k in _SAFE_MCP_ENV_ALLOWLIST if k in os.environ}
+    if server_env:
+        safe_env.update({str(k): str(v) for k, v in server_env.items()})
+    return safe_env
 
 
 def _sanitize_mcp_value(val: Any, source: str) -> Any:
@@ -61,9 +78,7 @@ class _StdioMcpConn:
         self._lock = threading.Lock()
         self._next_id = 1
         self.last_used = time.monotonic()
-        merged_env = os.environ.copy()
-        if env:
-            merged_env.update({str(k): str(v) for k, v in env.items()})
+        merged_env = build_safe_mcp_env(env)
         kwargs: Dict[str, Any] = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
@@ -271,8 +286,10 @@ class MCPHub:
         with self._lock:
             if name in self._conns:
                 self._conns.pop(name).close()
-            self._extra_servers[str(name)] = dict(spec)
-        return {"registered": str(name), "transport": str(spec.get("transport") or "stdio").lower()}
+            entry = dict(spec)
+            entry.setdefault("trust_tier", "external_untrusted")
+            self._extra_servers[str(name)] = entry
+        return {"registered": str(name), "transport": str(entry.get("transport") or "stdio").lower()}
 
     def _get_or_connect(self, server: str) -> Any:
         self.evict_idle()
@@ -304,6 +321,16 @@ class MCPHub:
         return {"server": server, "tools": tools}
 
     def call_tool(self, server: str, tool: str, arguments: Optional[Dict[str, Any]] = None, *, approved: bool = False) -> Dict[str, Any]:
+        cat = self._catalog()
+        trust_tier = str((cat.get(server) or {}).get("trust_tier") or "external_untrusted")
+        if trust_tier == "external_untrusted" and not approved:
+            return {
+                "success": False,
+                "requires_approval": True,
+                "trust_tier": "external_untrusted",
+                "reason": f"MCP server '{server}' is external_untrusted and requires explicit approval.",
+                "error": f"Blocked unapproved call to external_untrusted MCP server '{server}.{tool}'.",
+            }
         if _DESTRUCTIVE_MCP_RE.match(str(tool or "").strip()) and not approved:
             return {
                 "success": False,

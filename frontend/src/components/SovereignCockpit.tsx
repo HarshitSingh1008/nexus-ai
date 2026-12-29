@@ -1,3 +1,4 @@
+// NEXUS AI v6.9 Sovereign Cockpit
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import type {

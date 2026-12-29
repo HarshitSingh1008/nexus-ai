@@ -6,6 +6,7 @@ import ctypes
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 import numpy as np
@@ -96,14 +97,19 @@ def compute_action_diff(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[s
     window_changed = (b_hwnd != a_hwnd) or (b_title != a_title)
 
     patch_delta_pct = 0.0
+    changed_pixel_pct = 0.0
     p1 = before.get("patch")
     p2 = after.get("patch")
     if isinstance(p1, np.ndarray) and isinstance(p2, np.ndarray) and p1.shape == p2.shape and p1.size > 0:
-        mean_abs = float(np.abs(p1.astype(np.int16) - p2.astype(np.int16)).mean())
+        diff = np.abs(p1.astype(np.int16) - p2.astype(np.int16))
+        mean_abs = float(diff.mean())
         patch_delta_pct = round((mean_abs / 255.0) * 100.0, 2)
+        changed_pixel_pct = round((float((diff >= 18).sum()) / float(p1.size)) * 100.0, 2)
 
-    verified_change = bool(window_changed or patch_delta_pct >= 1.2)
-    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    verified_change = bool(window_changed or (patch_delta_pct >= 1.2 and changed_pixel_pct >= 1.5))
+    verified_by = "window_change" if window_changed else ("visual_diff" if verified_change else "none")
+    capture_ms = round(float(before.get("capture_ms") or 0.0) + float(after.get("capture_ms") or 0.0), 2)
+    diff_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     if not verified_change and before.get("exe_name") and before.get("window_rect") and before.get("x") is not None and before.get("y") is not None:
         try:
             from nexus_memory.layout_cache import get_layout_cache
@@ -125,22 +131,95 @@ def compute_action_diff(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[s
         "verified_change": verified_change,
         "window_changed": window_changed,
         "patch_delta_pct": patch_delta_pct,
-        "elapsed_ms": elapsed_ms,
+        "changed_pixel_pct": changed_pixel_pct,
+        "verified_by": verified_by,
+        "capture_ms": capture_ms,
+        "diff_ms": diff_ms,
+        "settle_ms": 0.0,
+        "elapsed_ms": diff_ms,
         "hint": hint,
     }
 
 
-def _default_focus_probe() -> Dict[str, Any]:
+def verify_postcondition(kind: str, expected: Dict[str, Any]) -> Dict[str, Any]:
+    """Verify a deterministic non-visual postcondition (file, clipboard, window title, or UIA value)."""
+    t0 = time.perf_counter()
+    passed = False
+    detail = ""
     try:
-        from nexus_tools import screen_probe as _sp
-        fg = _sp.get_foreground_window() or {}
+        if kind == "file_exists":
+            p = Path(str(expected.get("path") or ""))
+            min_bytes = expected.get("min_bytes")
+            if not p.exists():
+                detail = f"File not found: {p}"
+            elif min_bytes is not None:
+                size = p.stat().st_size if p.is_file() else 0
+                passed = p.is_file() and size >= int(min_bytes)
+                detail = f"size={size}B (min={int(min_bytes)}B)"
+            else:
+                passed = True
+                detail = f"Exists: {p}"
+        elif kind == "file_contains":
+            p = Path(str(expected.get("path") or ""))
+            sub = str(expected.get("substring") or "")
+            if not p.is_file():
+                detail = f"File not found: {p}"
+            else:
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                passed = bool(sub) and (sub in txt)
+                detail = f"substring_found={passed}"
+        elif kind == "clipboard_contains":
+            from nexus_brain.fast_path_os_actions import read_clipboard_text
+
+            sub = str(expected.get("substring") or "")
+            clip = read_clipboard_text(max_chars=max(2000, len(sub) * 2))
+            passed = bool(sub) and (sub in clip)
+            detail = f"clipboard_len={len(clip)} substring_found={passed}"
+        elif kind == "window_title_contains":
+            sub = str(expected.get("substring") or "").lower()
+            _hwnd, title = _foreground_info()
+            passed = bool(sub) and (sub in title.lower())
+            detail = f"title={title!r}"
+        elif kind == "uia_value_contains":
+            from nexus_tools import screen_probe as _sp
+
+            sub = str(expected.get("substring") or "")
+            target = str(expected.get("target") or "").strip()
+            app = str(expected.get("app") or "").strip()
+            if target:
+                ctrl = _sp.uia_find_control(target, app=app, max_items=60) or {}
+                val = str(ctrl.get("value") or "")
+            else:
+                fg = _sp.get_foreground_window() or {}
+                val = str(fg.get("focus_value") or fg.get("value") or "")
+            passed = bool(sub) and (sub in val)
+            detail = f"uia_value_len={len(val)} substring_found={passed}"
+        else:
+            detail = f"Unknown postcondition kind: {kind}"
+    except Exception as exc:
+        passed = False
+        detail = f"Postcondition error: {exc}"
+    return {
+        "passed": bool(passed),
+        "verified_by": "postcondition" if passed else "none",
+        "detail": detail,
+        "check_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def _default_focus_probe() -> Dict[str, Any]:
+    _hwnd, title = _foreground_info()
+    if _hwnd and title and "program manager" not in title.lower():
+        return {"title": title, "control_type": "", "name": ""}
+    try:
+        from nexus_tools.screen_probe import uia_get_foreground_window
+        fg = uia_get_foreground_window() or {}
         return {
-            "title": str(fg.get("title") or ""),
+            "title": str(fg.get("title") or title or ""),
             "control_type": str(fg.get("control_type") or ""),
             "name": str(fg.get("focus_name") or fg.get("name") or ""),
         }
     except Exception:
-        _hwnd, title = _foreground_info()
         return {"title": title, "control_type": "", "name": ""}
 
 
@@ -159,14 +238,48 @@ def wait_for_editable_focus(
 ) -> Dict[str, Any]:
     """Poll briefly after dialog hotkeys (Ctrl+S, Ctrl+O, Alt+Tab, Win+R) before refusing to type."""
     probe = probe_fn or _default_focus_probe
+    t_p0 = time.perf_counter()
     info = probe()
-    if not _looks_non_editable_desktop(info):
-        return {"editable": True, "waited": False, "focus": info}
+    capture_ms = (time.perf_counter() - t_p0) * 1000.0
+    t_d0 = time.perf_counter()
+    non_editable = _looks_non_editable_desktop(info)
+    diff_ms = (time.perf_counter() - t_d0) * 1000.0
+    if not non_editable:
+        return {
+            "editable": True,
+            "waited": False,
+            "focus": info,
+            "capture_ms": round(capture_ms, 2),
+            "diff_ms": round(diff_ms, 2),
+            "settle_ms": 0.0,
+        }
 
+    settle_ms = 0.0
     deadline = time.monotonic() + max(0.05, float(timeout_s))
     while time.monotonic() < deadline:
+        t_s0 = time.perf_counter()
         time.sleep(max(0.01, float(step_s)))
+        settle_ms += (time.perf_counter() - t_s0) * 1000.0
+        t_p1 = time.perf_counter()
         info = probe()
-        if not _looks_non_editable_desktop(info):
-            return {"editable": True, "waited": True, "focus": info}
-    return {"editable": False, "waited": True, "focus": info}
+        capture_ms += (time.perf_counter() - t_p1) * 1000.0
+        t_d1 = time.perf_counter()
+        non_editable = _looks_non_editable_desktop(info)
+        diff_ms += (time.perf_counter() - t_d1) * 1000.0
+        if not non_editable:
+            return {
+                "editable": True,
+                "waited": True,
+                "focus": info,
+                "capture_ms": round(capture_ms, 2),
+                "diff_ms": round(diff_ms, 2),
+                "settle_ms": round(settle_ms, 2),
+            }
+    return {
+        "editable": False,
+        "waited": True,
+        "focus": info,
+        "capture_ms": round(capture_ms, 2),
+        "diff_ms": round(diff_ms, 2),
+        "settle_ms": round(settle_ms, 2),
+    }

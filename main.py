@@ -37,7 +37,7 @@ def _configure_windows_stdio() -> None:
 
 # ─── Boot Constants ──────────────────────────────────────────────────────────
 
-NEXUS_VERSION = "6.7.1"
+NEXUS_VERSION = "6.9.0"
 LOG_FORMAT = "%(asctime)s | %(name)-30s | %(levelname)-8s | %(message)s"
 
 

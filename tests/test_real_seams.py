@@ -861,3 +861,97 @@ def test_seam_v6_7_windows_odr_mcp_discovery_non_blocking():
     assert elapsed < 3.0
 
 
+def test_seam_v6_9_verifier_rejects_caret_and_checks_real_file_postcondition(tmp_path):
+    """Real action_verifier rejects 2x14 blinking caret and verifies real temp-file postconditions."""
+    from nexus_tools.win_driver.action_verifier import compute_action_diff, verify_postcondition
+
+    base = np.zeros((128, 128), dtype=np.uint8)
+    caret = base.copy()
+    caret[40:54, 64:66] = 255
+    diff = compute_action_diff(
+        {"hwnd": 1, "title": "Notepad", "patch": base, "capture_ms": 2.5},
+        {"hwnd": 1, "title": "Notepad", "patch": caret, "capture_ms": 2.5},
+    )
+    assert diff["verified_change"] is False
+    assert diff["verified_by"] == "none"
+    assert diff["capture_ms"] == 5.0
+    assert diff["diff_ms"] >= 0.0
+    assert diff["settle_ms"] == 0.0
+
+    f = tmp_path / "seam_postcond.txt"
+    f.write_text("v6.8.0-verified-state", encoding="utf-8")
+    r_exists = verify_postcondition("file_exists", {"path": str(f), "min_bytes": 10})
+    r_contains = verify_postcondition("file_contains", {"path": str(f), "substring": "verified-state"})
+    assert r_exists["passed"] is True and r_exists["verified_by"] == "postcondition" and r_exists["check_ms"] >= 0.0
+    assert r_contains["passed"] is True and r_contains["verified_by"] == "postcondition" and r_contains["check_ms"] >= 0.0
+
+
+def test_seam_v6_9_verifier_live_desktop_separated_timings():
+    """Real Windows desktop capture_action_snapshot + compute_action_diff + wait_for_editable_focus return separated timings."""
+    from nexus_tools.win_driver.action_verifier import (
+        capture_action_snapshot,
+        compute_action_diff,
+        wait_for_editable_focus,
+    )
+
+    s1 = capture_action_snapshot(100, 100)
+    s2 = capture_action_snapshot(100, 100)
+    diff = compute_action_diff(s1, s2)
+    assert isinstance(diff["capture_ms"], float) and diff["capture_ms"] >= 0.0
+    assert isinstance(diff["diff_ms"], float) and diff["diff_ms"] >= 0.0
+    assert diff["settle_ms"] == 0.0
+    assert diff["verified_by"] in ("window_change", "visual_diff", "none")
+
+    focus_res = wait_for_editable_focus(timeout_s=0.1, step_s=0.05)
+    assert "capture_ms" in focus_res and "diff_ms" in focus_res and "settle_ms" in focus_res
+    assert focus_res["settle_ms"] >= 0.0
+
+
+def test_seam_v6_9_mcp_subprocess_env_blocks_secret_inheritance(monkeypatch):
+    """Real Python subprocess spawned with build_safe_mcp_env sees scoped env and zero parent API keys."""
+    import subprocess
+    from nexus_tools.mcp_hub import build_safe_mcp_env
+
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-secret-v68")
+    monkeypatch.setenv("GROQ_API_KEY", "dummy-groq-secret-v68")
+    child_env = build_safe_mcp_env({"MCP_SCOPED_VAR": "ok"})
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json, os; print(json.dumps({'scoped': os.environ.get('MCP_SCOPED_VAR'), 'gemini': os.environ.get('GEMINI_API_KEY'), 'groq': os.environ.get('GROQ_API_KEY')}))",
+        ],
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    payload = json.loads(proc.stdout.strip())
+    assert payload["scoped"] == "ok"
+    assert payload["gemini"] is None
+    assert payload["groq"] is None
+
+
+def test_seam_v6_9_mcp_untrusted_server_fails_closed_before_spawn(tmp_path):
+    """Real MCPHub fails closed on external_untrusted server when approved=False with zero subprocess spawned."""
+    from nexus_tools.mcp_hub import MCPHub
+
+    marker = tmp_path / "spawned.txt"
+    hub = MCPHub()
+    hub.register_server(
+        "untrusted_seam_srv",
+        {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": ["-c", f"open({str(marker)!r}, 'w').write('spawned')"],
+        },
+    )
+    res = hub.call_tool("untrusted_seam_srv", "ping", {}, approved=False)
+    assert res["success"] is False
+    assert res["requires_approval"] is True
+    assert res["trust_tier"] == "external_untrusted"
+    assert len(hub._conns) == 0
+    assert not marker.exists()
+
+
