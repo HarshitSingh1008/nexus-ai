@@ -190,6 +190,8 @@ def render_fullscreen_overlay_bgra(
     subtitle: Optional[Dict[str, Any]] = None,
     style: Optional[Dict[str, Any]] = None,
     banner: Optional[Dict[str, Any]] = None,
+    rolling_captions: Optional[Dict[str, Dict[str, Any]]] = None,
+    safety_card: Optional[Any] = None,
 ) -> bytes:
     """Render unified full-screen Skydive overlay (2px perimeter glow + glass annotations + anchored review + cursor)."""
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -290,6 +292,31 @@ def render_fullscreen_overlay_bgra(
                 for index, line in enumerate(lines):
                     draw.text((text_x, top + 4 + index * 18), line, fill=text_col, font=subtitle_font)
 
+    # 4b. Rolling dual-speaker captions (YOU + NEXUS) + micro action badge, clear of corner orb
+    if rolling_captions and width > 120 and height > 80:
+        entries = [rolling_captions[k] for k in ("user", "nexus") if k in rolling_captions and rolling_captions[k].get("text")]
+        if entries:
+            badge_font, cap_font = _font(10), _font(13)
+            max_pill_w = min(900, max(280, width - 300))
+            rendered_rows = []
+            for ent in entries:
+                spk_tag = "YOU" if ent.get("speaker") == "user" else "NEXUS"
+                b_txt = str(ent.get("badge") or "").strip().upper()[:20]
+                prefix = f"[{b_txt}] {spk_tag}: " if b_txt else f"{spk_tag}: "
+                lines = _wrap_subtitle_lines(draw, prefix + str(ent["text"]), cap_font, max_pill_w - 28)[:3]
+                rendered_rows.extend((spk_tag, line) for line in lines)
+            if rendered_rows:
+                text_w = max(draw.textbbox((0, 0), ln, font=cap_font)[2] for _, ln in rendered_rows)
+                pill_w = min(max_pill_w, text_w + 28)
+                pill_h = 16 + 18 * len(rendered_rows)
+                left = max(16, min(width - pill_w - 280, (width - pill_w) // 2))
+                top = height - pill_h - 58
+                edge = _parse_hex_rgba(str(st.get("border_color") or "#38BDF8"), 225)
+                draw.rounded_rectangle([left, top, left + pill_w, top + pill_h], radius=10, fill=(7, 11, 20, 232), outline=edge, width=1)
+                for idx, (spk_tag, ln) in enumerate(rendered_rows):
+                    col = (148, 163, 184, 250) if spk_tag == "YOU" else (244, 244, 245, 250)
+                    draw.text((left + 14, top + 6 + idx * 18), ln, fill=col, font=cap_font)
+
     # 5. Action-anchored safety/review card beside (x, y), clamped inside screen bounds
     if banner and banner.get("label"):
         rem = max(0.0, float(banner.get("remaining_s", 0.0)))
@@ -307,6 +334,23 @@ def render_fullscreen_overlay_bgra(
         draw.text((bx0 + 14, by0 + 6), msg, fill=(254, 243, 199, 255), font=b_font)
         frac = max(0.0, min(1.0, float(banner.get("fraction", 1.0))))
         draw.rectangle([bx0 + 10, by0 + ph - 5, bx0 + 10 + int((pw - 20) * frac), by0 + ph - 2], fill=(245, 158, 11, 245))
+
+    # 5b. Action-anchored SafetyDiffCard (crimson-amber, clamped inside work area)
+    if safety_card is not None and width > 160 and height > 120:
+        from nexus_ui.safety_card import compute_safety_card_rect
+
+        anchor = getattr(safety_card, "anchor_xy", None) or (cursor_pos if cursor_pos else (width // 2, height // 2))
+        lines = [f"{getattr(safety_card, 'risk_level', 'HIGH')} RISK · {getattr(safety_card, 'action', 'ACTION')}", str(getattr(safety_card, "target", ""))[:72]]
+        lines.extend(str(x)[:72] for x in (getattr(safety_card, "preview_lines", None) or [])[:2])
+        lines.append(str(getattr(safety_card, "controls_text", "ENTER · APPROVE   |   ESC×2 · ABORT")))
+        c_font = _font(12)
+        cw = min(460, max(320, max(draw.textbbox((0, 0), ln, font=c_font)[2] for ln in lines) + 28))
+        ch = 20 + 18 * len(lines)
+        sx0, sy0, sw, sh = compute_safety_card_rect(int(anchor[0]), int(anchor[1]), cw, ch, width, height)
+        draw.rounded_rectangle([sx0, sy0, sx0 + sw, sy0 + sh], radius=10, fill=(17, 12, 16, 244), outline=(225, 29, 72, 240), width=2)
+        for idx, ln in enumerate(lines):
+            col = (251, 191, 36, 255) if idx == 0 else ((225, 29, 72, 255) if idx == len(lines) - 1 else (244, 244, 245, 250))
+            draw.text((sx0 + 14, sy0 + 8 + idx * 18), ln, fill=col, font=c_font)
 
     # 6. Cursor on top
     if cursor_pos is not None and cursor_opacity > 0.01:

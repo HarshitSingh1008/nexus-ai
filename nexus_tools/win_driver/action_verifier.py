@@ -104,10 +104,22 @@ def compute_action_diff(before: Dict[str, Any], after: Dict[str, Any]) -> Dict[s
 
     verified_change = bool(window_changed or patch_delta_pct >= 1.2)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    if not verified_change and before.get("exe_name") and before.get("window_rect") and before.get("x") is not None and before.get("y") is not None:
+        try:
+            from nexus_memory.layout_cache import get_layout_cache
+            get_layout_cache().invalidate_near(
+                str(before["exe_name"]),
+                str(before.get("window_class") or ""),
+                int(before["x"]),
+                int(before["y"]),
+                tuple(before["window_rect"]),
+            )
+        except Exception:
+            pass
     hint = (
         ""
         if verified_change
-        else "No visual or window change detected at target — run screen_probe(action='set_of_mark') or try UIA element name"
+        else "No visual or window change detected at target — run screen_probe(action='set_of_mark') or screen_probe(action='zoom_ground') or try UIA element name"
     )
     return {
         "verified_change": verified_change,

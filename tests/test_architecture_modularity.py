@@ -30,10 +30,11 @@ def test_new_modules_import_and_reexports_intact():
 
 def test_mega_file_line_count_ceilings():
     ceilings = {
-        "nexus_brain/live_session.py": 750,
-        "nexus_overlay/core_integration.py": 850,
+        "nexus_tools/win_driver/uia_actions.py": 650,
+        "nexus_brain/live_session.py": 550,
+        "nexus_overlay/core_integration.py": 600,
         "nexus_brain/llm_router.py": 700,
-        "nexus_tools/tools/t06_desktop_automation.py": 350,
+        "nexus_tools/tools/t06_desktop_automation.py": 240,
     }
     for rel, max_lines in ceilings.items():
         count = len(Path(rel).read_text(encoding="utf-8").splitlines())

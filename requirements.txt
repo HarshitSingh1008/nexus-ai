@@ -12,12 +12,11 @@ sherpa-onnx>=2.0.4
 kokoro-onnx>=0.6.1
 
 # ── Audio & Voice ──────────────────────────────────────────────────────────
-faster-whisper>=1.0.0,<2.0.0
 sounddevice>=0.4.6,<1.0.0
 webrtcvad-wheels>=2.0.10,<3.0.0
 groq>=0.5.0,<1.0.0
 mcp>=2.3.0
-google-genai>=3.8.0
+google-genai>=3.12.0,<4.0.0
 
 # ── Desktop Automation ─────────────────────────────────────────────────────
 pyautogui>=0.9.54,<1.0.0
@@ -41,3 +40,11 @@ screeninfo>=0.8,<1.0
 
 # ── Utilities ───────────────────────────────────────────────────────────────
 tiktoken>=0.5.0,<1.0.0
+
+# ── Windows Native WinRT OCR (win32 only) ──────────────────────────────────
+winrt-runtime>=4.2.0; sys_platform == "win32"
+winrt-Windows.Media.Ocr>=4.0.0; sys_platform == "win32"
+winrt-Windows.Graphics.Imaging>=4.0.0; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=4.0.0; sys_platform == "win32"
+winrt-Windows.Foundation.Collections>=4.0.0; sys_platform == "win32"
+winrt-Windows.Globalization>=4.0.0; sys_platform == "win32"

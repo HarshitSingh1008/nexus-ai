@@ -1,26 +1,14 @@
 """
-NEXUS AI v4.0 — Porcupine wake-word + Whisper transcription daemon.
-Hardware: Intel i3 7th Gen · 12GB RAM · Ollama + Groq API
-
-Runs on Thread 4 (Audio/Wake Word Thread) as a dedicated daemon.
-Listens for wake words via Porcupine, then records audio and
-transcribes via faster-whisper. Non-blocking — communicates with
-the UI and agent threads via queues.
-
-Performance (i3 7th Gen):
-  - Porcupine frame processing: ~2-5ms per 512-sample frame
-  - Whisper base transcription (5s audio): ~1-3 seconds on CPU
-  - Total voice → text latency: ~2-5 seconds
+NEXUS AI v6.5 — Optional Porcupine wake-word daemon (no local Whisper bloat).
 """
 
 import asyncio
 import logging
 import threading
-import time
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Optional, Callable, Dict, Any, List
+from typing import Optional, Callable, Dict, Any
 from functools import lru_cache
 
 from nexus_config.settings import APP_ROOT, get_settings
@@ -131,9 +119,9 @@ class WakeWordDaemon(ServiceBase):
             # daemon runs in background
     """
     
-    def __init__(self):
+    def __init__(self, settings: Any = None):
         super().__init__("wake_word")
-        self._settings = get_settings()
+        self._settings = settings if settings is not None else get_settings()
         
         # Callback for transcription results
         self._callback: Optional[Callable[[WakeWordEvent], None]] = None
@@ -162,17 +150,12 @@ class WakeWordDaemon(ServiceBase):
         if not self._settings.ENABLE_WAKE_WORD:
             self._state = WakeWordState.DISABLED
         elif not self._settings.PORCUPINE_ACCESS_KEY:
-            if getattr(self._settings, "ENABLE_KEYLESS_WAKE_WORD", True):
-                logger.info("No PORCUPINE_ACCESS_KEY set; enabling keyless faster-whisper wake-word mode.")
-                self._keyless_mode = True
-                self._state = WakeWordState.IDLE
-            else:
-                logger.info(
-                    "No PORCUPINE_ACCESS_KEY set and ENABLE_KEYLESS_WAKE_WORD=False; "
-                    "continuous wake-word polling disabled (use push-to-talk / hotkey)."
-                )
-                self._keyless_mode = False
-                self._state = WakeWordState.DISABLED
+            logger.info(
+                "No PORCUPINE_ACCESS_KEY set; continuous wake-word polling disabled "
+                "(use Right-Alt push-to-talk or Corner Companion)."
+            )
+            self._keyless_mode = False
+            self._state = WakeWordState.DISABLED
         else:
             self._state = WakeWordState.IDLE
     
@@ -206,22 +189,8 @@ class WakeWordDaemon(ServiceBase):
     # ── Service Lifecycle ───────────────────────────────────────────────────
     
     async def _start(self) -> None:
-        """Start wake word daemon (Porcupine or keyless faster-whisper fallback)."""
-        if self._state == WakeWordState.DISABLED:
-            return
-        
-        if self._running:
-            return
-
-        if self._keyless_mode:
-            self._running = True
-            self._thread = threading.Thread(
-                target=self._keyless_detection_loop,
-                daemon=True,
-                name="nexus-keyless-wake-word",
-            )
-            self._thread.start()
-            logger.info("Keyless faster-whisper wake-word listener started (words: %s)", self._settings.WAKE_WORDS)
+        """Start wake word daemon (Porcupine when configured; otherwise disabled)."""
+        if self._state == WakeWordState.DISABLED or self._running:
             return
         
         try:
@@ -276,114 +245,6 @@ class WakeWordDaemon(ServiceBase):
                 continue
         return (speech_frames / total_frames) >= 0.25
 
-    def _keyless_detection_loop(self) -> None:
-        """
-        Keyless faster-whisper background wake-word loop (requires no Porcupine API key).
-        Reads exclusively from the shared AudioCapture stream (never opens a competing
-        sounddevice.rec() stream) and yields whenever push-to-talk, TTS, or Live is active.
-        """
-        try:
-            import os
-            import numpy as np
-            logging.getLogger("faster_whisper").setLevel(logging.WARNING)
-            os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
-            from faster_whisper import WhisperModel
-            from nexus_audio.audio_processor import SILENCE_THRESHOLD, calculate_rms, normalize_audio
-            from nexus_audio.capture import get_audio_capture
-            from nexus_audio.tts_engine import get_tts_engine
-        except Exception as e:
-            logger.info("Keyless wake-word dependencies/audio unavailable (%s); idling cleanly.", e)
-            return
-
-        wake_model_name = getattr(self._settings, "WAKE_WHISPER_MODEL", "tiny.en") or "tiny.en"
-        try:
-            model = WhisperModel(
-                model_size_or_path=wake_model_name,
-                device="cpu",
-                compute_type="int8",
-                cpu_threads=1,
-            )
-        except Exception as e:
-            logger.info("Keyless wake-word Whisper load skipped: %s", e)
-            return
-
-        capture = get_audio_capture()
-        tts = get_tts_engine()
-        wake_words = [w.lower() for w in (self._settings.WAKE_WORDS or ["nexus", "hey nexus", "ultron"])]
-        target_bytes = int(2.2 * 16000) * 2  # ~2.2s PCM16 mono @ 16kHz
-        pcm_chunks: List[bytes] = []
-        buffered_bytes = 0
-        noise_floor = float(SILENCE_THRESHOLD) / 3.0
-
-        self._set_state(WakeWordState.IDLE)
-        while self._running:
-            try:
-                if getattr(self, "_flush_requested", False):
-                    pcm_chunks.clear()
-                    buffered_bytes = 0
-                    self._flush_requested = False
-                if self._is_busy(capture, tts):
-                    pcm_chunks.clear()
-                    buffered_bytes = 0
-                    time.sleep(0.05)
-                    continue
-
-                if (time.monotonic() - getattr(self, "_last_wake_hit_at", 0.0)) < 2.5:
-                    pcm_chunks.clear()
-                    buffered_bytes = 0
-                    time.sleep(0.05)
-                    continue
-
-                if not capture.ensure_started():
-                    time.sleep(0.5)
-                    continue
-
-                frame = capture.get_frame(timeout=0.1)
-                if not frame:
-                    continue
-
-                pcm_chunks.append(frame)
-                buffered_bytes += len(frame)
-                if buffered_bytes < target_bytes:
-                    continue
-
-                pcm_data = b"".join(pcm_chunks)
-                pcm_chunks.clear()
-                buffered_bytes = 0
-
-                if self._is_busy(capture, tts):
-                    continue
-
-                rms = calculate_rms(pcm_data, sample_width=2)
-                gate = max(SILENCE_THRESHOLD, noise_floor * 3.0)
-                if rms < gate:
-                    noise_floor = noise_floor * 0.85 + rms * 0.15
-                    continue
-
-                if not self._passes_webrtcvad(pcm_data):
-                    continue
-
-                boosted = normalize_audio(pcm_data, target_rms=0.15, max_gain=20.0)
-                audio_f32 = np.frombuffer(boosted, dtype=np.int16).astype(np.float32) / 32768.0
-                segments, _ = model.transcribe(audio_f32, beam_size=1, language="en")
-                text = normalize_wake_transcript(" ".join(s.text for s in segments))
-                if is_whisper_hallucination(text):
-                    continue
-                if self._is_busy(capture, tts):
-                    continue
-                lower = text.lower()
-                phonetic_variants = ("hey nexus", "hey next us", "a nexus", "hey lexus")
-                matched = any(w in lower for w in wake_words) or any(v in lower for v in phonetic_variants)
-                if matched:
-                    self._last_wake_hit_at = time.monotonic()
-                    self._emit_event(WakeWordEvent(type="wake", text=text, confidence=0.85, state=WakeWordState.WAKE_DETECTED))
-                    self._emit_event(WakeWordEvent(type="transcription", text=text, state=WakeWordState.IDLE))
-            except Exception as loop_err:
-                logger.debug("Keyless wake loop paused: %s", loop_err)
-                pcm_chunks.clear()
-                buffered_bytes = 0
-                time.sleep(0.5)
-    
     async def _stop(self) -> None:
         """Stop wake word daemon."""
         self._running = False

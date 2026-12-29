@@ -98,6 +98,20 @@ class TaskKernel:
     ) -> str:
         """Spawn a non-blocking headless ThinkingExecutor background layer on TaskKernel."""
         async def _bg_worker(_meta: Dict[str, Any]) -> Dict[str, Any]:
+            if not vision_enabled:
+                try:
+                    from nexus_brain.provider_failover import get_provider_failover_router
+
+                    fb = await asyncio.to_thread(
+                        get_provider_failover_router().chat_completion,
+                        "background_subagent",
+                        [{"role": "user", "content": prompt}],
+                        has_images=False,
+                    )
+                    if fb.get("success") and fb.get("text"):
+                        return {"summary": str(fb["text"])[:400], **fb}
+                except Exception:
+                    pass
             from nexus_brain.thinking_executor import ThinkingExecutor
             res = await ThinkingExecutor().run(prompt, vision_enabled=vision_enabled)
             return {"summary": str(res.get("text") or "Completed")[:400], **res}

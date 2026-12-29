@@ -77,6 +77,24 @@ DEFAULT_MCP_SERVERS: Dict[str, Dict[str, Any]] = {
         "category": "data",
         "description": "Restricted read/explain Postgres database MCP.",
     },
+    "chrome-devtools": {
+        "transport": "stdio",
+        "command": "npx",
+        "args": [
+            "-y",
+            "chrome-devtools-mcp@latest",
+            "--autoConnect",
+            "--no-usage-statistics",
+            "--no-performance-crux",
+        ],
+        "env": {
+            "CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS": "1",
+            "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1",
+        },
+        "required_env": [],
+        "category": "browser",
+        "description": "Real signed-in Chrome DevTools MCP (--autoConnect). Enable Remote Debugging at chrome://inspect/#remote-debugging in Chrome and click Allow.",
+    },
 }
 
 
@@ -154,11 +172,11 @@ def resolve_command_path(cmd: str) -> Optional[str]:
         Path(__file__).resolve().parents[1] / "venv" / "Scripts",
     ]
     for base in search_dirs:
-        for cand_name in (c, f"{c}.exe"):
+        for cand_name in (c, f"{c}.exe", f"{c}.cmd"):
             cand = base / cand_name
             if cand.exists():
                 return str(cand)
-    return shutil.which(c)
+    return shutil.which(c) or (shutil.which(f"{c}.cmd") if sys.platform == "win32" else None)
 
 
 def inspect_server_status(
@@ -202,3 +220,13 @@ def list_catalog_statuses(
     running_servers: Optional[set[str]] = None,
 ) -> List[Dict[str, Any]]:
     return [inspect_server_status(k, v, running_servers=running_servers) for k, v in catalog.items()]
+
+
+def discover_odr_catalog(timeout_s: float = 3.0) -> Dict[str, Dict[str, Any]]:
+    """Return lazy Windows 11 ODR MCP server entries without blocking boot."""
+    try:
+        from nexus_mcp.odr_discovery import discover_windows_odr_servers
+
+        return {s["name"]: s for s in discover_windows_odr_servers(timeout_s=timeout_s)}
+    except Exception:
+        return {}

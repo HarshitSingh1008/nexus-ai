@@ -49,7 +49,7 @@ tts_voice = "NEXUS_PRIME"
 tts_fallback = "sapi5"
 barge_in_enabled = true
 wake_word_enabled = true
-keyless_wake_word_enabled = true
+keyless_wake_word_enabled = false
 wake_words = ["nexus", "jarvis"]
 hold_to_talk_enabled = true
 hold_to_talk_hotkey = "right_alt"
@@ -94,3 +94,47 @@ proactive_video_enabled = true
 google_search_grounding = false
 silence_stop_s = 0.8
 no_speech_timeout_s = 6.0
+
+[models.gemini]
+planner = "gemini-helium"
+fast = "gemini-3.5-flash-lite"
+live = "gemini-live-1"
+live_fallback = "gemini-4-live"
+duplex = "gemini-live-duplex-1"
+paid_escalation = "gemini-4-neon"
+
+[models.nvidia]
+base_url = "https://integrate.api.nvidia.com/v1"
+vision_agent = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+coding_vlm = "qwen/qwen4-35b-a3b"
+deep_coding = "moonshotai/kimi-k3.1-pro"
+
+[models.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+auto_free = "openrouter/free"
+
+[models.groq]
+base_url = "https://api.groq.com/openai/v1"
+fast_text = "qwen/qwen3.8-27b"
+fast_small = "openai/gpt-oss-20b"
+heavy_text = "openai/gpt-oss-120b"
+stt = "whisper-large-v3-turbo"
+
+[models.sambanova]
+base_url = "https://api.sambanova.ai/v1"
+vision_reserve = "gemma-4-31B-it"
+text_reserve = "gpt-oss-120b"
+
+[models.cloudflare]
+base_url = "https://api.cloudflare.com/client/v4"
+embeddings = "@cf/baai/bge-m3"
+reranker = "@cf/baai/bge-reranker-base"
+stt = "@cf/openai/whisper"
+
+[routing]
+gui_planning = ["gemini:slot1", "gemini:slot2", "gemini:fast", "nvidia:vision_agent", "openrouter:auto_free", "sambanova:vision_reserve"]
+background_subagent = ["nvidia:vision_agent", "nvidia:coding_vlm", "gemini:slot1", "gemini:slot2", "groq:heavy_text", "openrouter:auto_free"]
+fast_triage = ["groq:fast_text", "nvidia:coding_vlm", "gemini:fast", "sambanova:text_reserve"]
+web_search = ["gemini:slot1", "gemini:slot2"]
+stt_backup = ["groq:stt", "cloudflare:stt"]
+memory_utility = ["cloudflare:embeddings", "cloudflare:reranker"]

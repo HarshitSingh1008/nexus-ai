@@ -71,16 +71,17 @@ def window_manager(
 
 
 def _get_windows() -> List[Dict[str, Any]]:
-    """Get list of all open windows using pygetwindow."""
+    """Get list of all open windows, resilient to transient WinError 1400 invalid handles."""
+    windows: List[Dict[str, Any]] = []
     try:
         import pygetwindow as gw
-        
-        windows = []
+
         for w in gw.getWindowsWithTitle(""):
             try:
-                if w.title.strip():
+                title = str(w.title or "").strip()
+                if title:
                     windows.append({
-                        "title": w.title,
+                        "title": title,
                         "x": w.left,
                         "y": w.top,
                         "width": w.width,
@@ -91,10 +92,50 @@ def _get_windows() -> List[Dict[str, Any]]:
                     })
             except Exception:
                 continue
-        
         return windows
-    except ImportError:
+    except Exception:
+        pass
+
+    if sys.platform != "win32":
         return []
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        u32, _, _ = _get_win32_libs()
+        fg = int(u32.GetForegroundWindow() or 0)
+        enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+        def _cb(hwnd: int, _lp: int) -> bool:
+            try:
+                if not u32.IsWindow(hwnd) or not u32.IsWindowVisible(hwnd):
+                    return True
+                buf = ctypes.create_unicode_buffer(256)
+                n = int(u32.GetWindowTextW(hwnd, buf, 256) or 0)
+                title = buf.value[:n].strip()
+                if not title:
+                    return True
+                rc = wt.RECT()
+                if not u32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                    return True
+                windows.append({
+                    "title": title,
+                    "x": int(rc.left),
+                    "y": int(rc.top),
+                    "width": int(rc.right - rc.left),
+                    "height": int(rc.bottom - rc.top),
+                    "is_minimized": bool(u32.IsIconic(hwnd)),
+                    "is_maximized": bool(u32.IsZoomed(hwnd)),
+                    "is_active": int(hwnd) == fg,
+                })
+            except Exception:
+                pass
+            return True
+
+        u32.EnumWindows(enum_proc(_cb), 0)
+    except Exception:
+        pass
+    return windows
 
 
 _PRIVATE_USER32 = None

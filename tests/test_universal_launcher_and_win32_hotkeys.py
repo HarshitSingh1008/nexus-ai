@@ -114,6 +114,6 @@ def test_open_application_universal_shortcut_and_startapps_discovery(tmp_path: P
 
 
 def test_wake_word_frozen_dependencies_importable():
-    import faster_whisper  # noqa: F401
-    import huggingface_hub  # noqa: F401
     import requests  # noqa: F401
+    import sounddevice  # noqa: F401
+    import webrtcvad  # noqa: F401

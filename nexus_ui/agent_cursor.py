@@ -104,11 +104,13 @@ class AgentCursor:
         self._last_pos: Tuple[int, int] = (200, 200)
         self._cmd_q: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue()
         self._thread: Optional[threading.Thread] = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._running = False
         self._hwnd: int = 0
         self._wnd_proc_ref: Any = None
         self._last_raw_buf: Optional[bytes] = None
+        self._rolling_captions: Dict[str, Dict[str, Any]] = {}
+        self._safety_card: Optional[Any] = None
 
         cfg = _load_overlay_cfg()
         self._ctrl = CursorController()
@@ -310,6 +312,69 @@ class AgentCursor:
                 "expires_at": now + (9.5 if is_final else 8.0),
             }
         if self._ensure_thread():
+            self._cmd_q.put({"cmd": "refresh"})
+
+    def set_rolling_caption(
+        self,
+        speaker: str,
+        text: str,
+        *,
+        badge: str = "",
+        transcript_id: str = "",
+        is_final: bool = False,
+        reset: bool = False,
+    ) -> None:
+        """Update concurrent YOU / NEXUS rolling caption with optional micro action badge."""
+        raw_text = str(text or "")
+        if not raw_text.strip():
+            return
+        now = time.time()
+        spk = "user" if str(speaker or "").lower() == "user" else "nexus"
+        with self._lock:
+            prev = self._rolling_captions.get(spk)
+            if (
+                not reset
+                and prev is not None
+                and float(prev.get("expires_at") or 0.0) > now
+                and (not transcript_id or prev.get("transcript_id") == transcript_id)
+            ):
+                combined = (str(prev.get("text") or "") + raw_text)[:800]
+            else:
+                combined = raw_text.strip()[:800]
+            self._rolling_captions[spk] = {
+                "speaker": spk,
+                "text": combined,
+                "badge": str(badge or (prev.get("badge", "") if (not reset and prev) else ""))[:24],
+                "transcript_id": transcript_id,
+                "is_final": bool(is_final),
+                "expires_at": now + 9.5,
+            }
+        if self._ensure_thread():
+            self._cmd_q.put({"cmd": "refresh"})
+
+    def get_rolling_captions(self) -> Dict[str, Dict[str, Any]]:
+        now = time.time()
+        with self._lock:
+            return {
+                k: dict(v)
+                for k, v in self._rolling_captions.items()
+                if float(v.get("expires_at") or 0.0) > now and v.get("text")
+            }
+
+    def show_safety_card(self, card: Any) -> None:
+        with self._lock:
+            self._safety_card = card
+        if self._ensure_thread():
+            self._cmd_q.put({"cmd": "refresh"})
+
+    def get_safety_card(self) -> Optional[Any]:
+        with self._lock:
+            return self._safety_card
+
+    def clear_safety_card(self) -> None:
+        with self._lock:
+            self._safety_card = None
+        if self._running:
             self._cmd_q.put({"cmd": "refresh"})
 
     def clear_subtitle(self) -> None:
@@ -557,8 +622,10 @@ class AgentCursor:
                 bcol = str(self._style.get("border_color") or accent)
                 cap = dict(self._caption) if self._caption else None
                 sub = dict(self._subtitle) if self._subtitle else None
+                scard = self._safety_card
                 st = dict(self._style)
                 ban = dict(self._banner) if self._banner else None
+            rcaps = self.get_rolling_captions() if self._rolling_captions else None
             hov_idx = None
             try:
                 pt = wt.POINT()
@@ -569,6 +636,7 @@ class AgentCursor:
             raw = render_fullscreen_overlay_bgra(
                 tw, th, cursor_pos=None, annotations=anns, hovered_ann_idx=hov_idx,
                 active_border=border, border_color=bcol, caption=cap, subtitle=sub, style=st, banner=ban,
+                rolling_captions=rcaps, safety_card=scard,
             )
             ctypes.memmove(dib_state["bits"].value, raw, len(raw))
             pt_dst, pt_src, sz = _POINT(0, 0), _POINT(0, 0), _SIZE(tw, th)

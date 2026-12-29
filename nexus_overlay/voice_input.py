@@ -598,19 +598,8 @@ class OverlayVoiceMixin:
                         clean_text = normalize_wake_transcript(str(resp).strip())
                         return "" if is_whisper_hallucination(clean_text) else clean_text
                 except Exception as e:
-                    logger.debug("Groq transcription failed, falling back: %s", e)
-
-            from faster_whisper import WhisperModel
-
-            model = WhisperModel(
-                model_size_or_path=settings.WHISPER_MODEL_SIZE,
-                device="cpu",
-                compute_type="int8",
-                cpu_threads=2,
-            )
-            segments, _ = model.transcribe(wav_path, beam_size=1, language="en")
-            clean_text = normalize_wake_transcript(" ".join(s.text for s in segments).strip())
-            return "" if is_whisper_hallucination(clean_text) else clean_text
+                    logger.debug("Groq transcription failed: %s", e)
+            return ""
         finally:
             for p in (tmp_in, tmp_wav):
                 if p and os.path.exists(p):

@@ -11,8 +11,18 @@ _COMPOUND_RE = re.compile(r"\b(and|then|after|before)\b|[,;?]|https?://", re.IGN
 _VOL_SET_RE = re.compile(r"^(?:set\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?$", re.IGNORECASE)
 _BRI_SET_RE = re.compile(r"^(?:set\s+)?brightness\s+(?:to\s+)?(\d{1,3})\s*%?$", re.IGNORECASE)
 _ROUTINE_RE = re.compile(r"^run\s+routine\s+([a-zA-Z0-9_\-\s]{2,48})$", re.IGNORECASE)
+_FOCUS_RE = re.compile(r"^(?:switch\s+to|focus)\s+([a-zA-Z0-9][a-zA-Z0-9 ._\-]{0,36})$", re.IGNORECASE)
+_COPY_CLIP_RE = re.compile(r"^copy\s+(.+?)\s+to\s+clipboard$", re.IGNORECASE)
+_FIND_FILE_RE = re.compile(r"^(?:find|locate)\s+file\s+(.{1,60})$", re.IGNORECASE)
 _OPEN_APP_RE = re.compile(r"^(?:open|launch|start)\s+([a-zA-Z0-9][a-zA-Z0-9 ._\-]{0,36})$", re.IGNORECASE)
 _DISALLOWED_APP_TARGETS = frozenset({"tab", "new tab", "file", "folder", "url", "website", "page", "link"})
+_BOOKMARKS = {
+    "github": "https://github.com",
+    "youtube": "https://www.youtube.com",
+    "gmail": "https://mail.google.com",
+    "gemini": "https://gemini.google.com",
+    "chatgpt": "https://chatgpt.com",
+}
 
 
 def parse_fast_path_intent(
@@ -65,6 +75,26 @@ def parse_fast_path_intent(
         lvl = max(0, min(100, int(m.group(1))))
         return {"kind": "tool", "tool": "device_control", "args": {"action": "set_brightness", "level": lvl}}
 
+    # 1b. Deterministic local OS fast-paths (window, clipboard, file lookup)
+    os_exact = {
+        "snap left": "snap_left",
+        "snap right": "snap_right",
+        "maximize window": "maximize_window",
+        "minimize all": "minimize_all",
+        "show desktop": "minimize_all",
+        "read clipboard": "read_clipboard",
+        "what is on my clipboard": "read_clipboard",
+        "whats on my clipboard": "read_clipboard",
+    }
+    if low in os_exact:
+        return {"kind": "os", "action": os_exact[low]}
+    if m := _FOCUS_RE.match(raw):
+        return {"kind": "os", "action": "focus_window", "target": m.group(1).strip()}
+    if m := _COPY_CLIP_RE.match(raw):
+        return {"kind": "os", "action": "write_clipboard", "text": m.group(1).strip()}
+    if m := _FIND_FILE_RE.match(raw):
+        return {"kind": "os", "action": "find_file", "query": m.group(1).strip()}
+
     # 2. Explicit or saved Routine trigger
     if m := _ROUTINE_RE.match(raw):
         return {"kind": "routine", "routine": m.group(1).strip()}
@@ -78,10 +108,13 @@ def parse_fast_path_intent(
         except Exception:
             pass
 
-    # 3. Single App Launch ("open <app>" / "launch <app>")
+    # 3. Single Bookmark or App Launch ("open <target>" / "launch <app>")
     if m := _OPEN_APP_RE.match(raw):
         target = m.group(1).strip()
-        if target.lower() in _DISALLOWED_APP_TARGETS or "\\" in target or "/" in target:
+        t_low = target.lower()
+        if t_low in _BOOKMARKS:
+            return {"kind": "os", "action": "open_bookmark", "url": _BOOKMARKS[t_low]}
+        if t_low in _DISALLOWED_APP_TARGETS or "\\" in target or "/" in target:
             return None
         if len(target.split()) <= 3:
             return {"kind": "tool", "tool": "open_application", "args": {"name": target}}
@@ -105,6 +138,35 @@ async def try_fast_path(
 
     t0 = time.perf_counter()
     tracker = clocks or get_six_clocks()
+
+    if intent["kind"] == "os":
+        from nexus_brain.fast_path_os_actions import execute_os_fast_path
+
+        parsed = execute_os_fast_path(intent)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        ok = bool(parsed.get("success"))
+        act = str(intent.get("action") or "os_fast_path")
+        tracker.record(
+            ActionClockRecord(
+                tool=f"os:{act}",
+                action=act,
+                tier=0,
+                provider_slot="fast_path_0llm",
+                dispatch_ms=elapsed_ms,
+                total_ms=elapsed_ms,
+                verified=bool(parsed.get("verified", ok)),
+                success=ok,
+                zero_llm=True,
+            )
+        )
+        return {
+            "success": ok,
+            "text": str(parsed.get("result") or parsed.get("error") or ("Done." if ok else "OS fast-path failed.")),
+            "tool": f"os:{act}",
+            "zero_llm": True,
+            "elapsed_ms": elapsed_ms,
+            "raw": parsed,
+        }
 
     if intent["kind"] == "routine":
         from nexus_brain.routine_compiler import RoutineRunner
@@ -177,11 +239,14 @@ async def maybe_handle_fast_path(
     fp = await try_fast_path(text)
     if fp is None:
         return None
+    from nexus_overlay.event_bridge import emit_final_reply, emit_tool_event
+
     reply = str(fp.get("text") or "Done.")
-    if ws_server is not None and hasattr(ws_server, "send_tool_event"):
-        ws_server.send_tool_event(str(fp.get("tool") or "fast_path"), "success" if fp.get("success") else "error", float(fp.get("elapsed_ms") or 0.0))
-    if callable(subtitle_cb):
-        subtitle_cb(reply)
-    if callable(state_cb):
-        state_cb("idle")
+    emit_tool_event(
+        str(fp.get("tool") or "fast_path"),
+        "success" if fp.get("success") else "error",
+        duration_ms=float(fp.get("elapsed_ms") or 0.0),
+        ws=ws_server,
+    )
+    emit_final_reply(reply, ws=ws_server, subtitle_cb=subtitle_cb, state_cb=state_cb, set_idle=True)
     return reply

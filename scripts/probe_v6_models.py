@@ -172,7 +172,63 @@ def main() -> int:
     for cm, slot_label, cstatus in catalog_rows:
         print(f"| `{cm}` | {slot_label} | {cstatus} |")
 
+    _probe_external_providers()
     return 0
+
+
+def _probe_external_providers() -> None:
+    """Probe NVIDIA NIM, OpenRouter, Groq, SambaNova, and Cloudflare Workers AI using nexus.toml."""
+    import httpx
+    from nexus_brain.cf_utility_client import get_cf_utility_client
+    from nexus_brain.provider_failover import get_provider_failover_router
+    from nexus_config.model_registry import get_model_registry
+
+    reg = get_model_registry()
+    router = get_provider_failover_router()
+    targets = [
+        ("nvidia", "vision_agent"),
+        ("openrouter", "auto_free"),
+        ("groq", "fast_text"),
+        ("sambanova", "vision_reserve"),
+    ]
+    ext_rows: List[Tuple[str, str, str, str, str]] = []
+    for prov, role in targets:
+        model_id = reg.get_model(prov, role)
+        api_key = router._get_provider_key(prov, role)
+        if not api_key:
+            ext_rows.append((prov, role, model_id, "UNCONFIGURED", "0"))
+            continue
+        base_url = reg.get_base_url(prov)
+        t0 = time.perf_counter()
+        try:
+            req_timeout = 25.0 if prov == "nvidia" else 12.0
+            with httpx.Client(timeout=req_timeout) as client:
+                r = client.post(
+                    f"{base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={"model": model_id, "messages": [{"role": "user", "content": "OK"}], "max_tokens": 8},
+                )
+            ms = (time.perf_counter() - t0) * 1000.0
+            ext_rows.append((prov, role, model_id, f"HTTP {r.status_code}", f"{ms:.0f}"))
+        except Exception as exc:
+            ms = (time.perf_counter() - t0) * 1000.0
+            ext_rows.append((prov, role, model_id, type(exc).__name__, f"{ms:.0f}"))
+
+    cf = get_cf_utility_client()
+    cf_model = reg.get_model("cloudflare", "embeddings")
+    if not cf.is_configured():
+        ext_rows.append(("cloudflare", "embeddings", cf_model, "UNCONFIGURED", "0"))
+    else:
+        t0 = time.perf_counter()
+        vecs = cf.embed_texts(["OK"])
+        ms = (time.perf_counter() - t0) * 1000.0
+        ext_rows.append(("cloudflare", "embeddings", cf_model, "HTTP 200" if vecs else "ERR", f"{ms:.0f}"))
+
+    print("\n### Multi-Provider Probe Results (7-Key Matrix)")
+    print("| Provider | Slot/Role | Model ID | Status | Latency (ms) |")
+    print("| --- | --- | --- | --- | --- |")
+    for prov, role, model_id, status, ms_str in ext_rows:
+        print(f"| `{prov}` | `{role}` | `{model_id}` | **{status}** | {ms_str} |")
 
 
 if __name__ == "__main__":

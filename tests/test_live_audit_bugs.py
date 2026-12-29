@@ -15,7 +15,7 @@ def test_repo_nexus_toml_yields_expected_runtime_spec():
     spec = load_runtime_spec()
     assert spec.agents.approval_mode == "delete_only"
     assert spec.agents.desktop_control_mode == "drive"
-    assert spec.tools_and_memory.audio.keyless_wake_word_enabled is True
+    assert spec.tools_and_memory.audio.keyless_wake_word_enabled is False
     assert spec.live.vision_enabled is True
 
 

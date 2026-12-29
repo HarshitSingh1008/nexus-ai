@@ -176,17 +176,36 @@ def build_set_of_mark(max_elements: int = 40) -> Dict[str, Any]:
         ocr_boxes = []
         if len(interactive_controls) < 5 and (time.perf_counter() - t0) < 1.2:
             try:
-                ocr = ocr_screen_image(with_words=True)
-                if "error" not in ocr:
-                    for w in ocr.get("words", [])[: max_elements * 2]:
-                        if all(k in w for k in ("x", "y", "w", "h")):
-                            ocr_boxes.append({
-                                "x": w["x"], "y": w["y"], "w": w["w"], "h": w["h"],
-                                "cx": w["x"] + w["w"] // 2, "cy": w["y"] + w["h"] // 2,
-                                "text": w.get("text", ""), "source": "ocr",
-                            })
+                from PIL import ImageGrab
+                from nexus_tools.win_driver.hybrid_som import build_hybrid_marks
+                from nexus_tools.win_driver.zoom_grounder import crop_to_active_window, get_active_window_rect
+                w_rect = get_active_window_rect()
+                cropped, ox, oy = crop_to_active_window(ImageGrab.grab().convert("RGB"), window_rect=w_rect)
+                hyb = build_hybrid_marks(
+                    [],
+                    cropped,
+                    window_rect=(ox, oy, ox + cropped.width, oy + cropped.height),
+                    include_icons=True,
+                    max_marks=max_elements,
+                )
+                for m in hyb.get("marks", []):
+                    ocr_boxes.append({
+                        "x": m["x"], "y": m["y"], "w": m["w"], "h": m["h"],
+                        "cx": m["cx"], "cy": m["cy"], "text": m.get("name", ""), "source": m.get("source", "winrt_ocr"),
+                    })
             except Exception:
-                pass
+                try:
+                    ocr = ocr_screen_image(with_words=True)
+                    if "error" not in ocr:
+                        for w in ocr.get("words", [])[: max_elements * 2]:
+                            if all(k in w for k in ("x", "y", "w", "h")):
+                                ocr_boxes.append({
+                                    "x": w["x"], "y": w["y"], "w": w["w"], "h": w["h"],
+                                    "cx": w["x"] + w["w"] // 2, "cy": w["y"] + w["h"] // 2,
+                                    "text": w.get("text", ""), "source": "ocr",
+                                })
+                except Exception:
+                    pass
 
         uia_boxes = [
             (c["x"], c["y"], c["width"], c["height"])

@@ -1014,46 +1014,8 @@ def _transcribe_local_bytes(audio_data: bytes, *, audio_format: str = "wav", is_
             r.raise_for_status()
             return str(r.json().get("text", "")).strip()
         except Exception as exc:
-            logger.debug("whisper.cpp fallback to faster_whisper (%s)", exc)
-
-    try:
-        import os as _os
-        import tempfile
-        from faster_whisper import WhisperModel
-
-        key = f"{profile['model_size']}:{profile['device']}:{profile['compute_type']}"
-        if key not in _CACHED_WHISPER:
-            _CACHED_WHISPER[key] = WhisperModel(
-                model_size_or_path=profile["model_size"],
-                device=profile["device"],
-                compute_type=profile["compute_type"],
-                cpu_threads=2,
-            )
-        model = _CACHED_WHISPER[key]
-        payload = _pcm16_to_wav_bytes(audio_data) if is_pcm16 else audio_data
-        suffix = ".wav" if is_pcm16 else f".{audio_format.lstrip('.')}"
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
-            f.write(payload)
-            temp_path = f.name
-        try:
-            segments, _info = model.transcribe(
-                temp_path,
-                beam_size=1,
-                best_of=1,
-                temperature=0.0,
-                vad_filter=True,
-                vad_parameters={"threshold": 0.5, "min_speech_duration_ms": 250},
-                language="en",
-            )
-            return " ".join(seg.text for seg in segments).strip()
-        finally:
-            try:
-                _os.unlink(temp_path)
-            except Exception:
-                pass
-    except Exception as exc:
-        logger.error("Local transcription failed: %s", exc)
-        return ""
+            logger.debug("whisper.cpp unavailable (%s)", exc)
+    return ""
 
 
 def transcribe_audio_bytes(audio_data: bytes, audio_format: str = "wav") -> str:

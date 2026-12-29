@@ -162,8 +162,11 @@ def _gemini_grounded_search(query: str, max_results: int = 5) -> List[Dict[str, 
             hits.append({"title": f"Google Search: {query[:60]}", "url": "https://www.google.com", "snippet": summary[:600]})
         return hits
 
+    from nexus_config.model_registry import get_model_registry
+
+    reg = get_model_registry()
     pool = get_api_key_pool()
-    for model in ("gemini-helium", "gemini-3.5-flash-lite"):
+    for model in (reg.get_model("gemini", "planner", "gemini-helium"), reg.get_model("gemini", "fast", "gemini-3.5-flash-lite")):
         cfg_kwargs: Dict[str, Any] = {
             "tools": [{"google_search": {}}],
             "temperature": 0.2,

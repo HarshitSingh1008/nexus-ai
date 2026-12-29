@@ -81,7 +81,7 @@ class Settings(BaseSettings):
     WHISPER_MODEL_SIZE: str = Field("base")
     WHISPER_RECORD_SECONDS: float = Field(5.0, ge=1.0, le=30.0)
     ENABLE_WAKE_WORD: bool = Field(True)
-    ENABLE_KEYLESS_WAKE_WORD: bool = Field(True)
+    ENABLE_KEYLESS_WAKE_WORD: bool = Field(False)
     ENABLE_TTS: bool = Field(True)
     SANDBOX_TIMEOUT_SECONDS: int = Field(30, ge=5, le=300)
     SANDBOX_MAX_MEMORY_MB: int = Field(512, ge=64, le=4096)

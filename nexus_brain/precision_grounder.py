@@ -107,9 +107,12 @@ def _default_vlm_call(image: Image.Image, prompt: str) -> str:
     pool = get_api_key_pool()
     if pool.slot_count() == 0 and not _get_api_key():
         raise RuntimeError("GEMINI_API_KEY is not configured for precision_grounder")
+    from nexus_config.model_registry import get_model_registry
+
+    reg = get_model_registry()
     models = [
-        os.environ.get("NEXUS_GROUNDER_MODEL", "").strip() or "gemini-helium",
-        "gemini-3.5-flash-lite",
+        os.environ.get("NEXUS_GROUNDER_MODEL", "").strip() or reg.get_model("gemini", "planner", "gemini-helium"),
+        reg.get_model("gemini", "fast", "gemini-3.5-flash-lite"),
     ]
     last_err: Optional[Exception] = None
     for model in dict.fromkeys(models):
@@ -169,6 +172,13 @@ def zoom_ground(
         return {"success": False, "error": "target description required for zoom_ground"}
 
     img = screenshot.copy().convert("RGB") if screenshot is not None else _grab_full_screen()
+    origin_x, origin_y = 0, 0
+    if screenshot is None:
+        try:
+            from nexus_tools.win_driver.zoom_grounder import crop_to_active_window
+            img, origin_x, origin_y = crop_to_active_window(img)
+        except Exception:
+            origin_x, origin_y = 0, 0
     w, h = img.size
     call_vlm = vlm_fn or _default_vlm_call
 
@@ -228,8 +238,8 @@ def zoom_ground(
         vx, vy, vw, vh = get_virtual_screen_bounds()
     except Exception:
         pass
-    screen_x = vx + phys_x
-    screen_y = vy + phys_y
+    screen_x = vx + origin_x + phys_x
+    screen_y = vy + origin_y + phys_y
     norm_x = int(round(((screen_x - vx) / max(1, vw - 1)) * 999))
     norm_y = int(round(((screen_y - vy) / max(1, vh - 1)) * 999))
     return {

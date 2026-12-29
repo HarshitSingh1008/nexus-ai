@@ -136,11 +136,16 @@ class LiveRuntimeConfig:
             except Exception:
                 key = None
         key = key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        from nexus_config.model_registry import get_model_registry
+
+        reg = get_model_registry()
+        default_live = reg.get_model("gemini", "live", "gemini-live-1")
+        default_fb = reg.get_model("gemini", "live_fallback", "gemini-4-live")
         return cls(
             enabled=bool(getattr(live, "enabled", True)),
-            model=str(getattr(live, "model", "gemini-live-1") or "gemini-live-1"),
+            model=str(getattr(live, "model", default_live) or default_live),
             fallback_model=str(
-                getattr(live, "fallback_model", "gemini-4-live") or "gemini-4-live"
+                getattr(live, "fallback_model", default_fb) or default_fb
             ),
             voice=str(getattr(live, "voice", "Puck") or "Puck"),
             thinking_level=str(getattr(live, "thinking_level", "MINIMAL") or "MINIMAL").upper(),
@@ -310,6 +315,7 @@ def build_system_instruction() -> str:
             "WINDOWS OPERATOR POLICY:\n"
             "- STRUCTURED TOOLS FIRST: Prefer `file_manager`, `open_application`, `web_tools`, or `mcp_bridge` when a structured tool fits (e.g., write files with `file_manager` rather than Notepad + Ctrl+S unless explicitly asked to open Notepad).\n"
             "- GUI GROUNDING: Prefer `screen_probe(action='set_of_mark')` + `click_mark`/`click_control` over raw `(x,y)` guessing. If `action_diff.verified_change` is `false`, do NOT repeat the same `(x,y)` click — re-probe with `set_of_mark` or switch strategy.\n"
+            "- BROWSER MCP: For multi-step browser tasks (reading tabs, clicking web UI, filling forms in open Chrome), prefer `chrome-devtools` MCP via `mcp_bridge` over blind GUI pixel clicking when available.\n"
             "- EYE vision is active unless disabled or private mode is on. NEVER refuse with 'do it yourself' unless `uipi_blocked` or private/EYE-off.\n"
             "- EVIDENCE RULE: Only claim success after calling the tool AND seeing `success: true` with `verified`/`evidence`/`post_state`. On `unverified_claim_guard`/`loop_blocked`, switch strategy (`set_of_mark`, focus window) or report honestly.\n"
             "- DEV & FILES: Run `python`/`pytest`/`git` via `run_system_command` one command at a time (no `&&`/`;`). `python_interpreter` has NO disk `open()` — write files via `file_manager(operation='write', content=...)` and re-run `pytest` after edits.\n"

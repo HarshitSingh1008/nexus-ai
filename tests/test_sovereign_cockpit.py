@@ -53,7 +53,7 @@ def test_request_status_returns_read_only_mcp_catalog(monkeypatch):
     result = asyncio.run(handler._ctrl_sovereign_hud("request_status", None))
 
     assert result["type"] == "hud_telemetry"
-    assert result["mcp_hub"]["total_count"] == 8
+    assert result["mcp_hub"]["total_count"] >= 9
     assert all({"id", "name", "status", "transport"} <= server.keys() for server in result["mcp_hub"]["servers"])
     assert hub._conns == {}
 

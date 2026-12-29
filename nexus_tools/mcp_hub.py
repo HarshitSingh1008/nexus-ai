@@ -241,7 +241,7 @@ class MCPHub:
         self._extra_servers: Dict[str, Dict[str, Any]] = {}
         self._conns: Dict[str, Any] = {}
         self.idle_timeout_s = float(
-            idle_timeout_s if idle_timeout_s is not None else os.environ.get("NEXUS_MCP_IDLE_TIMEOUT_S", "300")
+            idle_timeout_s if idle_timeout_s is not None else os.environ.get("NEXUS_MCP_IDLE_TIMEOUT_S", "90")
         )
 
     def _catalog(self) -> Dict[str, Dict[str, Any]]:

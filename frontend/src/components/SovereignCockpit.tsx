@@ -221,7 +221,7 @@ export function SovereignCockpit(props: Props) {
   return (
     <main className="cockpit">
       <header className="topbar">
-        <div className="brand-lockup pywebview-drag-region"><span className={`connection-dot ${props.connected ? 'connected' : ''}`} /><strong>NEXUS AI</strong><span>// v6.0 SOVEREIGN COCKPIT</span>{!props.connected && <b className="preview-tag">PREVIEW</b>}</div>
+        <div className="brand-lockup pywebview-drag-region"><span className={`connection-dot ${props.connected ? 'connected' : ''}`} /><strong>NEXUS AI</strong><span>// v6.7 SOVEREIGN COCKPIT</span>{!props.connected && <b className="preview-tag">PREVIEW</b>}</div>
         <div className="target-readout pywebview-drag-region">DUAL-BRAIN ONLINE <i /> ZERO-CAPTURE OVERLAY</div>
         <div className="top-actions">
           <div className="theme-switch" aria-label="Cockpit theme">

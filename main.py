@@ -37,7 +37,7 @@ def _configure_windows_stdio() -> None:
 
 # ─── Boot Constants ──────────────────────────────────────────────────────────
 
-NEXUS_VERSION = "6.0.0"
+NEXUS_VERSION = "6.7.1"
 LOG_FORMAT = "%(asctime)s | %(name)-30s | %(levelname)-8s | %(message)s"
 
 
@@ -727,7 +727,7 @@ def main():
             "nexus_overlay.control_handlers", "nexus_overlay.voice_input",
             "pyautogui", "pyscreeze", "pytweening", "pygetwindow", "pyperclip",
             "PIL", "win32com.client", "pythoncom", "pywintypes", "dotenv", "comtypes",
-            "requests", "huggingface_hub", "faster_whisper",
+            "requests",
             "sounddevice", "webrtcvad", "websockets", "httpx", "groq", "google.genai",
         )
         print("=== NEXUS AI --selftest ===")

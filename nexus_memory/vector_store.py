@@ -118,7 +118,26 @@ class VectorStore:
         ]
 
     def hybrid_search(self, collection: str, query: str, n_results: int = 5, filter_metadata: Optional[Dict[str, Any]] = None, keyword_weight: float = 0.3) -> List[SearchResult]:
-        return self.search(collection, query, n_results, filter_metadata)
+        base = self.search(collection, query, max(n_results, 8), filter_metadata)
+        if len(base) >= 2:
+            try:
+                from nexus_brain.cf_utility_client import get_cf_utility_client
+
+                cf = get_cf_utility_client()
+                if cf.is_configured():
+                    ranked = cf.rerank_passages(query, [r.document for r in base], top_k=n_results)
+                    if ranked:
+                        reordered: List[SearchResult] = []
+                        for item in ranked:
+                            idx = item.get("id")
+                            if isinstance(idx, int) and 0 <= idx < len(base):
+                                r = base[idx]
+                                reordered.append(SearchResult(r.id, r.document, r.metadata, float(item.get("score", r.score)), r.collection))
+                        if reordered:
+                            return reordered[:n_results]
+            except Exception:
+                pass
+        return base[:n_results]
 
     def get_memory(self, collection: str, doc_id: str) -> Optional[MemoryRecord]:
         row = self.store.get_memory(doc_id)

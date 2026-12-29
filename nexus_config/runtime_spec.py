@@ -109,7 +109,7 @@ class AudioSpec(BaseModel):
     tts_fallback: Literal["sapi5", "pyttsx3", "none"] = "sapi5"
     barge_in_enabled: bool = True
     wake_word_enabled: bool = True
-    keyless_wake_word_enabled: bool = True
+    keyless_wake_word_enabled: bool = False
     wake_words: List[str] = Field(default_factory=lambda: ["nexus", "jarvis"])
     hold_to_talk_enabled: bool = True
     hold_to_talk_hotkey: str = Field("right_alt", min_length=1)
@@ -130,6 +130,7 @@ class LiveSpec(BaseModel):
     voice: str = Field("Puck", min_length=1)
     thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"] = "MINIMAL"
     affective_dialog: bool = False
+    duplex_mode: bool = False
     vision_enabled: bool = True
     proactive_video_enabled: bool = True
     google_search_grounding: bool = False
@@ -202,6 +203,8 @@ class NexusRuntimeSpec(BaseModel):
     persona: PersonaSpec = Field(default_factory=PersonaSpec)
     privacy: PrivacySpec = Field(default_factory=PrivacySpec)
     live: LiveSpec = Field(default_factory=LiveSpec)
+    models: Dict[str, Any] = Field(default_factory=dict)
+    routing: Dict[str, Any] = Field(default_factory=dict)
 
 
 def resolve_toml_path(config_path: Optional[Path] = None) -> Optional[Path]:

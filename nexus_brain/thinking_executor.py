@@ -17,6 +17,7 @@ RULES:
 1. Verify EVERY user requirement against ACTUAL tool outputs before finishing. Never claim success on `verified=False` or `unverified_claim_guard=True`.
 2. STRUCTURED TOOLS FIRST: Prefer `file_manager`, `open_application`, `web_tools`, or `mcp_bridge` whenever a structured tool fits (e.g., write/save files directly with `file_manager` instead of opening Notepad + Ctrl+S unless explicitly asked to open Notepad).
 3. GUI GROUNDING & SELF-CORRECTION: Prefer `screen_probe(action='set_of_mark')` + `click_mark`/`click_control` over raw `(x, y)` guessing. If `action_diff.verified_change` is `false`, do NOT repeat the same `(x, y)` click — immediately re-probe with `set_of_mark` or switch strategy.
+   - For multi-step tasks in open Chrome (tabs, web clicks, forms), prefer `chrome-devtools` MCP (`mcp_bridge`) over blind GUI pixel clicking when available.
 4. BROWSER (CDP): Use `screen_probe(action='set_of_mark')` + `click_mark`/`click_control`, and `screen_probe(action='read_text')` (never fetch `127.0.0.1`/`localhost` via `web_tools`).
    - To replace existing text or fix a rejected field: use `desktop_automation(action='type_element', target/mark_id=..., text=...)` or `type(..., clear_first=True)`.
    - For `<select>` dropdowns: use `desktop_automation(action='type_element', target/mark_id=..., text='<option>')`.
@@ -30,11 +31,14 @@ RULES:
 
 def thinking_model_chain() -> List[str]:
     """Return ordered ThinkingExecutor model failover chain (no paid neon unless NEXUS_PAID_TIER=1)."""
-    primary = os.environ.get("NEXUS_THINKING_MODEL", "").strip() or "gemini-helium"
+    from nexus_config.model_registry import get_model_registry
+
+    reg = get_model_registry()
+    primary = os.environ.get("NEXUS_THINKING_MODEL", "").strip() or reg.get_model("gemini", "planner", "gemini-helium")
     chain = [primary]
     if os.environ.get("NEXUS_PAID_TIER", "").strip() == "1":
-        chain.append("gemini-4-neon")
-    chain.append("gemini-3.5-flash-lite")
+        chain.append(reg.get_model("gemini", "paid_escalation", "gemini-4-neon"))
+    chain.append(reg.get_model("gemini", "fast", "gemini-3.5-flash-lite"))
     return list(dict.fromkeys(chain))
 
 
@@ -231,6 +235,11 @@ class ThinkingExecutor:
 
         cur = get_agent_cursor()
         cur.set_active_border(True)
+        try:
+            from nexus_overlay.voice_steering import get_voice_steering
+            get_voice_steering().set_task_active(True, str(getattr(sess, "_active_task_id", "") or "thinking_turn"))
+        except Exception:
+            pass
         if sess is not None:
             sess._task_progress = {"active": True, "phase": "PLANNING", "step_current": 0, "step_total": 0, "current_tool": "", "label": "PLANNING", "can_abort": True}
         deadline = time.monotonic() + self.timeout_s
@@ -249,6 +258,12 @@ class ThinkingExecutor:
                 steer = consume_steer_interrupt()
                 if steer:
                     contents.append(types.Content(role="user", parts=[types.Part.from_text(text=f"STEERING REDIRECT: {steer}")]))
+                try:
+                    from nexus_overlay.voice_steering import get_voice_steering
+                    for st_item in get_voice_steering().consume_pending_steers():
+                        contents.append(types.Content(role="user", parts=[types.Part.from_text(text=f"USER MID-TURN STEER: {st_item['instruction']}")]))
+                except Exception:
+                    pass
 
                 resp = None
                 last_exc: Optional[Exception] = None
@@ -307,6 +322,26 @@ class ThinkingExecutor:
                     if resp is not None:
                         break
                 if resp is None:
+                    if self._client_factory is None:
+                        try:
+                            from nexus_brain.provider_failover import get_provider_failover_router
+
+                            fb = await asyncio.to_thread(
+                                get_provider_failover_router().chat_completion,
+                                "gui_planning",
+                                [{"role": "user", "content": user_prompt}],
+                                has_images=bool(vision_enabled),
+                            )
+                            if fb.get("success") and fb.get("text"):
+                                return {
+                                    "success": True,
+                                    "text": str(fb["text"]),
+                                    "tool_calls": tool_calls_count,
+                                    "key_slot": last_slot,
+                                    "provider": fb.get("provider"),
+                                }
+                        except Exception:
+                            pass
                     return {"success": False, "text": final_text, "tool_calls": tool_calls_count, "key_slot": last_slot, "error": str(last_exc)}
 
                 cand = (getattr(resp, "candidates", None) or [None])[0]
@@ -363,8 +398,23 @@ class ThinkingExecutor:
                     resp_obj = res if isinstance(res, dict) else {"result": res}
                     resp_parts.append(types.Part.from_function_response(name=str(fc.name), response=resp_obj))
                 contents.append(types.Content(role="user", parts=resp_parts))
+            if tool_calls_count >= 3 and history:
+                try:
+                    from nexus_brain.routine_observer import get_routine_observer
+                    sug = get_routine_observer().record_successful_trace(list(history), user_prompt)
+                    if sug and sug.get("suggest_save"):
+                        from nexus_overlay.event_bridge import emit_rolling_caption
+
+                        emit_rolling_caption("nexus", sug["prompt_text"], cursor=cur, badge="SAVE ROUTINE?", reset=True)
+                except Exception:
+                    pass
             return {"success": True, "text": final_text, "tool_calls": tool_calls_count, "nudges": nudge_used, "key_slot": last_slot}
         finally:
+            try:
+                from nexus_overlay.voice_steering import get_voice_steering
+                get_voice_steering().set_task_active(False, None)
+            except Exception:
+                pass
             cur.set_active_border(False)
             contents.clear()
             init_parts.clear()
