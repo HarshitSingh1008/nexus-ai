@@ -187,7 +187,7 @@ export function SovereignCockpit(props: Props) {
           ? `${Math.round(tp.cpu_pct ?? 0)}% · ${Math.round(tp.ram_pct ?? 0)}%`
           : 'READY'
   const ringSub = executionActive
-    ? (tp.current_tool ? tp.current_tool.replaceAll('_', ' ').toUpperCase() : 'ABORT · ESC × 2')
+    ? (tp.current_tool ? tp.current_tool.replaceAll('_', ' ').toUpperCase() : (tp.label || 'RUNNING'))
     : taskPhase === 'VERIFIED'
       ? `${tp.step_current || 0} STEPS`
       : idleShowLoad
@@ -221,7 +221,7 @@ export function SovereignCockpit(props: Props) {
   return (
     <main className="cockpit">
       <header className="topbar">
-        <div className="brand-lockup pywebview-drag-region"><span className={`connection-dot ${props.connected ? 'connected' : ''}`} /><strong>NEXUS AI</strong><span>// v5.5 SOVEREIGN COCKPIT</span>{!props.connected && <b className="preview-tag">PREVIEW</b>}</div>
+        <div className="brand-lockup pywebview-drag-region"><span className={`connection-dot ${props.connected ? 'connected' : ''}`} /><strong>NEXUS AI</strong><span>// v6.0 SOVEREIGN COCKPIT</span>{!props.connected && <b className="preview-tag">PREVIEW</b>}</div>
         <div className="target-readout pywebview-drag-region">DUAL-BRAIN ONLINE <i /> ZERO-CAPTURE OVERLAY</div>
         <div className="top-actions">
           <div className="theme-switch" aria-label="Cockpit theme">
@@ -304,7 +304,7 @@ export function SovereignCockpit(props: Props) {
         <div className="column center-column">
           <section className="reactor-panel">
             <div className="center-kicker">NEXUS NEURAL CORE <span>·</span> {live.active_engine.toUpperCase()}</div>
-            <Reactor state={props.state} engine={live.active_engine === 'gemini-4-live' ? 'GEMINI LIVE' : 'THINKING EXECUTOR'} activeSlot={live.key_pool.active_slot} totalSlots={live.key_pool.total_slots} onClick={props.onMicToggle} />
+            <Reactor state={props.state} engine={live.active_engine === 'thinking_executor' ? 'THINKING EXECUTOR' : (live.active_engine || 'gemini-live-1').replaceAll('-', ' ').toUpperCase()} activeSlot={live.key_pool.active_slot} totalSlots={live.key_pool.total_slots} onClick={props.onMicToggle} />
             <div className="center-state"><span className={`state-led ${props.state}`} />{live.brain_state}<span className="center-divider">/</span>KEY {live.key_pool.active_slot || '—'} / {live.key_pool.total_slots}</div>
             <div className="center-microcopy">CLICK REACTOR TO TOGGLE LIVE LISTENING</div>
           </section>

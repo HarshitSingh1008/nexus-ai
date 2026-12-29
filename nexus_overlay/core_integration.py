@@ -301,6 +301,11 @@ class OverlayIntegration(OverlayCockpitMixin, OverlayControlMixin, OverlayVoiceM
         self._monitor_thread.start()
 
         self._start_hold_to_talk_hotkey()
+        try:
+            from nexus_ui.agent_cursor import get_agent_cursor
+            get_agent_cursor().prewarm()
+        except Exception:
+            pass
 
         if self._live_session is not None and not self._private_mode:
             self._run_coro_threadsafe(self._live_session.start())
@@ -571,6 +576,10 @@ class OverlayIntegration(OverlayCockpitMixin, OverlayControlMixin, OverlayVoiceM
         if not isinstance(text, str) or not text.strip():
             self.set_state("idle")
             return ""
+        from nexus_brain.fast_path_router import maybe_handle_fast_path
+        fp_reply = await maybe_handle_fast_path(text, ws_server=self._ws_server, state_cb=self.set_state, subtitle_cb=self._send_final_subtitle)
+        if fp_reply is not None:
+            return fp_reply
         live = getattr(self, "_live_session", None)
         if input_type == "text" and live is not None and not live.private_mode and live.connected and self._live_enabled():
             try:
@@ -586,8 +595,6 @@ class OverlayIntegration(OverlayCockpitMixin, OverlayControlMixin, OverlayVoiceM
         if not self._orchestrator:
             self._ws_server.send_message("system", "NEXUS core is still initializing or failed to start; please retry.")
             self.set_state("error")
-            return ""
-            self.set_state("idle")
             return ""
         logger.debug("Handoff[bridge->orchestrator] forwarding %d chars", len(text.strip()))
         # Barge-in: talking or typing while NEXUS is speaking interrupts TTS immediately

@@ -152,9 +152,9 @@ def verify_turn_completion(
             "http_options": types.HttpOptions(timeout=int(max(10000, timeout_s * 1000))),
         }
         if hasattr(types, "ThinkingConfig"):
-            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
 
-        v_models = [os.environ.get("NEXUS_VERIFIER_MODEL", "").strip() or "gemini-2.5-flash", "gemini-3.5-flash-lite"]
+        v_models = [os.environ.get("NEXUS_VERIFIER_MODEL", "").strip() or "gemini-helium", "gemini-3.5-flash-lite"]
         resp = None
         for v_model in dict.fromkeys(v_models):
             try:

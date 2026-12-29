@@ -183,7 +183,7 @@ def _make_session(
 
 def test_live_config_is_schema_clean():
     spec = LiveSpec()
-    assert spec.model == "gemini-4-live"
+    assert spec.model == "gemini-live-1"
     assert spec.voice == "Puck"
     assert spec.thinking_level == "MINIMAL"
     assert spec.affective_dialog is False
@@ -217,7 +217,7 @@ def test_live_config_is_schema_clean():
     assert verbose_frame["enable_affective_dialog"] is True
 
     runtime = NexusRuntimeSpec()
-    assert runtime.live.model == "gemini-4-live"
+    assert runtime.live.model == "gemini-live-1"
     assert runtime.live.google_search_grounding is False
 
     grounded = build_live_connect_config(
@@ -235,16 +235,16 @@ def test_live_config_is_schema_clean():
 
 
 async def test_live_connects_with_primary_then_fallback_model():
-    live, _session, connect, client = _make_session(fail_models=("gemini-4-live",))
+    live, _session, connect, client = _make_session(fail_models=("gemini-live-1",))
     seen_kwargs = {}
     live._client_factory = lambda **kwargs: seen_kwargs.update(kwargs) or client
     live._resumption_handle = "stale-primary-handle"
 
     assert await live.start() is True
-    assert connect.models == ["gemini-4-live", "gemini-3.8-live"]
+    assert connect.models == ["gemini-live-1", "gemini-4-live"]
     assert connect.configs[0].session_resumption.handle == "stale-primary-handle"
     assert connect.configs[1].session_resumption.handle is None
-    assert live._active_model == "gemini-3.8-live"
+    assert live._active_model == "gemini-4-live"
     assert live._resumption_handle is None
     assert seen_kwargs["api_key"] == "test-key"
     assert seen_kwargs["http_options"] == {"api_version": "v1beta"}
@@ -419,7 +419,7 @@ async def test_start_is_serialized_and_invalid_resumption_errors_clear_handle():
     live, _fake, connect, _client = _make_session()
     results = await asyncio.gather(live.start(), live.start())
     assert results == [True, True]
-    assert connect.models == ["gemini-4-live"]
+    assert connect.models == ["gemini-live-1"]
 
     live._resumption_handle = "stale"
     await live._handle_disconnect(RuntimeError("websocket closed with status 1008"))

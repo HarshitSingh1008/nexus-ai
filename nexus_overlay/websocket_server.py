@@ -306,6 +306,7 @@ class OverlayWebSocketServer:
                 chunk,
                 action_badge=action_badge,
                 is_final=is_final,
+                reset=reset,
             )
         except Exception as exc:
             logger.warning("Native subtitle overlay update failed: %s", exc)

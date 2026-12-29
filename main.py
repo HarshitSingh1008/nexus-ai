@@ -37,7 +37,7 @@ def _configure_windows_stdio() -> None:
 
 # ─── Boot Constants ──────────────────────────────────────────────────────────
 
-NEXUS_VERSION = "5.5.4"
+NEXUS_VERSION = "6.0.0"
 LOG_FORMAT = "%(asctime)s | %(name)-30s | %(levelname)-8s | %(message)s"
 
 
@@ -384,7 +384,7 @@ def main():
                 import tempfile
                 import time as _time
 
-                deadline = _time.monotonic() + 25.0
+                deadline = _time.monotonic() + 12.0
                 while _time.monotonic() < deadline:
                     with _proc_lock:
                         cur = overlay_proc_ref[0]
@@ -685,7 +685,7 @@ def main():
     _mode = "Overlay" if getattr(args, "ui_mode", "web") != "headless" else "Headless"
     print()
     print("╔══════════════════════════════════════════════════════════╗")
-    print("║  NEXUS AI v5.5 — Sovereign HUD · Dual-Brain Cloud Agent  ║")
+    print("║  NEXUS AI v6.0 — Sovereign HUD · Dual-Brain Cloud Agent  ║")
     print(f"║  Runtime: {_mode:<8} · Active Key Slots: {_slots:<2}                ║")
     print("╚══════════════════════════════════════════════════════════╝")
     print()
@@ -890,7 +890,7 @@ def _run_headless_ui(orchestrator, loop: asyncio.AbstractEventLoop):
     loop_thread = _start_background_loop(loop)
 
     print("╔══════════════════════════════════════════════════════════╗")
-    print("║  NEXUS AI v5.5 — Sovereign HUD · Dual-Brain Cloud Agent  ║")
+    print("║  NEXUS AI v6.0 — Sovereign HUD · Dual-Brain Cloud Agent  ║")
     print("║  Runtime: Headless CLI                                   ║")
     print("╚══════════════════════════════════════════════════════════╝")
     print()

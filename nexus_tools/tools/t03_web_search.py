@@ -126,6 +126,70 @@ def _race_ddgs_text(query: str, max_results: int) -> List[Dict[str, str]]:
     return []
 
 
+def _simplify_query(query: str) -> str:
+    """Trim verbose multi-topic queries down to 5 core terms for HTML search fallback."""
+    stop = {"the", "and", "for", "with", "from", "that", "this", "what", "about", "into", "latest", "recent"}
+    tokens = [t for t in str(query or "").split() if t.strip()]
+    core = [t for t in tokens if t.lower() not in stop]
+    chosen = (core if len(core) >= 3 else tokens)[:5]
+    return " ".join(chosen)
+
+
+def _gemini_grounded_search(query: str, max_results: int = 5) -> List[Dict[str, str]]:
+    """Fallback to native Gemini Google Search grounding when ddgs is blocked/empty."""
+    try:
+        from google.genai import types
+        from nexus_brain.api_key_pool import get_api_key_pool
+    except Exception as exc:
+        logger.debug("Gemini grounding unavailable: %s", exc)
+        return []
+
+    def _extract_hits(resp: Any) -> List[Dict[str, str]]:
+        hits: List[Dict[str, str]] = []
+        cands = getattr(resp, "candidates", None) or []
+        summary = str(getattr(resp, "text", "") or "").strip()
+        if cands:
+            gm = getattr(cands[0], "grounding_metadata", None)
+            for chunk in (getattr(gm, "grounding_chunks", None) or [])[:max_results]:
+                web = getattr(chunk, "web", None)
+                if web and getattr(web, "uri", None):
+                    hits.append({
+                        "title": str(getattr(web, "title", "") or "Google Search Result"),
+                        "url": str(getattr(web, "uri", "")),
+                        "snippet": summary[:400],
+                    })
+        if not hits and summary:
+            hits.append({"title": f"Google Search: {query[:60]}", "url": "https://www.google.com", "snippet": summary[:600]})
+        return hits
+
+    pool = get_api_key_pool()
+    for model in ("gemini-helium", "gemini-3.5-flash-lite"):
+        cfg_kwargs: Dict[str, Any] = {
+            "tools": [{"google_search": {}}],
+            "temperature": 0.2,
+            "max_output_tokens": 1024,
+        }
+        if hasattr(types, "ThinkingConfig") and "lite" not in model:
+            cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
+        try:
+            _slot, resp = pool.run_with_key_failover(
+                lambda _s, c, m=model, ck=cfg_kwargs: c.models.generate_content(
+                    model=m,
+                    contents=f"Search the web and summarize key facts with sources for: {query}",
+                    config=types.GenerateContentConfig(**ck),
+                ),
+                model=model,
+            )
+            if isinstance(resp, list):
+                return resp
+            hits = _extract_hits(resp)
+            if hits:
+                return hits
+        except Exception as exc:
+            logger.warning("Gemini Google Search grounding (%s) failed: %s", model, exc)
+    return []
+
+
 def web_search(
     query: str,
     max_results: int = 5,
@@ -186,12 +250,24 @@ def web_search(
             return json.dumps({"success": False, "result": None, "error": "No news results found.", "source": "ddgs-news"})
 
         hits = _race_ddgs_text(query, max_results)
+        if not hits and len(str(query or "").split()) > 6:
+            trimmed = _simplify_query(query)
+            if trimmed and trimmed != query.strip():
+                hits = _race_ddgs_text(trimmed, max_results)
         if hits:
             return json.dumps({
                 "success": True,
                 "result": hits,
                 "error": None,
                 "source": "multi-engine",
+            })
+        grounded = _gemini_grounded_search(query, max_results)
+        if grounded:
+            return json.dumps({
+                "success": True,
+                "result": grounded,
+                "error": None,
+                "source": "gemini-google-search",
             })
         return json.dumps({"success": False, "result": None, "error": "No search results found.", "source": "multi-engine"})
 

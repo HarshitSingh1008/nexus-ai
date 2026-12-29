@@ -130,10 +130,8 @@ class ApiKeyPool:
         if not key and client_factory is None:
             raise RuntimeError("No GEMINI_API_KEY/GOOGLE_API_KEY configured")
         kw: Dict[str, Any] = {"api_key": key}
-        if http_options is not None:
-            kw["http_options"] = http_options
-        elif client_factory is None:
-            kw["http_options"] = {"api_version": "v1beta"}
+        if client_factory is None:
+            kw["http_options"] = http_options if http_options is not None else {"api_version": "v1beta"}
         if client_factory is not None:
             return slot, client_factory(**kw)
         from google import genai

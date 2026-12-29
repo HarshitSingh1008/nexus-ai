@@ -377,16 +377,17 @@ class _WindowApi:
                         fn()
                     except Exception:
                         pass
-            rx, ry, rw, rh = _get_work_area_bounds()
-            if not self._maximized:
-                rx, ry, rw, rh = compute_work_area_bounds((rx, ry, rx + rw, ry + rh), maximized=False)
-            for fn_name, args in (("move", (rx, ry)), ("resize", (rw, rh))):
-                fn = getattr(self._window, fn_name, None)
-                if callable(fn):
-                    try:
-                        fn(*args)
-                    except Exception:
-                        pass
+            if getattr(self._window, "width", 1) is not None and getattr(self._window, "height", 1) is not None:
+                rx, ry, rw, rh = _get_work_area_bounds()
+                if not self._maximized:
+                    rx, ry, rw, rh = compute_work_area_bounds((rx, ry, rx + rw, ry + rh), maximized=False)
+                for fn_name, args in (("resize", (int(rw), int(rh))), ("move", (int(rx), int(ry)))):
+                    fn = getattr(self._window, fn_name, None)
+                    if callable(fn):
+                        try:
+                            fn(*args)
+                        except Exception:
+                            pass
             eval_js = getattr(self._window, "evaluate_js", None)
             if callable(eval_js):
                 try:
@@ -611,6 +612,13 @@ def run_webui(dev: bool = False, debug: bool = False, stealth: Optional[bool] = 
     custom_storage = os.environ.get("NEXUS_OVERLAY_STORAGE_DIR", "").strip()
     storage_dir = Path(custom_storage) if custom_storage else (Path.home() / ".nexus_ai" / "overlay_storage")
     storage_dir.mkdir(parents=True, exist_ok=True)
+    lockfile = storage_dir / "EBWebView" / "Lockfile"
+    if lockfile.exists():
+        try:
+            lockfile.unlink()
+        except OSError:
+            import tempfile
+            storage_dir = Path(tempfile.mkdtemp(prefix="nexus_wv2_"))
     _bust_stale_webview_cache(dist, storage_dir)
 
     def _on_closing():

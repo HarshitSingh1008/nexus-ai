@@ -193,9 +193,15 @@ class RoutineCompiler:
 class RoutineRunner:
     """Executes compiled routines with 0 LLM calls and single-step self-healing on drift."""
 
-    def __init__(self, memory_store: Any = None, tool_registry: Any = None, llm_router: Any = None) -> None:
+    def __init__(
+        self,
+        memory_store: Any = None,
+        tool_registry: Any = None,
+        llm_router: Any = None,
+        registry: Any = None,
+    ) -> None:
         self._memory = memory_store
-        self._registry = tool_registry
+        self._registry = registry if registry is not None else tool_registry
         self._router = llm_router
 
     def _get_memory(self):
@@ -444,3 +450,23 @@ class RoutineRunner:
             "steps_executed": len(results),
             "results": results,
         }
+
+
+def maybe_compile_from_turn(
+    user_prompt: str,
+    tool_history: List[Dict[str, Any]],
+    *,
+    memory_store: Any = None,
+) -> Optional[RoutineSpec]:
+    """Learn-Once helper: compile a >=2 step verified turn when user asks to save/remember it as a routine."""
+    m = re.search(r"(?:save|remember)\s+(?:that|this)(?:\s+as)?\s+routine\s+([a-zA-Z0-9_\-\s]{2,48})", str(user_prompt or ""), re.IGNORECASE)
+    if not m:
+        return None
+    steps = [
+        {"tool": str(h.get("tool")), "args": dict(h.get("args") or {})}
+        for h in (tool_history or [])
+        if h.get("tool") and h.get("status", "success") == "success"
+    ]
+    if len(steps) < 2:
+        return None
+    return RoutineCompiler(memory_store=memory_store).compile_from_steps(m.group(1).strip(), steps)

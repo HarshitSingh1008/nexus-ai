@@ -54,7 +54,7 @@ def _wrap_subtitle_lines(draw: ImageDraw.ImageDraw, text: str, font: Any, max_wi
     words = str(text or "").split()
     lines: List[str] = []
     current = ""
-    while words and len(lines) < 2:
+    while words and len(lines) < 6:
         word = words.pop(0)
         candidate = f"{current} {word}".strip()
         if current and draw.textbbox((0, 0), candidate, font=font)[2] > max_width:
@@ -62,7 +62,7 @@ def _wrap_subtitle_lines(draw: ImageDraw.ImageDraw, text: str, font: Any, max_wi
             current = word
         else:
             current = candidate
-    if current and len(lines) < 2:
+    if current and len(lines) < 6:
         lines.append(current)
     if words and lines:
         line = lines[-1]
@@ -261,7 +261,7 @@ def render_fullscreen_overlay_bgra(
         opacity = 1.0
         if subtitle.get("is_final"):
             expires_at = float(subtitle.get("expires_at") or now)
-            opacity = max(0.0, min(1.0, (expires_at - now) / 2.5))
+            opacity = max(0.0, min(1.0, (expires_at - now) / 1.5))
         if opacity > 0.01:
             edge = _parse_hex_rgba(str(st.get("border_color") or "#38BDF8"), int(230 * opacity))
             text_col = _parse_hex_rgba(str(st.get("text_color") or "#F4F4F5"), int(250 * opacity))
@@ -270,14 +270,14 @@ def render_fullscreen_overlay_bgra(
             speaker = "YOU" if str(subtitle.get("speaker") or "").lower() == "user" else "NEXUS // VOICE"
             badge = str(subtitle.get("action_badge") or speaker)[:20].upper()
             badge_width = draw.textbbox((0, 0), badge, font=badge_font)[2]
-            max_pill_width = min(760, width - 32)
+            max_pill_width = min(900, width - 48)
             max_text_width = max(48, max_pill_width - badge_width - 52)
             lines = _wrap_subtitle_lines(draw, str(subtitle["text"]), subtitle_font, max_text_width)
             if lines:
                 text_width = max(draw.textbbox((0, 0), line, font=subtitle_font)[2] for line in lines)
                 pill_width = min(max_pill_width, text_width + badge_width + 48)
                 pill_height = 18 + 18 * len(lines)
-                left, top = (width - pill_width) // 2, height - pill_height - 34
+                left, top = (width - pill_width) // 2, height - pill_height - 58
                 draw.rounded_rectangle(
                     [left, top, left + pill_width, top + pill_height],
                     radius=10,

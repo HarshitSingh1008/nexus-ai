@@ -53,10 +53,15 @@ class OverlayCockpitMixin:
         live = getattr(self, "_live_session", None)
         verifier = getattr(live, "_verifier_task", None)
         verifier_active = verifier is not None and not verifier.done()
+        live_model = (
+            getattr(live, "_active_model", None)
+            or getattr(getattr(live, "config", None), "model", None)
+            or "gemini-live-1"
+        )
         active_engine = (
             "thinking_executor"
             if verifier_active or str(getattr(live, "_last_engine", "")).lower() == "thinking"
-            else "gemini-4-live"
+            else str(live_model)
         )
 
         key_pool_data: Dict[str, Any] = {

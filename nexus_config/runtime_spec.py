@@ -125,8 +125,8 @@ class LiveSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool = True
-    model: str = Field("gemini-4-live", min_length=1)
-    fallback_model: str = Field("gemini-3.8-live", min_length=1)
+    model: str = Field("gemini-live-1", min_length=1)
+    fallback_model: str = Field("gemini-4-live", min_length=1)
     voice: str = Field("Puck", min_length=1)
     thinking_level: Literal["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"] = "MINIMAL"
     affective_dialog: bool = False

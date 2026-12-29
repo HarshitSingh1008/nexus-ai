@@ -319,10 +319,10 @@ def _find_matching_shortcut(queries: List[str]) -> Optional[Path]:
 
 
 def _query_start_apps() -> List[Dict[str, str]]:
-    """Query installed Start Menu / UWP apps via Get-StartApps (cached 120s)."""
+    """Query installed Start Menu / UWP apps via Get-StartApps (cached 300s)."""
     global _STARTAPPS_CACHE
     now = time.monotonic()
-    if _STARTAPPS_CACHE[1] and (now - _STARTAPPS_CACHE[0]) < 120.0:
+    if _STARTAPPS_CACHE[1] and (now - _STARTAPPS_CACHE[0]) < 300.0:
         return _STARTAPPS_CACHE[1]
     if not sys.platform.startswith("win"):
         return []
@@ -331,7 +331,7 @@ def _query_start_apps() -> List[Dict[str, str]]:
             ["powershell", "-NoProfile", "-Command", "Get-StartApps | ConvertTo-Json -Compress"],
             capture_output=True,
             text=True,
-            timeout=4,
+            timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0 or not proc.stdout.strip():
@@ -364,6 +364,85 @@ def _find_matching_start_app(queries: List[str]) -> Optional[Dict[str, str]]:
             if nq in nn or (len(nn) >= 4 and nn in nq):
                 return entry
     return None
+
+_LOCAL_EXE_CACHE: Tuple[float, List[Tuple[str, Path]]] = (0.0, [])
+
+
+def _scan_local_appdata_exes() -> List[Tuple[str, Path]]:
+    """Scan %LOCALAPPDATA%\\Programs and %LOCALAPPDATA% (depth <= 2) for user-installed .exe files (cached 300s)."""
+    global _LOCAL_EXE_CACHE
+    now = time.monotonic()
+    if _LOCAL_EXE_CACHE[1] and (now - _LOCAL_EXE_CACHE[0]) < 300.0:
+        return _LOCAL_EXE_CACHE[1]
+    local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+    roots = [local_app / "Programs", local_app]
+    found: List[Tuple[str, Path]] = []
+    for root in roots:
+        if not str(root) or not root.exists():
+            continue
+        root_depth = len(root.parts)
+        for cur, dirs, files in os.walk(root):
+            cur_p = Path(cur)
+            if len(cur_p.parts) - root_depth >= 2:
+                dirs[:] = []
+            for fn in files:
+                if fn.lower().endswith(".exe") and "unins" not in fn.lower() and "update" not in fn.lower():
+                    p = cur_p / fn
+                    found.append((p.stem, p))
+    _LOCAL_EXE_CACHE = (now, found)
+    return found
+
+
+def _find_matching_local_exe(queries: List[str]) -> Optional[Path]:
+    """Match an app name against user-installed executables under %LOCALAPPDATA%."""
+    exes = _scan_local_appdata_exes()
+    norm_queries = [_normalize_app_token(q) for q in queries if _normalize_app_token(q)]
+    for stem, path in exes:
+        if _normalize_app_token(stem) in norm_queries:
+            return path
+    for stem, path in exes:
+        ns = _normalize_app_token(stem)
+        parent_ns = _normalize_app_token(path.parent.name)
+        for nq in norm_queries:
+            if nq == parent_ns or nq in ns or (len(ns) >= 4 and ns in nq):
+                return path
+    return None
+
+
+def discover_windows_app(queries: Any) -> Optional[Dict[str, str]]:
+    """Discover a Windows app via Start Menu shortcuts, Get-StartApps (MSIX/Store), or %LOCALAPPDATA%."""
+    q_list = [queries] if isinstance(queries, str) else list(queries or [])
+    shortcut = _find_matching_shortcut(q_list)
+    if shortcut is not None:
+        return {"kind": "shortcut", "target": str(shortcut), "label": shortcut.name}
+    start_app = _find_matching_start_app(q_list)
+    if start_app is not None:
+        return {"kind": "appsfolder", "target": start_app["AppID"], "label": start_app["Name"]}
+    local_exe = _find_matching_local_exe(q_list)
+    if local_exe is not None:
+        return {"kind": "local_exe", "target": str(local_exe), "label": local_exe.name}
+    return None
+
+
+def _build_chrome_launch_args(launch_args: List[str], isolated: bool = False, name_lower: str = "chrome") -> List[str]:
+    """Return browser launch args; only inject isolated temp CDP profile when isolated=True."""
+    out = list(launch_args or [])
+    if isolated and name_lower in ("chrome", "edge") and not any("--remote-debugging-port" in a for a in out):
+        try:
+            from nexus_tools.browser_cdp import get_cdp_port, list_tabs
+            if list_tabs() is None:
+                prof_dir = Path(os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))) / "NexusAI" / ("EdgeProfile" if name_lower == "edge" else "ChromeProfile")
+                prof_dir.mkdir(parents=True, exist_ok=True)
+                out = [
+                    *out,
+                    f"--remote-debugging-port={get_cdp_port()}",
+                    f"--user-data-dir={prof_dir}",
+                    "--no-first-run",
+                ]
+        except Exception:
+            pass
+    return out
+
 
 # Known paths for common apps (Windows)
 KNOWN_PATHS: Dict[str, List[str]] = {
@@ -551,7 +630,7 @@ def _launch_via_shell_start(app_name: str) -> bool:
 
 # ─── Main Tool ────────────────────────────────────────────────────────────────
 
-def open_application(name: str, args: Optional[List[str]] = None) -> str:
+def open_application(name: str, args: Optional[List[str]] = None, isolated: bool = False) -> str:
     """
     Launch a desktop application by name and verify it opened.
     
@@ -702,24 +781,33 @@ def open_application(name: str, args: Optional[List[str]] = None) -> str:
         
         # Strategy 2: Known absolute paths
         if not launch_success:
-            if name_lower in ("chrome", "edge") and not any("--remote-debugging-port" in a for a in launch_args):
+            if name_lower in ("chrome", "edge") and not isolated and not launch_args:
                 try:
-                    from nexus_tools.browser_cdp import get_cdp_port, list_tabs
-                    cfg_p = Path(os.path.expanduser("~")) / ".nexus_ai" / "overlay_config.json"
-                    auto_cdp = True
-                    if cfg_p.exists():
-                        auto_cdp = json.loads(cfg_p.read_text(encoding="utf-8")).get("browser_cdp_auto_launch", True) is not False
-                    if auto_cdp and list_tabs() is None:
-                        prof_dir = Path(os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))) / "NexusAI" / ("EdgeProfile" if name_lower == "edge" else "ChromeProfile")
-                        prof_dir.mkdir(parents=True, exist_ok=True)
-                        launch_args = [
-                            *launch_args,
-                            f"--remote-debugging-port={get_cdp_port()}",
-                            f"--user-data-dir={prof_dir}",
-                            "--no-first-run",
-                        ]
+                    import pygetwindow as gw
+                    tok = "chrome" if name_lower == "chrome" else "edge"
+                    for win in gw.getAllWindows():
+                        wt = str(getattr(win, "title", "") or "")
+                        if tok in wt.lower() and getattr(win, "visible", True):
+                            try:
+                                if getattr(win, "isMinimized", False):
+                                    win.restore()
+                                win.activate()
+                            except Exception:
+                                pass
+                            return json.dumps({
+                                "success": True,
+                                "result": f"Focused existing real {name_lower} window: {wt}",
+                                "error": None,
+                                "verified": True,
+                                "verification_detail": "Focused existing real browser window",
+                                "launch_method": "focus_existing",
+                                "window_focus_verified": True,
+                                "pid": None,
+                                "duration_ms": round((time.perf_counter() - start_time) * 1000, 1),
+                            })
                 except Exception:
                     pass
+            launch_args = _build_chrome_launch_args(launch_args, isolated=isolated, name_lower=name_lower)
             for exe in alias.get("executables", []):
                 for path in KNOWN_PATHS.get(exe, []):
                     if Path(path).exists():
@@ -793,28 +881,36 @@ def open_application(name: str, args: Optional[List[str]] = None) -> str:
                 launch_success = True
                 launch_method = f"popen:{path}"
 
-    # Universal Windows shortcut (.lnk/.url) + Get-StartApps (shell:AppsFolder) fallback
+    # Universal Windows shortcut (.lnk/.url) + Get-StartApps (shell:AppsFolder) + %LOCALAPPDATA% fallback
     is_shortcut_launch = launch_method.startswith(("shortcut:", "appsfolder:"))
     if not launch_success and sys.platform.startswith("win"):
         candidate_queries = [raw_name, name_lower]
         if alias:
             candidate_queries.extend(alias.get("start_menu_names", []))
-        shortcut_path = _find_matching_shortcut(candidate_queries)
-        if shortcut_path is not None:
-            tried_methods.append(f"shortcut:{shortcut_path.name}")
-            if _launch_via_os_startfile(str(shortcut_path)):
-                launch_success = True
-                is_shortcut_launch = True
-                launch_method = f"shortcut:{shortcut_path.name}"
-        if not launch_success:
-            start_app = _find_matching_start_app(candidate_queries)
-            if start_app is not None:
-                app_id = start_app["AppID"]
-                tried_methods.append(f"appsfolder:{app_id}")
-                if _launch_via_os_startfile(f"shell:AppsFolder\\{app_id}"):
+        discovered = discover_windows_app(candidate_queries)
+        if discovered is not None:
+            dkind, dtarget, dlabel = discovered["kind"], discovered["target"], discovered["label"]
+            if dkind == "shortcut":
+                tried_methods.append(f"shortcut:{dlabel}")
+                if _launch_via_os_startfile(dtarget):
                     launch_success = True
                     is_shortcut_launch = True
-                    launch_method = f"appsfolder:{app_id}"
+                    launch_method = f"shortcut:{dlabel}"
+            elif dkind == "appsfolder":
+                tried_methods.append(f"appsfolder:{dtarget}")
+                pid = _launch_via_popen_detached(["explorer.exe", f"shell:AppsFolder\\{dtarget}"])
+                if pid or _launch_via_os_startfile(f"shell:AppsFolder\\{dtarget}"):
+                    launched_pid = pid
+                    launch_success = True
+                    is_shortcut_launch = True
+                    launch_method = f"appsfolder:{dtarget}"
+            elif dkind == "local_exe":
+                tried_methods.append(f"local_exe:{dtarget}")
+                pid = _launch_via_popen_detached([dtarget, *launch_args])
+                if pid:
+                    launched_pid = pid
+                    launch_success = True
+                    launch_method = f"local_exe:{dtarget}"
         if not launch_success and not alias and _launch_via_os_startfile(name_lower):
             launch_success = True
             launch_method = f"startfile:{name_lower}"

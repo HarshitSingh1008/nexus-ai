@@ -10,11 +10,12 @@ Upgrade #4: Undo integration, verified/post_state, apply_patch fix.
 """
 
 import json
+import os
 import shutil
 import logging
 import time
 from pathlib import Path
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 
 from nexus_brain.action_policy import get_undo_journal
 
@@ -83,6 +84,34 @@ def _verify_path(p: Path, expected_exists: bool = True) -> Dict[str, Any]:
         }
 
 
+def _resolve_user_desktop() -> Path:
+    """Return the user's writable Windows Desktop directory (OneDrive Desktop if active, else ~/Desktop)."""
+    onedrive_desktop = Path.home() / "OneDrive" / "Desktop"
+    if onedrive_desktop.is_dir():
+        return onedrive_desktop
+    return Path.home() / "Desktop"
+
+
+def _normalize_requested_path(raw_path: str) -> Tuple[str, Optional[str]]:
+    """Redirect Public Desktop or relative Desktop/~/Desktop paths to the writable user Desktop."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        return cleaned, None
+    norm = cleaned.replace("/", "\\")
+    low = norm.lower()
+    public_root = (os.environ.get("PUBLIC", r"C:\Users\Public").rstrip("\\") + r"\desktop").lower()
+    for prefix in (public_root + "\\", r"~\desktop\\", r"~/desktop/".replace("/", "\\"), "desktop\\"):
+        if low.startswith(prefix):
+            rel = norm[len(prefix):].lstrip("\\/")
+            target = _resolve_user_desktop() / rel if rel else _resolve_user_desktop()
+            return str(target), cleaned
+    if low in (public_root, r"~\desktop", "desktop"):
+        return str(_resolve_user_desktop()), cleaned
+    if cleaned.startswith("~"):
+        return os.path.expanduser(cleaned), None
+    return cleaned, None
+
+
 def file_manager(
     operation: str,
     path: str = "",
@@ -93,6 +122,9 @@ def file_manager(
     recursive: bool = False,
     patch_text: Optional[str] = None,
     text: Optional[str] = None,
+    file_path: Optional[str] = None,
+    filepath: Optional[str] = None,
+    target_path: Optional[str] = None,
 ) -> str:
     """
     Perform file and directory operations with safety validation.
@@ -132,13 +164,20 @@ def file_manager(
     
     try:
         undo_journal = get_undo_journal()
-        
+
+        if not str(path or "").strip() and operation not in ("copy", "move", "undo", "undo_history"):
+            path = str(destination or file_path or filepath or target_path or "").strip()
+
+        path, redirected_from = _normalize_requested_path(path)
+        op_norm = "write" if operation == "create" else operation
+
         # Validate path
-        path_err = _validate_path(path, must_exist=(operation not in ("write", "mkdir", "undo", "undo_history")))
+        path_err = _validate_path(path, must_exist=(op_norm not in ("write", "append", "mkdir", "undo", "undo_history")))
         if path_err:
             return json.dumps({"success": False, "result": None, "error": path_err, "verified": False, "post_state": {}})
-        
+
         p = Path(path).resolve()
+        operation = op_norm
 
         if operation == "apply_patch":
             if not patch_text:
@@ -236,28 +275,35 @@ def file_manager(
                         "verified": False, "post_state": {}
                     })
         
-        # ── WRITE ────────────────────────────────────────────────────────────
-        elif operation == "write":
+        # ── WRITE / APPEND ───────────────────────────────────────────────────
+        elif operation in ("write", "append"):
             effective_content = content if content is not None else text
             if effective_content is None:
                 return json.dumps({"success": False, "result": None, "error": "No content provided for write operation", "verified": False, "post_state": {}})
             content = effective_content
-            
+
             # Snapshot before write (for undo)
             created = not p.exists()
-            snapshot_id = undo_journal.snapshot_file(p, "file_manager", "write", f"Write {p.name}", created=created)
-            
+            snapshot_id = undo_journal.snapshot_file(p, "file_manager", operation, f"{operation.title()} {p.name}", created=created)
+
             try:
                 p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(content, encoding=encoding)
+                if operation == "append" and p.exists():
+                    with p.open("a", encoding=encoding) as fh:
+                        fh.write(content)
+                else:
+                    p.write_text(content, encoding=encoding)
                 try:
                     from nexus_tools.live_sandbox import get_live_sandbox
                     get_live_sandbox().notify_reload(str(p))
                 except Exception:
                     pass
+                note = f" (redirected from {redirected_from})" if redirected_from else ""
                 return json.dumps({
                     "success": True,
-                    "result": f"Written {len(content)} bytes to {path}",
+                    "result": f"Written {len(content)} bytes to {p}{note}",
+                    "actual_path": str(p),
+                    **({"redirected_from": redirected_from} if redirected_from else {}),
                     "error": None,
                     "verified": True,
                     "post_state": _verify_path(p)["post_state"],

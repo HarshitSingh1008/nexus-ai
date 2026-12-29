@@ -473,3 +473,21 @@ def handle_batch_action(
         "post_state": {"completed_steps": len(completed)},
         "evidence": {"foreground_verified": True},
     }
+
+
+def cursor_hint(kind: str, x: int = 0, y: int = 0, x2: int = 0, y2: int = 0, direction: str = "down") -> None:
+    """Emit a lightweight non-blocking Skydive cursor cue for desktop automation actions."""
+    try:
+        from nexus_ui.agent_cursor import get_agent_cursor
+        c = get_agent_cursor()
+        if kind == "type":
+            px, py = c.last_click_px or c._last_pos
+            c.show_typing_anchor(int(px), int(py))
+        elif kind == "move":
+            c.show_move(int(x), int(y))
+        elif kind == "drag":
+            c.show_drag(int(x), int(y), int(x2), int(y2))
+        elif kind == "scroll":
+            c.show_scroll(int(x), int(y), direction)
+    except Exception:
+        pass

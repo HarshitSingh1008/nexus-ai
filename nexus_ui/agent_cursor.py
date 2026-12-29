@@ -271,6 +271,10 @@ class AgentCursor:
     def show_reply_caption(self, text: str, duration_s: float = 6.0) -> None:
         self.show_thought_pill(text, duration_s=duration_s)
 
+    def prewarm(self) -> bool:
+        """Pre-create the layered cursor/overlay HWNDs so the first action glides immediately."""
+        return self._ensure_thread()
+
     def set_subtitle(
         self,
         speaker: str,
@@ -278,19 +282,32 @@ class AgentCursor:
         *,
         action_badge: str = "",
         is_final: bool = False,
+        reset: bool = False,
     ) -> None:
-        """Show a short spoken subtitle in the capture-excluded native overlay."""
-        text = str(text or "").strip()
-        if not text:
+        """Show a multi-line spoken subtitle in the capture-excluded native overlay."""
+        raw_text = str(text or "")
+        if not raw_text.strip():
             return
         now = time.time()
+        spk = str(speaker or "nexus")
         with self._lock:
+            prev = self._subtitle
+            if (
+                not reset
+                and prev is not None
+                and prev.get("speaker") == spk
+                and not prev.get("is_final")
+                and float(prev.get("expires_at") or 0.0) > now
+            ):
+                combined = (str(prev.get("text") or "") + raw_text)[:1200]
+            else:
+                combined = (raw_text.strip() if is_final else raw_text.lstrip())[:1200]
             self._subtitle = {
-                "speaker": str(speaker or "nexus"),
-                "text": text[:1000],
-                "action_badge": str(action_badge or "")[:20],
+                "speaker": spk,
+                "text": combined,
+                "action_badge": str(action_badge or prev.get("action_badge", "") if (not reset and prev) else action_badge)[:20],
                 "is_final": bool(is_final),
-                "expires_at": now + (2.5 if is_final else 6.0),
+                "expires_at": now + (9.5 if is_final else 8.0),
             }
         if self._ensure_thread():
             self._cmd_q.put({"cmd": "refresh"})
@@ -475,32 +492,39 @@ class AgentCursor:
 
         ex_style = _WS_EX_LAYERED | _WS_EX_TRANSPARENT | _WS_EX_TOPMOST | _WS_EX_NOACTIVATE | _WS_EX_TOOLWINDOW
         hwnd = user32.CreateWindowExW(ex_style, cls_name, "NexusAgentCursor", _WS_POPUP, 0, 0, _CANVAS_W, _CANVAS_H, None, None, hinst, None)
+        hwnd_cursor = user32.CreateWindowExW(ex_style, cls_name, "NexusSkydivePointer", _WS_POPUP, 0, 0, _CANVAS_W, _CANVAS_H, None, None, hinst, None)
         if not hwnd:
+            if hwnd_cursor:
+                user32.DestroyWindow(hwnd_cursor)
             user32.UnregisterClassW(cls_name, hinst)
             _ACTIVE_WNDPROCS.pop(id(self), None)
             self._running = False
             return
         self._hwnd = hwnd
-        try:
-            user32.SetWindowDisplayAffinity(hwnd, _WDA_EXCLUDEFROMCAPTURE)
-        except Exception:
-            pass
+        for h_target in (hwnd, hwnd_cursor):
+            if h_target:
+                try:
+                    user32.SetWindowDisplayAffinity(h_target, _WDA_EXCLUDEFROMCAPTURE)
+                except Exception:
+                    pass
 
         hdc_screen = user32.GetDC(None)
         hdc_mem = gdi32.CreateCompatibleDC(hdc_screen) if hdc_screen else None
+        hdc_cur = gdi32.CreateCompatibleDC(hdc_screen) if hdc_screen else None
         dib_state: Dict[str, Any] = {"w": 0, "h": 0, "hbmp": None, "old": None, "bits": ctypes.c_void_p()}
+        cur_dib: Dict[str, Any] = {"w": 0, "h": 0, "hbmp": None, "old": None, "bits": ctypes.c_void_p()}
 
-        def _ensure_dib(tw: int, th: int) -> bool:
-            if not hdc_screen or not hdc_mem:
+        def _ensure_dib_target(target_dib: Dict[str, Any], target_hdc: Any, tw: int, th: int) -> bool:
+            if not hdc_screen or not target_hdc:
                 return False
-            if dib_state["w"] == tw and dib_state["h"] == th and dib_state["hbmp"] and dib_state["bits"].value:
+            if target_dib["w"] == tw and target_dib["h"] == th and target_dib["hbmp"] and target_dib["bits"].value:
                 return True
-            if dib_state["old"] and hdc_mem:
-                gdi32.SelectObject(hdc_mem, dib_state["old"])
-                dib_state["old"] = None
-            if dib_state["hbmp"]:
-                gdi32.DeleteObject(dib_state["hbmp"])
-                dib_state["hbmp"] = None
+            if target_dib["old"] and target_hdc:
+                gdi32.SelectObject(target_hdc, target_dib["old"])
+                target_dib["old"] = None
+            if target_dib["hbmp"]:
+                gdi32.DeleteObject(target_dib["hbmp"])
+                target_dib["hbmp"] = None
             bmi = _BITMAPINFO()
             bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
             bmi.bmiHeader.biWidth = tw
@@ -508,72 +532,76 @@ class AgentCursor:
             bmi.bmiHeader.biPlanes = 1
             bmi.bmiHeader.biBitCount = 32
             bits = ctypes.c_void_p()
-            hbmp = gdi32.CreateDIBSection(hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+            hbmp = gdi32.CreateDIBSection(target_hdc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
             if not hbmp or not bits.value:
                 if hbmp:
                     gdi32.DeleteObject(hbmp)
                 return False
-            dib_state.update({"w": tw, "h": th, "hbmp": hbmp, "old": gdi32.SelectObject(hdc_mem, hbmp), "bits": bits})
+            target_dib.update({"w": tw, "h": th, "hbmp": hbmp, "old": gdi32.SelectObject(target_hdc, hbmp), "bits": bits})
             return True
+
+        def _paint_overlay() -> None:
+            if not self._running or not hwnd or not user32.IsWindow(hwnd):
+                return
+            if not self._has_fullscreen_layers():
+                user32.ShowWindow(hwnd, _SW_HIDE)
+                return
+            accent = self._ctrl.accent_hex()
+            tw = max(320, int(user32.GetSystemMetrics(0) or 1920))
+            th = max(240, int(user32.GetSystemMetrics(1) or 1080))
+            if not _ensure_dib_target(dib_state, hdc_mem, tw, th):
+                return
+            with self._lock:
+                anns = list(self._annotations)
+                border = self._active_border
+                bcol = str(self._style.get("border_color") or accent)
+                cap = dict(self._caption) if self._caption else None
+                sub = dict(self._subtitle) if self._subtitle else None
+                st = dict(self._style)
+                ban = dict(self._banner) if self._banner else None
+            hov_idx = None
+            try:
+                pt = wt.POINT()
+                if user32.GetCursorPos(ctypes.byref(pt)):
+                    hov_idx = hit_test_annotation_hover(pt.x, pt.y, anns)
+            except Exception:
+                pass
+            raw = render_fullscreen_overlay_bgra(
+                tw, th, cursor_pos=None, annotations=anns, hovered_ann_idx=hov_idx,
+                active_border=border, border_color=bcol, caption=cap, subtitle=sub, style=st, banner=ban,
+            )
+            ctypes.memmove(dib_state["bits"].value, raw, len(raw))
+            pt_dst, pt_src, sz = _POINT(0, 0), _POINT(0, 0), _SIZE(tw, th)
+            blend = _BLENDFUNCTION(_AC_SRC_OVER, 0, 255, _AC_SRC_ALPHA)
+            user32.UpdateLayeredWindow(hwnd, hdc_screen, ctypes.byref(pt_dst), ctypes.byref(sz), hdc_mem, ctypes.byref(pt_src), 0, ctypes.byref(blend), _ULW_ALPHA)
+            user32.ShowWindow(hwnd, _SW_SHOWNOACTIVATE)
 
         def _paint(
             x: Optional[int], y: Optional[int], ring_progress: float = 0.0, status: str = "ok",
             label: str = "", opacity: float = 1.0, scale: float = 1.0, scroll_dir: str = "",
             drag_start: Optional[Tuple[int, int]] = None,
         ) -> None:
-            if not self._running or not hwnd or not user32.IsWindow(hwnd):
+            target_h = hwnd_cursor if (hwnd_cursor and user32.IsWindow(hwnd_cursor)) else hwnd
+            if not self._running or not target_h or not user32.IsWindow(target_h):
+                return
+            if x is None or y is None or opacity <= 0.01 or not _ensure_dib_target(cur_dib, hdc_cur, _CANVAS_W, _CANVAS_H):
                 return
             accent = self._ctrl.accent_hex()
-            full = self._has_fullscreen_layers()
-            if full:
-                tw = max(320, int(user32.GetSystemMetrics(0) or 1920))
-                th = max(240, int(user32.GetSystemMetrics(1) or 1080))
-                if not _ensure_dib(tw, th):
-                    return
-                with self._lock:
-                    anns = list(self._annotations)
-                    border = self._active_border
-                    bcol = str(self._style.get("border_color") or accent)
-                    cap = dict(self._caption) if self._caption else None
-                    sub = dict(self._subtitle) if self._subtitle else None
-                    st = dict(self._style)
-                    ban = dict(self._banner) if self._banner else None
-                hov_idx = None
-                try:
-                    pt = wt.POINT()
-                    if user32.GetCursorPos(ctypes.byref(pt)):
-                        hov_idx = hit_test_annotation_hover(pt.x, pt.y, anns)
-                except Exception:
-                    pass
-                cpos = (int(x), int(y)) if (x is not None and y is not None and opacity > 0.01) else None
-                raw = render_fullscreen_overlay_bgra(
-                    tw, th, cursor_pos=cpos, cursor_status=status, cursor_label=label,
-                    ring_progress=ring_progress, cursor_opacity=opacity, cursor_scale=scale,
-                    cursor_accent=accent, scroll_dir=scroll_dir, drag_start=drag_start,
-                    annotations=anns, hovered_ann_idx=hov_idx, active_border=border,
-                    border_color=bcol, caption=cap, subtitle=sub, style=st, banner=ban,
-                )
-                pt_dst = _POINT(0, 0)
-                sz = _SIZE(tw, th)
-            else:
-                if x is None or y is None or opacity <= 0.01 or not _ensure_dib(_CANVAS_W, _CANVAS_H):
-                    return
-                raw = render_cursor_bgra(
-                    _CANVAS_W, _CANVAS_H, _HOTSPOT_X, _HOTSPOT_Y, ring_progress=ring_progress,
-                    status=status, label=label, opacity=opacity, scale=scale,
-                    accent_color=accent, scroll_dir=scroll_dir,
-                )
-                pt_dst = _POINT(int(x) - _HOTSPOT_X, int(y) - _HOTSPOT_Y)
-                sz = _SIZE(_CANVAS_W, _CANVAS_H)
-
+            raw = render_cursor_bgra(
+                _CANVAS_W, _CANVAS_H, _HOTSPOT_X, _HOTSPOT_Y, ring_progress=ring_progress,
+                status=status, label=label, opacity=opacity, scale=scale,
+                accent_color=accent, scroll_dir=scroll_dir,
+            )
             self._last_raw_buf = raw
-            ctypes.memmove(dib_state["bits"].value, raw, len(raw))
-            pt_src = _POINT(0, 0)
+            ctypes.memmove(cur_dib["bits"].value, raw, len(raw))
+            pt_dst = _POINT(int(x) - _HOTSPOT_X, int(y) - _HOTSPOT_Y)
+            pt_src, sz = _POINT(0, 0), _SIZE(_CANVAS_W, _CANVAS_H)
             blend = _BLENDFUNCTION(_AC_SRC_OVER, 0, 255, _AC_SRC_ALPHA)
-            user32.UpdateLayeredWindow(hwnd, hdc_screen, ctypes.byref(pt_dst), ctypes.byref(sz), hdc_mem, ctypes.byref(pt_src), 0, ctypes.byref(blend), _ULW_ALPHA)
-            user32.ShowWindow(hwnd, _SW_SHOWNOACTIVATE)
+            user32.UpdateLayeredWindow(target_h, hdc_screen, ctypes.byref(pt_dst), ctypes.byref(sz), hdc_cur, ctypes.byref(pt_src), 0, ctypes.byref(blend), _ULW_ALPHA)
+            user32.ShowWindow(target_h, _SW_SHOWNOACTIVATE)
 
         last_active_at = 0.0
+        last_overlay_paint = 0.0
         visible = False
         msg = wt.MSG()
         try:
@@ -585,12 +613,18 @@ class AgentCursor:
                     item = self._cmd_q.get(timeout=0.05)
                 except queue.Empty:
                     snap = self._ctrl.tick()
-                    if self._has_fullscreen_layers():
-                        _paint(self._last_pos[0] if visible else None, self._last_pos[1] if visible else None, opacity=snap.alpha, label=snap.label)
-                    elif visible:
-                        if snap.state == "idle" or (time.monotonic() - last_active_at) > 2.1:
+                    now_m = time.monotonic()
+                    if self._has_fullscreen_layers() and (now_m - last_overlay_paint) >= 0.2:
+                        _paint_overlay()
+                        last_overlay_paint = now_m
+                    elif not self._has_fullscreen_layers() and (now_m - last_overlay_paint) >= 0.2:
+                        user32.ShowWindow(hwnd, _SW_HIDE)
+                        last_overlay_paint = now_m
+                    if visible:
+                        if snap.state == "idle" or (now_m - last_active_at) > 2.1:
                             self._ctrl.hard_stop()
-                            user32.ShowWindow(hwnd, _SW_HIDE)
+                            if hwnd_cursor:
+                                user32.ShowWindow(hwnd_cursor, _SW_HIDE)
                             visible = False
                         elif snap.state in ("dwell", "fade_out", "paused_yield"):
                             _paint(self._last_pos[0], self._last_pos[1], opacity=snap.alpha, label=snap.label)
@@ -600,14 +634,12 @@ class AgentCursor:
                 cmd = item.get("cmd")
                 if cmd == "hide":
                     self._ctrl.hard_stop()
-                    user32.ShowWindow(hwnd, _SW_HIDE)
+                    if hwnd_cursor:
+                        user32.ShowWindow(hwnd_cursor, _SW_HIDE)
                     visible = False
                 elif cmd == "refresh":
-                    if self._has_fullscreen_layers():
-                        _paint(self._last_pos[0] if visible else None, self._last_pos[1] if visible else None)
-                    else:
-                        user32.ShowWindow(hwnd, _SW_HIDE)
-                        visible = False
+                    _paint_overlay()
+                    last_overlay_paint = time.monotonic()
                 elif cmd == "move":
                     tx, ty = item["x"], item["y"]
                     lbl = str(item.get("label") or "Pointing")
@@ -670,16 +702,18 @@ class AgentCursor:
                     visible, last_active_at = True, time.monotonic()
         finally:
             try:
-                if dib_state["old"] and hdc_mem:
-                    gdi32.SelectObject(hdc_mem, dib_state["old"])
-                if dib_state["hbmp"]:
-                    gdi32.DeleteObject(dib_state["hbmp"])
-                if hdc_mem:
-                    gdi32.DeleteDC(hdc_mem)
+                for td, th in ((dib_state, hdc_mem), (cur_dib, hdc_cur)):
+                    if td["old"] and th:
+                        gdi32.SelectObject(th, td["old"])
+                    if td["hbmp"]:
+                        gdi32.DeleteObject(td["hbmp"])
+                    if th:
+                        gdi32.DeleteDC(th)
                 if hdc_screen:
                     user32.ReleaseDC(None, hdc_screen)
-                if hwnd and user32.IsWindow(hwnd):
-                    user32.DestroyWindow(hwnd)
+                for hw in (hwnd_cursor, hwnd):
+                    if hw and user32.IsWindow(hw):
+                        user32.DestroyWindow(hw)
                 user32.UnregisterClassW(cls_name, hinst)
             except Exception:
                 pass

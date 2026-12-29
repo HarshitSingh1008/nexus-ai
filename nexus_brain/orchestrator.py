@@ -473,6 +473,12 @@ class AgentOrchestrator:
             )
             self._current_request_id = request_id
 
+            from nexus_brain.fast_path_router import try_fast_path
+            fp = await try_fast_path(cleaned_input)
+            if fp is not None:
+                state.update({"route_tier": "fast_path", "final_response": fp["text"], "intent": fp["tool"], "llm_calls": 0})
+                return state
+
             # 3-Tier Fast Routing: Chat-Only -> Deterministic/Reflex -> Full ReAct Planner
             tier, tool_name, tool_args = route_request(cleaned_input)
             tracer.mark("routed", tier=tier.value)

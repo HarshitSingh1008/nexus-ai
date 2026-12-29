@@ -445,7 +445,7 @@ class OverlayControlMixin:
         from pathlib import Path
         from nexus_brain.live_audio_output import LiveAudioOutput, list_output_devices, select_best_output_device
 
-        cfg_path = Path("overlay_config.json")
+        cfg_path = Path.home() / ".nexus_ai" / "overlay_config.json"
         def _read_cfg() -> Dict[str, Any]:
             try:
                 return json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}

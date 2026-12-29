@@ -258,7 +258,7 @@ class LLMProvidersMixin:
         if keys.get("OPENAI_API_KEY"):
             available["openai"] = ("openai", "gpt-4o-mini")
         if keys.get("GEMINI_API_KEY") or keys.get("GOOGLE_API_KEY"):
-            available["google"] = ("google", "gemini-2.5-flash")
+            available["google"] = ("google", "gemini-helium")
         if keys.get("ANTHROPIC_API_KEY"):
             available["anthropic"] = ("anthropic", "claude-sonnet-4-5")
 

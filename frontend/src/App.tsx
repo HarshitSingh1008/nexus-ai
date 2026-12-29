@@ -34,7 +34,7 @@ declare global {
 const PREVIEW_TELEMETRY: SystemTelemetry = {
   type: 'system_telemetry',
   brain_state: 'STANDBY',
-  active_engine: 'gemini-4-live',
+  active_engine: 'gemini-live-1',
   key_pool: {
     active_slot: 1,
     total_slots: 2,

@@ -73,6 +73,8 @@ class TaskKernel:
                 _OVERLAY_INTEGRATION_CACHE = get_overlay_integration()
             integration = _OVERLAY_INTEGRATION_CACHE
             ws = getattr(integration, "_ws_server", None)
+            if ws and hasattr(ws, "send_layers_snapshot"):
+                ws.send_layers_snapshot(self.list_layers(include_finished=True))
             if ws and hasattr(ws, "send_json"):
                 ws.send_json(payload)
             elif ws and hasattr(ws, "_enqueue"):
@@ -85,6 +87,22 @@ class TaskKernel:
             self.memory.log_session_event("task", json.dumps({"task_id": task_id, **event}, ensure_ascii=False))
         except Exception:
             pass
+
+    def spawn_headless_thinking_layer(
+        self,
+        title: str,
+        prompt: str,
+        *,
+        vision_enabled: bool = False,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Spawn a non-blocking headless ThinkingExecutor background layer on TaskKernel."""
+        async def _bg_worker(_meta: Dict[str, Any]) -> Dict[str, Any]:
+            from nexus_brain.thinking_executor import ThinkingExecutor
+            res = await ThinkingExecutor().run(prompt, vision_enabled=vision_enabled)
+            return {"summary": str(res.get("text") or "Completed")[:400], **res}
+
+        return self.spawn_layer(title, ResourceType.HEADLESS, _bg_worker, metadata=metadata)
 
     def spawn_layer(
         self,

@@ -102,7 +102,7 @@ def test_system_telemetry_contains_live_fields_without_secret_values(monkeypatch
 
     assert result["type"] == "system_telemetry"
     assert result["brain_state"] == "THINKING"
-    assert result["active_engine"] == "gemini-4-live"
+    assert result["active_engine"] == "gemini-live-1"
     assert result["key_pool"] == {
         "active_slot": 2,
         "total_slots": 2,

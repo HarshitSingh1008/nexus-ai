@@ -84,8 +84,8 @@ target_app_masking = true
 
 [live]
 enabled = true
-model = "gemini-4-live"
-fallback_model = "gemini-3.8-live"
+model = "gemini-live-1"
+fallback_model = "gemini-4-live"
 voice = "Puck"
 thinking_level = "MINIMAL"
 affective_dialog = false

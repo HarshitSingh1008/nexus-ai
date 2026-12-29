@@ -12,7 +12,8 @@ from nexus_tools import screen_probe as _sp
 from nexus_tools.automation_guard import guard_arm, guard_check_abort, guard_check_yield, guard_disarm  # noqa: F401
 from nexus_tools.win_driver import UIPIBlockedError, clipboard_copy, clipboard_read, clipboard_write, hold_key, press_key, release_key, resolve_screen_coords, win32_move
 from nexus_tools.win_driver.errors import UserTakeoverError, check_target_uipi_elevated
-from nexus_tools.win_driver.creative_actions import handle_annotate, handle_batch_action, handle_draw_path, handle_key_hold, handle_physical_click, handle_set_overlay_style
+from nexus_tools.win_driver.action_verifier import capture_action_snapshot, compute_action_diff, wait_for_editable_focus
+from nexus_tools.win_driver.creative_actions import cursor_hint as _cursor_hint, handle_annotate, handle_batch_action, handle_draw_path, handle_key_hold, handle_physical_click, handle_set_overlay_style
 from nexus_tools.win_driver.uia_actions import _verify_foreground_window, build_da_response, check_browser_hotkey_safety, dispatch_window_action, ensure_target_window_focus, handle_click_control, handle_click_element, handle_click_mark, handle_dry_run, handle_elements, handle_paste_action, handle_scroll_action, handle_type_action, handle_type_element
 from nexus_tools.win_driver.vision import locate_on_screen, take_screenshot
 
@@ -156,6 +157,7 @@ def desktop_automation(
             if action == "elements":
                 result, verified, post_state = handle_elements(app)
             elif action in ("click_element", "click_mark", "click_control", "type_element", "click", "double_click", "right_click"):
+                pre_snap = capture_action_snapshot(x, y) if action in ("click", "click_mark", "click_control", "double_click") else None
                 if action == "click_element":
                     out = handle_click_element(target, text, app, control_mode, clicks, button)
                 elif action == "click_mark":
@@ -169,9 +171,14 @@ def desktop_automation(
                 if not out.get("success"):
                     return json.dumps(out)
                 result, verified, post_state = out["result"], bool(out.get("verified")), out.get("post_state", {})
+                if pre_snap is not None:
+                    post_state["action_diff"] = compute_action_diff(pre_snap, capture_action_snapshot(x, y))
             elif action == "type":
                 if not text:
                     return _err("Text required for type action")
+                if not app and not window_title:
+                    wait_for_editable_focus()
+                _cursor_hint("type")
                 if clear_first and not app and not window_title:
                     from nexus_tools.browser_cdp import cdp_available_for_foreground, cdp_type
                     if cdp_available_for_foreground():
@@ -236,6 +243,7 @@ def desktop_automation(
                 if x is None or y is None or control_mode != "drive":
                     return _err("x, y and drive mode required for move action")
                 mx, my = resolve_screen_coords(x, y, coord_space=coord_space)
+                _cursor_hint("move", mx, my)
                 win32_move(mx, my, duration=duration)
                 result, verified, post_state = f"Moved to ({mx}, {my})", True, {"x": mx, "y": my}
             elif action == "drag":
@@ -246,6 +254,7 @@ def desktop_automation(
                 if sx is not None and sy is not None and ex is not None and ey is not None:
                     sx, sy = resolve_screen_coords(sx, sy, coord_space=coord_space)
                     ex, ey = resolve_screen_coords(ex, ey, coord_space=coord_space)
+                    _cursor_hint("drag", int(sx), int(sy), int(ex), int(ey))
                     try:
                         _sp.win32_drag(int(sx), int(sy), int(ex), int(ey), button=button, duration_ms=duration_ms or int(float(duration or 0.3) * 1000))
                     except UserTakeoverError as ut_err:
@@ -262,6 +271,7 @@ def desktop_automation(
                 else:
                     return _err("start_x/start_y/end_x/end_y (or x/y) required for drag action")
             elif action == "scroll":
+                _cursor_hint("scroll", *(resolve_screen_coords(x, y, coord_space=coord_space) if (x is not None and y is not None) else (0, 0)), direction=("up" if int(scroll_amount or 0) > 0 else "down"))
                 out = handle_scroll_action(scroll_amount, x, y, coord_space=coord_space)
                 result, verified, post_state = out["result"], bool(out.get("verified")), out.get("post_state", {})
             elif action == "wait":

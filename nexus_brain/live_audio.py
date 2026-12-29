@@ -205,7 +205,10 @@ class LiveAudioMixin:
                         if self._session is session:
                             await self._handle_disconnect(exc)
                         break
-                    logger.warning("Transient Live audio send failed; retrying: %s", exc)
+                    now = time.monotonic()
+                    if now - getattr(self, "_last_send_warn_at", 0.0) >= 5.0:
+                        self._last_send_warn_at = now
+                        logger.warning("Transient Live audio send failed; retrying: %s", exc)
                     await asyncio.sleep(0.05)
                     continue
                 reason = self._auto_stop_reason(bytes(frame))

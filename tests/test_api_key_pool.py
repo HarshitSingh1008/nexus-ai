@@ -75,8 +75,8 @@ async def test_thinking_executor_rotates_slot2_before_fallback_or_live():
     assert out["success"] is True
     assert out["key_slot"] == 2
     assert models_called == [
-        ("secret-key-alpha-1111", "gemini-2.5-flash"),
-        ("secret-key-beta-2222", "gemini-2.5-flash"),
+        ("secret-key-alpha-1111", "gemini-helium"),
+        ("secret-key-beta-2222", "gemini-helium"),
     ]
 
 

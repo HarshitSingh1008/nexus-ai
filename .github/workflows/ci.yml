@@ -30,8 +30,7 @@ jobs:
 
       - name: Run core & integration tests
         run: |
-          pytest tests/ \
-            -q
+          python -c "import sys, pytest; from scripts.release_gate import build_pytest_suite_args; sys.exit(pytest.main(build_pytest_suite_args()[2:] + ['-m', 'not seam']))"
 
   frontend-build-and-typecheck:
     runs-on: ubuntu-latest

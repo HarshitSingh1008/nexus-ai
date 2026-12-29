@@ -68,6 +68,11 @@ def win32_click_at(
     down, up = (0x0008, 0x0010) if right else (0x0002, 0x0004)
 
     with WIN_INPUT_LOCK:
+        try:
+            from nexus_ui.agent_cursor import get_agent_cursor
+            get_agent_cursor().show_click(int(x), int(y), status="ok", label="Clicking")
+        except Exception:
+            pass
         set_last_synthetic_cursor(int(x), int(y))
         user32.SetCursorPos(int(x), int(y))
         time.sleep(0.01)

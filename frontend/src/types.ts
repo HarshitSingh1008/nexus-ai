@@ -50,7 +50,7 @@ export interface HudTelemetry {
 export interface SystemTelemetry {
   type: 'system_telemetry'
   brain_state: string
-  active_engine: 'gemini-4-live' | 'thinking_executor'
+  active_engine: 'gemini-live-1' | 'gemini-4-live' | 'thinking_executor'
   key_pool: {
     active_slot: number
     total_slots: number

@@ -95,8 +95,7 @@ def watch_video(
                 video_part = uploaded_file
 
         models = [
-            os.environ.get("NEXUS_VIDEO_MODEL", "").strip() or "gemini-2.5-flash",
-            "gemini-3.8-flash",
+            os.environ.get("NEXUS_VIDEO_MODEL", "").strip() or "gemini-helium",
             "gemini-3.5-flash-lite",
         ]
         last_err: Optional[Exception] = None

@@ -108,8 +108,7 @@ def _default_vlm_call(image: Image.Image, prompt: str) -> str:
     if pool.slot_count() == 0 and not _get_api_key():
         raise RuntimeError("GEMINI_API_KEY is not configured for precision_grounder")
     models = [
-        os.environ.get("NEXUS_GROUNDER_MODEL", "").strip() or "gemini-2.5-flash",
-        "gemini-3.8-flash",
+        os.environ.get("NEXUS_GROUNDER_MODEL", "").strip() or "gemini-helium",
         "gemini-3.5-flash-lite",
     ]
     last_err: Optional[Exception] = None
@@ -117,7 +116,7 @@ def _default_vlm_call(image: Image.Image, prompt: str) -> str:
         try:
             cfg_kwargs: Dict[str, Any] = {"temperature": 0.0, "max_output_tokens": 128}
             if hasattr(types, "ThinkingConfig") and "lite" not in model:
-                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="minimal")
             _slot, resp = pool.run_with_key_failover(
                 lambda _s, c, m=model, ck=cfg_kwargs: c.models.generate_content(
                     model=m,

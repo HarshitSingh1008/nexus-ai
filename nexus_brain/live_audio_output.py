@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 logger = logging.getLogger("nexus.live.audio_output")
-_OVERLAY_CFG_PATH = Path("overlay_config.json")
+_OVERLAY_CFG_PATH = Path.home() / ".nexus_ai" / "overlay_config.json"
 
 
 def _read_saved_device() -> Any:
@@ -102,28 +102,73 @@ class LiveAudioOutput:
     def __init__(self, *, on_played_audio: Optional[Callable[[bytes], None]] = None, on_turn_finished: Optional[Callable[[], None]] = None) -> None:
         self._lock, self._ring, self._stream = threading.Lock(), bytearray(), None
         self._device_index, self._device_name, self._hostapi = None, "Default", "Unknown"
-        self.sample_rate, self.channels, self.blocksize = 48000, 2, 2048
+        self.sample_rate, self.channels, self.blocksize = 48000, 2, 0
         self._prefill_bytes = int(48000 * 0.06) * 2 * 4
         self._priming, self._turn_done, self._active_audio, self._generation, self._last_barge_ms, self.muted = True, False, False, 0, 0.0, False
+        self._next_start_retry_at = 0.0
         self._on_played_audio, self._on_turn_finished = on_played_audio, on_turn_finished
+
+    def _candidate_streams(self, sd: Any) -> List[Tuple[Optional[int], str, str, int, int]]:
+        devices = list_output_devices()
+        cands: List[Tuple[Optional[int], str, str, int, int]] = []
+        seen: set[Tuple[Optional[int], int, int]] = set()
+
+        def _add(idx: Optional[int], name: str, api: str, sr: int, ch: int) -> None:
+            key = (idx, sr, ch)
+            if key not in seen:
+                seen.add(key)
+                cands.append((idx, name, api, sr, ch))
+
+        pref = _read_saved_device()
+        if pref is not None:
+            for d in devices:
+                if str(d["index"]) == str(pref) or d["name"].lower() == str(pref).lower():
+                    _add(d["index"], d["name"], d["hostapi"], d["default_samplerate"], min(2, max(1, d["channels"])))
+        def _is_bad(n: str) -> bool:
+            return any(t in n.lower() for t in ("hands-free", "hfp", "null", "mapper"))
+
+        for api_tok in ("directsound", "wasapi", "mme"):
+            matches = [d for d in devices if api_tok in d["hostapi"].lower() and not _is_bad(d["name"])]
+            best = next((d for d in matches if d["is_default"] and d["channels"] >= 2), None) or (matches[0] if matches else None)
+            if best:
+                _add(best["index"], best["name"], best["hostapi"], best["default_samplerate"], min(2, max(1, best["channels"])))
+        _add(None, "System Default", "Auto", 48000, 2)
+        _add(None, "System Default", "Auto", 24000, 1)
+        return cands
 
     def ensure_started(self) -> bool:
         if self._stream is not None and getattr(self._stream, "active", True):
             return True
+        now = time.monotonic()
+        if now < getattr(self, "_next_start_retry_at", 0.0):
+            return False
         self.stop()
+        last_exc: Optional[Exception] = None
         try:
             import sounddevice as sd
-            idx, name, api, sr, ch = select_best_output_device()
-            stream = sd.OutputStream(device=idx, samplerate=sr, channels=ch, dtype="float32", blocksize=self.blocksize, latency="high", callback=self._callback)
-            stream.start()
-            with self._lock:
-                self._stream, self._device_index, self._device_name, self._hostapi = stream, idx, name, api
-                self.sample_rate, self.channels, self._prefill_bytes = sr, ch, int(sr * 0.06) * ch * 4
-            logger.info("Live audio output: %s (%s) @ %dHz (resampling 24000Hz -> %dHz, ch=%d)", name, api, sr, sr, ch)
-            return True
+            for idx, name, api, sr, ch in self._candidate_streams(sd):
+                stream = None
+                try:
+                    stream = sd.OutputStream(device=idx, samplerate=sr, channels=ch, dtype="float32", blocksize=self.blocksize, callback=self._callback)
+                    stream.start()
+                    with self._lock:
+                        self._stream, self._device_index, self._device_name, self._hostapi = stream, idx, name, api
+                        self.sample_rate, self.channels, self._prefill_bytes = sr, ch, int(sr * 0.06) * ch * 4
+                        self._next_start_retry_at = 0.0
+                    logger.info("Live audio output: %s (%s) @ %dHz (resampling 24000Hz -> %dHz, ch=%d)", name, api, sr, sr, ch)
+                    return True
+                except Exception as exc:
+                    last_exc = exc
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
         except Exception as exc:
-            logger.warning("Live audio output start failed: %s", exc)
-            return False
+            last_exc = exc
+        self._next_start_retry_at = time.monotonic() + 5.0
+        logger.warning("Live audio output unavailable (retrying in 5s): %s", last_exc)
+        return False
 
     def stop(self) -> None:
         stream, self._stream = self._stream, None
@@ -138,7 +183,8 @@ class LiveAudioOutput:
         if not pcm_24k or self.muted:
             return
         if self._stream is None or not getattr(self._stream, "active", True):
-            self.ensure_started()
+            if not self.ensure_started():
+                return
         with self._lock:
             gen, sr, ch = self._generation, self.sample_rate, self.channels
         frames = resample_pcm_24k_to_float32(pcm_24k, sr, ch)
